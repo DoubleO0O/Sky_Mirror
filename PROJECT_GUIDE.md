@@ -41,6 +41,8 @@ MockRenderer、DummyRenderer、InputSimulator、source guard、回调计数、�
 
 ### 3.2 仅受控证明或骨架
 
+- 独立入口 `sky_mirror_nested` 先画背景、窗外空心光晕与边框，再画客户端纹理。几何回归（controlled proof）覆盖输出裁剪后装饰与所属客户区无交集，包含贴边和部分越界窗口。
+
 - wl_surface、xdg_surface、xdg_toplevel 的创建、configure/ack、commit、new_toplevel 回调、identity registration、同会话 admission 与 toplevel unmap 已在 bounded production socket tracer 中成立。
 - adapter 有 ObjectId 到 AdapterSurfaceId／AdapterToplevelId 的映射与 tombstone 模型；narrow production path 已完成外部 toplevel 到 Core window 的 create/admit/unmap 窄闭环，但仍不是 long-running compositor，也未把 disconnect cleanup 与 surface/resource lifecycle 宣称为完整产品能力。
 - R2 受控 binary 在进程主线程持有真实 Winit/EGL/GLES target，外部 client 从同一 production socket 提交 2×2 XRGB8888 SHM buffer。coordinator 在转移 WlBuffer 前重新核对 session、adapter surface/toplevel、admission ledger、live Core surface/window 与 exact commit token；随后完成真实 SHM import、texture 内存回读、texture draw、Winit backbuffer submit 与 output damage submit。回读的红／绿／蓝／白像素与 client 原始图样逐像素一致；只有 presentation、identity、damage 与 callback 数量全部匹配时才发送一次 frame done。该结果是 bounded controlled proof，不是 production desktop。

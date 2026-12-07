@@ -92,23 +92,26 @@ impl LayoutEngine {
                     },
                 }]
             }
-            // Split 最多显示 slot 0 和 slot 1，分别占据左右半屏。
+            // Split 最多显示 slot 0 和 slot 1，分别占据左右区域。
             LayoutMode::Split => {
-                // 整数除法得到左半宽度；奇数宽度的余数由右半区域吸收。
-                let half_w = output.width / 2;
+                // 先按安全比例计算左宽度，再用总宽度减法得到右宽度，确保两侧
+                // 之和严格等于 output.width；宽度为 0 或极小时也不会发生下溢。
+                let left_w =
+                    ((output.width as f32) * workspace.effective_split_ratio()).floor() as u32;
+                let right_w = output.width - left_w;
                 let rects = [
                     // slot 0：左侧区域。
                     Rect {
                         x: 0,
                         y: 0,
-                        width: half_w,
+                        width: left_w,
                         height: output.height,
                     },
                     // slot 1：右侧区域，使用减法保留全部剩余像素。
                     Rect {
-                        x: half_w as i32,
+                        x: left_w as i32,
                         y: 0,
-                        width: output.width - half_w,
+                        width: right_w,
                         height: output.height,
                     },
                 ];
@@ -396,6 +399,54 @@ mod tests {
         // 右侧从 x=683 开始，并吸收剩余像素得到宽度 684。
         assert_eq!(placements[1].rect.x, 683);
         assert_eq!(placements[1].rect.width, 684);
+    }
+
+    /// 验证 Split 使用 workspace 比例，并保持左右宽度之和精确等于输出宽度。
+    #[test]
+    fn split_uses_workspace_ratio_without_losing_pixels() {
+        let mut workspace = Workspace::new(0);
+        workspace.assign_window(1);
+        workspace.assign_window(2);
+        workspace.layout = LayoutMode::Split;
+        workspace.set_split_ratio(0.25);
+        let output = OutputSize {
+            width: 1001,
+            height: 600,
+        };
+
+        let placements = LayoutEngine::compute_workspace(&workspace, output);
+
+        assert_eq!(placements.len(), 2);
+        assert_eq!(placements[0].rect.width, 250);
+        assert_eq!(placements[1].rect.x, 250);
+        assert_eq!(placements[1].rect.width, 751);
+        assert_eq!(
+            placements[0].rect.width + placements[1].rect.width,
+            output.width
+        );
+    }
+
+    /// 验证零宽度输出在 Split 下不会发生下溢或制造非法宽度。
+    #[test]
+    fn split_zero_width_is_safe() {
+        let mut workspace = Workspace::new(0);
+        workspace.assign_window(1);
+        workspace.assign_window(2);
+        workspace.layout = LayoutMode::Split;
+        workspace.set_split_ratio(0.75);
+
+        let placements = LayoutEngine::compute_workspace(
+            &workspace,
+            OutputSize {
+                width: 0,
+                height: 100,
+            },
+        );
+
+        assert_eq!(placements.len(), 2);
+        assert_eq!(placements[0].rect.width, 0);
+        assert_eq!(placements[1].rect.x, 0);
+        assert_eq!(placements[1].rect.width, 0);
     }
 
     /// 验证 Grid 在奇数宽高下由右列和下行吸收余数。

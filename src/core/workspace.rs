@@ -10,6 +10,78 @@
 /// 用于 workspace、focus、session、layout 和 render 数据之间建立关联。
 pub type WindowId = u64;
 
+/// Z 轴卡片叠的循环方向。
+///
+/// `Next` 从当前 active window 向后移动，`Prev` 向前移动；两者都在 stack
+/// 边界处环回，而不会把索引推到容器之外。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackCycleDirection {
+    /// 切换到下一个窗口；末尾后回到索引 0。
+    Next,
+    /// 切换到上一个窗口；索引 0 前回到最后一个窗口。
+    Prev,
+}
+
+/// 一次成功的 Z 轴卡片叠循环切换结果。
+///
+/// 该纯数据结果同时携带动画所需的旧窗口、新窗口、方向和索引信息。长度不超过
+/// 1 的 slot 不会产生该结果，也不会为了“切换”而修改 stack。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StackCycleOutcome {
+    /// 发生切换的 workspace 稳定 ID。
+    pub workspace_id: u32,
+    /// 发生切换的固定 slot ID。
+    pub slot: u8,
+    /// 切换前可见的窗口 ID。
+    pub from_window: WindowId,
+    /// 切换后可见的窗口 ID。
+    pub to_window: WindowId,
+    /// 本次切换的方向。
+    pub direction: StackCycleDirection,
+    /// 切换后 active window 在 stack 中的有效索引。
+    pub new_index: usize,
+    /// 切换发生时 stack 中的窗口总数。
+    pub stack_len: usize,
+}
+
+/// 一个固定 slot 的叠层视觉提示元数据。
+///
+/// Workspace 本身没有焦点状态，因此通过 `Workspace::slot_stack_summaries()` 读取
+/// 时 `is_focused` 为 `false`；拥有 FocusState 的 State 会用带焦点参数的内部入口
+/// 生成同样的摘要，并补上真实焦点标记。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotStackSummary {
+    /// 固定 slot ID。
+    pub slot: u8,
+    /// 当前 active window 的有效索引；空 slot 为 0。
+    pub active_index: usize,
+    /// slot 中的窗口总数。
+    pub total_windows: usize,
+    /// 当前 active window；空 slot 为 None。
+    pub active_window: Option<WindowId>,
+    /// 当前 slot 是否获得焦点。
+    pub is_focused: bool,
+}
+
+/// 新 workspace 使用的默认 Split 比例。
+pub const DEFAULT_SPLIT_RATIO: f32 = 0.5;
+/// Split 比例允许的最小值，避免一侧无限压缩。
+pub const MIN_SPLIT_RATIO: f32 = 0.25;
+/// Split 比例允许的最大值，避免一侧无限扩张。
+pub const MAX_SPLIT_RATIO: f32 = 0.75;
+
+/// 把外部输入的 Split 比例规范化到安全范围。
+///
+/// 非有限浮点值无法表达稳定的布局比例，统一回退到默认值；有限值再钳制到
+/// `0.25..=0.75`，从而保证布局计算不会产生反常宽度。
+pub fn clamp_split_ratio(ratio: f32) -> f32 {
+    if ratio.is_finite() {
+        ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO)
+    } else {
+        DEFAULT_SPLIT_RATIO
+    }
+}
+
 /// workspace 当前使用的布局模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutMode {
@@ -112,9 +184,56 @@ impl Stack {
             return None;
         }
 
-        // 模运算提供 wrap around 行为。
-        self.active = (self.active + 1) % self.windows.len();
+        // 先规范化旧索引再做加法，避免异常 session 的 usize::MAX 发生溢出。
+        self.active = (self.active % self.windows.len() + 1) % self.windows.len();
         self.active_window()
+    }
+
+    /// 循环切换到 stack 中的上一个窗口。
+    pub fn prev(&mut self) -> Option<WindowId> {
+        // 空 stack 没有可切换目标；保留旧的安全规范化行为。
+        if self.windows.is_empty() {
+            self.active = 0;
+            return None;
+        }
+
+        let current = self.active % self.windows.len();
+        self.active = if current == 0 {
+            self.windows.len() - 1
+        } else {
+            current - 1
+        };
+        self.active_window()
+    }
+
+    /// 执行一次带方向和索引信息的循环切换。
+    ///
+    /// stack 长度小于 2 时返回 None 且不修改 `active`；这保证单窗口、空 stack
+    /// 和异常恢复数据不会产生多余状态变更或伪造动画事件。
+    pub fn cycle(
+        &mut self,
+        direction: StackCycleDirection,
+    ) -> Option<(WindowId, WindowId, usize, usize)> {
+        let stack_len = self.windows.len();
+        if stack_len <= 1 {
+            return None;
+        }
+
+        let current = self.active % stack_len;
+        let from_window = self.windows[current];
+        let new_index = match direction {
+            StackCycleDirection::Next => (current + 1) % stack_len,
+            StackCycleDirection::Prev => {
+                if current == 0 {
+                    stack_len - 1
+                } else {
+                    current - 1
+                }
+            }
+        };
+        self.active = new_index;
+
+        Some((from_window, self.windows[new_index], new_index, stack_len))
     }
 
     /// 判断 stack 是否不包含任何窗口。
@@ -142,6 +261,11 @@ pub struct Workspace {
     pub id: u32,
     /// 当前工作区使用的布局模式。
     pub layout: LayoutMode,
+    /// Split 布局中左侧区域占输出宽度的比例。
+    ///
+    /// 写入应优先经过 `set_split_ratio()`；布局读取也会再次规范化，防止异常
+    /// session 或直接写入越过 `0.25..=0.75` 的安全边界。
+    pub split_ratio: f32,
     /// 固定 slot 0、1、2、3。
     ///
     /// 不允许动态 slot 数量，避免导航和恢复时出现结构不一致。
@@ -154,6 +278,7 @@ impl Workspace {
         Self {
             id,
             layout: LayoutMode::Fullscreen,
+            split_ratio: DEFAULT_SPLIT_RATIO,
             slots: [
                 Slot {
                     id: 0,
@@ -291,6 +416,93 @@ impl Workspace {
         removed
     }
 
+    /// 设置 Split 比例，并把输入钳制到安全范围。
+    pub fn set_split_ratio(&mut self, ratio: f32) {
+        self.split_ratio = clamp_split_ratio(ratio);
+    }
+
+    /// 返回经过安全规范化的 Split 比例。
+    ///
+    /// 即使调用方直接写入了公开字段，布局和 session 仍通过该入口获得合法值。
+    pub fn effective_split_ratio(&self) -> f32 {
+        clamp_split_ratio(self.split_ratio)
+    }
+
+    /// 从指定源 slot 把窗口移动到目标 slot。
+    ///
+    /// 源 slot 如果是 Stack，会先删除窗口并修正原 stack 的 active 索引；目标
+    /// slot 会把窗口压入栈顶并使其成为 active。目标为空时使用 Single，目标已有
+    /// 单窗口时升级为二元素 Stack。无效 slot、同槽位、源窗口不存在或目标已含同一
+    /// WindowId 时保持整个 workspace 不变并返回 false。
+    pub fn move_window_to_slot(
+        &mut self,
+        window: WindowId,
+        from_slot: u8,
+        target_slot: u8,
+    ) -> bool {
+        if from_slot == target_slot || from_slot >= 4 || target_slot >= 4 {
+            return false;
+        }
+
+        let target_contains_window = self
+            .slots
+            .iter()
+            .find(|slot| slot.id == target_slot)
+            .is_some_and(|slot| match &slot.content {
+                SlotContent::Empty => false,
+                SlotContent::Single(existing) => *existing == window,
+                SlotContent::Stack(stack) => stack.windows.contains(&window),
+            });
+        if target_contains_window || !self.remove_window_from_slot(window, from_slot) {
+            return false;
+        }
+
+        // 目标 ID 已经过范围检查，固定数组查找必然成功；保留分支以防未来 slot
+        // 模型变化时不会 panic。
+        let Some(target) = self.slots.iter_mut().find(|slot| slot.id == target_slot) else {
+            return false;
+        };
+        let content = std::mem::replace(&mut target.content, SlotContent::Empty);
+        target.content = match content {
+            SlotContent::Empty => SlotContent::Single(window),
+            SlotContent::Single(existing) => SlotContent::Stack(Stack::new(existing, window)),
+            SlotContent::Stack(mut stack) => {
+                stack.push(window);
+                SlotContent::Stack(stack)
+            }
+        };
+
+        println!(
+            "[Workspace] Moved window {} in workspace {} from slot {} to slot {}",
+            window, self.id, from_slot, target_slot
+        );
+        true
+    }
+
+    /// 在指定 slot 中执行一次带结果的 Z 轴循环切换。
+    pub fn cycle_stack(
+        &mut self,
+        slot_id: u8,
+        direction: StackCycleDirection,
+    ) -> Option<StackCycleOutcome> {
+        let workspace_id = self.id;
+        let slot = self.slots.iter_mut().find(|slot| slot.id == slot_id)?;
+        let SlotContent::Stack(stack) = &mut slot.content else {
+            return None;
+        };
+        let (from_window, to_window, new_index, stack_len) = stack.cycle(direction)?;
+
+        Some(StackCycleOutcome {
+            workspace_id,
+            slot: slot_id,
+            from_window,
+            to_window,
+            direction,
+            new_index,
+            stack_len,
+        })
+    }
+
     /// 收集 workspace 中引用的全部逻辑窗口 ID。
     ///
     /// Single 贡献一个 ID，Stack 贡献其完整窗口列表，Empty 不产生内容。
@@ -335,25 +547,93 @@ impl Workspace {
     ///
     /// Single 返回原窗口，Empty 或不存在的 slot 返回 None；只有 Stack 会改变内部索引。
     pub fn next_in_stack(&mut self, slot_id: u8) -> Option<WindowId> {
-        // 在可变借用 slot 前复制 workspace ID，避免打印日志时再次借用 self。
-        let workspace_id = self.id;
+        self.cycle_stack(slot_id, StackCycleDirection::Next)
+            .map(|outcome| outcome.to_window)
+            .or_else(|| self.slot_window(slot_id))
+    }
 
-        // slot ID 无效时通过 `?` 安全返回 None。
-        let slot = self.slots.iter_mut().find(|slot| slot.id == slot_id)?;
+    /// 在指定 slot 的 stack 中切换到上一个 active window。
+    pub fn prev_in_stack(&mut self, slot_id: u8) -> Option<WindowId> {
+        self.cycle_stack(slot_id, StackCycleDirection::Prev)
+            .map(|outcome| outcome.to_window)
+            .or_else(|| self.slot_window(slot_id))
+    }
 
-        match &mut slot.content {
-            // Empty 没有可切换窗口。
-            SlotContent::Empty => None,
-            // Single 不需要改变状态，但仍返回其可见窗口。
-            SlotContent::Single(window) => Some(*window),
-            // Stack 执行 wrap around，并返回新的 active window。
-            SlotContent::Stack(stack) => {
-                let active = stack.next();
-                println!(
-                    "[Workspace] Stack switched in workspace {}, slot {}, active={:?}",
-                    workspace_id, slot_id, active
-                );
-                active
+    /// 返回全部固定 slot 的叠层提示摘要。
+    ///
+    /// Workspace 不持有 FocusState，因此这里返回的 `is_focused` 始终为 false；
+    /// State 会在同一摘要结构上补充当前焦点信息。
+    pub fn slot_stack_summaries(&self) -> Vec<SlotStackSummary> {
+        self.slot_stack_summaries_with_focus(None)
+    }
+
+    /// 返回全部固定 slot 的叠层摘要，并按给定 slot 标记焦点。
+    pub fn slot_stack_summaries_with_focus(
+        &self,
+        focused_slot: Option<u8>,
+    ) -> Vec<SlotStackSummary> {
+        self.slots
+            .iter()
+            .map(|slot| {
+                let (active_index, total_windows, active_window) = match &slot.content {
+                    SlotContent::Empty => (0, 0, None),
+                    SlotContent::Single(window) => (0, 1, Some(*window)),
+                    SlotContent::Stack(stack) => {
+                        let total_windows = stack.windows.len();
+                        let active_index = if total_windows == 0 {
+                            0
+                        } else {
+                            stack.active % total_windows
+                        };
+                        (active_index, total_windows, stack.active_window())
+                    }
+                };
+
+                SlotStackSummary {
+                    slot: slot.id,
+                    active_index,
+                    total_windows,
+                    active_window,
+                    is_focused: focused_slot == Some(slot.id),
+                }
+            })
+            .collect()
+    }
+
+    /// 仅从一个源 slot 中移除窗口，并把剩余内容规范化回 SlotContent 不变量。
+    fn remove_window_from_slot(&mut self, window: WindowId, slot_id: u8) -> bool {
+        let Some(slot) = self.slots.iter_mut().find(|slot| slot.id == slot_id) else {
+            return false;
+        };
+
+        let content = std::mem::replace(&mut slot.content, SlotContent::Empty);
+        match content {
+            SlotContent::Empty => false,
+            SlotContent::Single(existing) => {
+                if existing == window {
+                    true
+                } else {
+                    slot.content = SlotContent::Single(existing);
+                    false
+                }
+            }
+            SlotContent::Stack(mut stack) => {
+                let mut removed = false;
+                while stack.remove_window(window) {
+                    removed = true;
+                }
+
+                if !removed {
+                    slot.content = SlotContent::Stack(stack);
+                    return false;
+                }
+
+                slot.content = match stack.windows.len() {
+                    0 => SlotContent::Empty,
+                    1 => SlotContent::Single(stack.windows[0]),
+                    _ => SlotContent::Stack(stack),
+                };
+                true
             }
         }
     }
@@ -413,7 +693,7 @@ impl Workspace {
 // 以下测试直接位于 workspace 模块内部，用于保护固定 slot 与 stack 的核心不变量。
 #[cfg(test)]
 mod tests {
-    use super::{SlotContent, Stack, Workspace};
+    use super::{SlotContent, Stack, StackCycleDirection, Workspace};
 
     /// 验证新建 Workspace 始终拥有 ID 为 0..=3 的四个空 slot。
     #[test]
@@ -511,6 +791,111 @@ mod tests {
 
         // 再次 next 必须回到第二个窗口，形成稳定循环。
         assert_eq!(stack.next(), Some(2));
+    }
+
+    /// 验证 Next/Prev 都会生成完整结果，并在边界处环回。
+    #[test]
+    fn stack_cycle_reports_outcome_and_wraps_both_directions() {
+        let mut workspace = Workspace::new(7);
+        workspace.slots[0].content = SlotContent::Stack(Stack {
+            windows: vec![10, 11, 12],
+            active: 2,
+        });
+
+        // 末尾执行 Next 必须回到索引 0，并记录旧、新窗口和 stack 长度。
+        let next = workspace
+            .cycle_stack(0, StackCycleDirection::Next)
+            .expect("三窗口 stack 必须产生 Next 结果");
+        assert_eq!(next.workspace_id, 7);
+        assert_eq!(next.slot, 0);
+        assert_eq!(next.from_window, 12);
+        assert_eq!(next.to_window, 10);
+        assert_eq!(next.direction, StackCycleDirection::Next);
+        assert_eq!(next.new_index, 0);
+        assert_eq!(next.stack_len, 3);
+
+        // 索引 0 执行 Prev 必须再次回到末尾。
+        let prev = workspace
+            .cycle_stack(0, StackCycleDirection::Prev)
+            .expect("三窗口 stack 必须产生 Prev 结果");
+        assert_eq!(prev.from_window, 10);
+        assert_eq!(prev.to_window, 12);
+        assert_eq!(prev.direction, StackCycleDirection::Prev);
+        assert_eq!(prev.new_index, 2);
+    }
+
+    /// 验证 stack 长度不超过 1 时循环切换返回 None 且不改变 active。
+    #[test]
+    fn stack_cycle_singleton_is_a_noop() {
+        let mut workspace = Workspace::new(0);
+        workspace.slots[0].content = SlotContent::Stack(Stack {
+            windows: vec![42],
+            active: usize::MAX,
+        });
+
+        let before = match &workspace.slots[0].content {
+            SlotContent::Stack(stack) => stack.active,
+            _ => unreachable!("测试必须构造 Stack"),
+        };
+        assert!(
+            workspace
+                .cycle_stack(0, StackCycleDirection::Next)
+                .is_none()
+        );
+        assert_eq!(workspace.slot_window(0), Some(42));
+        assert_eq!(
+            match &workspace.slots[0].content {
+                SlotContent::Stack(stack) => stack.active,
+                _ => unreachable!("单元素 Stack 不应被切换动作改写"),
+            },
+            before
+        );
+    }
+
+    /// 验证摘要同时暴露 active 索引、窗口总数与指定的焦点标记。
+    #[test]
+    fn slot_stack_summaries_describe_stack_and_focus() {
+        let mut workspace = Workspace::new(0);
+        for window in 1..=5 {
+            workspace.assign_window(window);
+        }
+
+        let summaries = workspace.slot_stack_summaries_with_focus(Some(0));
+        assert_eq!(summaries.len(), 4);
+        assert_eq!(summaries[0].slot, 0);
+        assert_eq!(summaries[0].active_index, 1);
+        assert_eq!(summaries[0].total_windows, 2);
+        assert_eq!(summaries[0].active_window, Some(5));
+        assert!(summaries[0].is_focused);
+        assert_eq!(summaries[1].total_windows, 1);
+        assert!(!summaries[1].is_focused);
+    }
+
+    /// 验证跨 slot 移动会修正源 stack，并把窗口压入目标 stack 顶部。
+    #[test]
+    fn move_window_to_slot_repairs_source_and_activates_target() {
+        let mut workspace = Workspace::new(0);
+        workspace.slots[0].content = SlotContent::Stack(Stack {
+            windows: vec![1, 2, 3],
+            active: 2,
+        });
+        workspace.slots[1].content = SlotContent::Single(4);
+
+        assert!(workspace.move_window_to_slot(3, 0, 1));
+        assert_eq!(workspace.slot_window(0), Some(2));
+        assert_eq!(workspace.slot_window(1), Some(3));
+
+        let SlotContent::Stack(source) = &workspace.slots[0].content else {
+            panic!("源 stack 剩余两个窗口时必须保持 Stack");
+        };
+        assert_eq!(source.windows, vec![1, 2]);
+        assert_eq!(source.active, 1);
+
+        let SlotContent::Stack(target) = &workspace.slots[1].content else {
+            panic!("目标已有单窗口时必须升级为 Stack");
+        };
+        assert_eq!(target.windows, vec![4, 3]);
+        assert_eq!(target.active, 1);
     }
 
     /// 验证删除 stack 的 active window 后，active 索引会回到合法范围。

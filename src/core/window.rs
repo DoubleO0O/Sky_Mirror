@@ -86,13 +86,20 @@ impl WindowRegistry {
         self.windows.clear();
     }
 
-    /// 创建一个带默认 metadata 的 mock 窗口。
-    ///
-    /// 该方法是当前 `State::spawn_window()` 使用的唯一创建入口。
-    pub fn create_mock(&mut self) -> WindowId {
-        // 当前 next_id 是新窗口的稳定 ID，记录插入前先推进计数器。
-        let id = self.next_id;
-        self.next_id += 1;
+    /// 以无溢出、不重复的方式分配下一个可用 WindowId；耗尽时返回 None。
+    fn allocate_next_id(&mut self) -> Option<WindowId> {
+        let mut candidate = self.next_id.max(1);
+        while self.windows.iter().any(|record| record.id == candidate) {
+            candidate = candidate.checked_add(1)?;
+        }
+        let next = candidate.checked_add(1)?;
+        self.next_id = next;
+        Some(candidate)
+    }
+
+    /// 尝试创建一个带默认 metadata 的 mock 窗口；若 ID 空间耗尽则返回 None，不发生溢出 panic。
+    pub fn try_create_mock(&mut self) -> Option<WindowId> {
+        let id = self.allocate_next_id()?;
 
         // mock metadata 只存在于运行时 registry，不改变 session JSON。
         self.windows.push(WindowRecord {
@@ -104,7 +111,37 @@ impl WindowRegistry {
         });
 
         println!("[WindowRegistry] Created mock window {}", id);
-        id
+        Some(id)
+    }
+
+    /// 创建一个带默认 metadata 的 mock 窗口。
+    ///
+    /// 该方法是当前 `State::spawn_window()` 使用的唯一创建入口。
+    pub fn create_mock(&mut self) -> WindowId {
+        self.try_create_mock()
+            .expect("WindowRegistry WindowId space exhausted")
+    }
+
+    /// 尝试使用调用方提供的 metadata 创建逻辑窗口；若 ID 空间耗尽则返回 None，不发生溢出 panic。
+    pub fn try_create_with_metadata(
+        &mut self,
+        title: impl Into<String>,
+        app_id: Option<String>,
+        kind: WindowKind,
+    ) -> Option<WindowId> {
+        // WindowRegistry 始终是 WindowId 的唯一分配者。
+        let id = self.allocate_next_id()?;
+
+        self.windows.push(WindowRecord {
+            id,
+            title: title.into(),
+            app_id,
+            kind,
+            alive: true,
+        });
+
+        println!("[WindowRegistry] Created window {}", id);
+        Some(id)
     }
 
     /// 使用调用方提供的 metadata 创建逻辑窗口。
@@ -117,20 +154,8 @@ impl WindowRegistry {
         app_id: Option<String>,
         kind: WindowKind,
     ) -> WindowId {
-        // WindowRegistry 始终是 WindowId 的唯一分配者。
-        let id = self.next_id;
-        self.next_id += 1;
-
-        self.windows.push(WindowRecord {
-            id,
-            title: title.into(),
-            app_id,
-            kind,
-            alive: true,
-        });
-
-        println!("[WindowRegistry] Created window {}", id);
-        id
+        self.try_create_with_metadata(title, app_id, kind)
+            .expect("WindowRegistry WindowId space exhausted")
     }
 
     /// 确保恢复出来的窗口 ID 具有一条 mock metadata 记录。
@@ -273,5 +298,39 @@ mod tests {
 
         // 后续新窗口 ID 必须位于恢复窗口 42 之后。
         assert!(registry.next_id() >= 43);
+    }
+
+    /// 验证 ID 空间触顶时 checked 分配入口返回 None 而不发生溢出 panic。
+    #[test]
+    fn try_create_returns_none_at_window_id_max_without_panic() {
+        let mut registry = WindowRegistry::new();
+        registry.set_next_id(super::WindowId::MAX);
+
+        assert_eq!(registry.try_create_mock(), None);
+        assert_eq!(
+            registry.try_create_with_metadata("Overflow", None, WindowKind::WaylandPlaceholder),
+            None
+        );
+        assert!(registry.records().is_empty());
+        assert_eq!(registry.next_id(), super::WindowId::MAX);
+    }
+
+    /// 验证分配器在遇到已注册 ID 时会跳过并保持唯一性。
+    #[test]
+    fn try_create_skips_existing_ids_and_maintains_uniqueness() {
+        let mut registry = WindowRegistry::new();
+        registry.ensure_mock(10);
+        registry.set_next_id(10);
+
+        let first = registry
+            .try_create_mock()
+            .expect("must skip 10 and allocate 11");
+        let second = registry
+            .try_create_with_metadata("Second", None, WindowKind::WaylandPlaceholder)
+            .expect("must allocate 12");
+
+        assert_eq!(first, 11);
+        assert_eq!(second, 12);
+        assert_eq!(registry.next_id(), 13);
     }
 }

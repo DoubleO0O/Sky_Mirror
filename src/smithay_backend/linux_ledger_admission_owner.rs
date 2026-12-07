@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use crate::core::{
     state::State,
     surface::{SurfaceId, SurfaceRole},
@@ -7,7 +5,6 @@ use crate::core::{
 };
 
 use super::{
-    linux_wl_surface_identity::SurfaceIdentityKey,
     surface_xdg_admission::{
         AdapterSurfaceId, AdapterToplevelId, SurfaceAdmissionIntent, SurfaceXdgAdmissionError,
         SurfaceXdgAdmissionLedger, SurfaceXdgAdmissionReport, XdgToplevelAdmissionIntent,

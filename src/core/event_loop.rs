@@ -33,6 +33,11 @@ pub struct EventLoop {
     ///
     /// 当前只输出日志，不持有 GPU、surface 或 DRM 资源。
     renderer: MockRenderer,
+    /// 已提交给 renderer 的帧数；除测试断言外不参与调度。
+    rendered_frames: usize,
+    /// 测试用的循环次数上限；生产运行保持无限调度直至状态退出。
+    #[cfg(test)]
+    max_iterations: Option<usize>,
 }
 
 impl EventLoop {
@@ -49,6 +54,9 @@ impl EventLoop {
             event_loop,
             input: InputSimulator::new(),
             renderer: MockRenderer::new(),
+            rendered_frames: 0,
+            #[cfg(test)]
+            max_iterations: None,
         })
     }
 
@@ -61,6 +69,15 @@ impl EventLoop {
 
         // backend 生命周期由 CompositorState 管理，EventLoop 只触发统一启动入口。
         state.compositor.start();
+
+        // 启动后立即提交当前状态，避免首帧依赖输入事件才能出现。
+        self.render_current_frame(state);
+
+        // 测试可以在首帧后停止，验证无输入时 run() 也已提交首帧。
+        #[cfg(test)]
+        if self.max_iterations == Some(0) {
+            state.compositor.running = false;
+        }
 
         // `running` 是集中状态中的退出控制位。
         // 当前 MVP 尚无真实退出事件，因此循环通常会持续运行。
@@ -131,5 +148,46 @@ impl EventLoop {
 
         // MockRenderer 只消费规划结果并打印日志，不反向修改 compositor 状态。
         self.renderer.render(&frame);
+        self.rendered_frames += 1;
+    }
+
+    /// 将当前状态规划并提交一帧，不产生任何 Action 或状态修改。
+    fn render_current_frame(&mut self, state: &State) {
+        let frame = state.current_render_frame_for_current_output();
+        self.renderer.render(&frame);
+        self.rendered_frames += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::EventLoop;
+    use crate::core::{action::Action, state::State};
+
+    #[test]
+    fn initial_frame_is_submitted_without_input() {
+        let mut event_loop = EventLoop::new().expect("event loop should initialize");
+        event_loop.max_iterations = Some(0);
+        let mut state = State::new();
+
+        event_loop
+            .run(&mut state)
+            .expect("event loop should stop cleanly");
+
+        assert_eq!(event_loop.rendered_frames, 1);
+        let _ = fs::remove_file("sky_mirror_session.json");
+    }
+
+    #[test]
+    fn action_still_submits_frame() {
+        let mut event_loop = EventLoop::new().expect("event loop should initialize");
+        let mut state = State::new();
+        state.compositor.start();
+
+        event_loop.handle_action(&mut state, Action::NextWorkspace);
+
+        assert_eq!(event_loop.rendered_frames, 1);
     }
 }

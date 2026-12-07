@@ -13,6 +13,7 @@ pub mod backend_driver;
 pub mod backend_event;
 /// 后端事件回放测试器，用于纯数据模拟未来 Smithay 事件序列。
 pub mod backend_replay;
+pub mod card_animation;
 /// Wayland client 的纯数据占位模型。
 pub mod client;
 /// 外部系统进入核心状态的统一命令边界。
@@ -55,3 +56,12 @@ pub mod validator;
 pub mod window;
 /// 固定 slot、窗口 stack 和 workspace 数据模型。
 pub mod workspace;
+
+pub mod config;
+/// 内置主题预设模块。
+pub mod theme_presets;
+
+/// 鼠标指针与布局几何之间的纯函数。
+pub mod pointer_geometry;
+/// Font-free compositor overlay geometry.
+pub mod visual_overlay;

@@ -10,6 +10,8 @@
 
 use std::{fs, io};
 
+pub use crate::core::workspace::{SlotStackSummary, StackCycleDirection, StackCycleOutcome};
+
 use crate::{
     backend::drm::DrmBackend,
     core::{
@@ -27,7 +29,7 @@ use crate::{
         surface::{SurfaceId, SurfaceRegistry, SurfaceRole},
         validator::{StateValidator, ValidationReport},
         window::{WindowKind, WindowRegistry},
-        workspace::{LayoutMode, WindowId, Workspace},
+        workspace::{DEFAULT_SPLIT_RATIO, LayoutMode, WindowId, Workspace},
     },
 };
 
@@ -38,8 +40,8 @@ use crate::{
 pub struct CompositorState {
     /// 当前 backend 实例。
     ///
-    /// backend 是运行时资源，不会进入 session JSON。
-    pub backend: DrmBackend,
+    /// 默认入口持有 DRM 占位后端；nested 的宿主后端由 Winit 单独持有。
+    backend: Option<DrmBackend>,
     /// compositor 管理的全部 workspace。
     pub workspaces: Vec<Workspace>,
     /// 当前活动 workspace 的稳定 ID。
@@ -52,6 +54,11 @@ pub struct CompositorState {
     pub output: OutputState,
     /// 主事件循环是否继续运行。
     pub running: bool,
+    /// 最近一次成功的 Z 轴卡片叠切换结果。
+    ///
+    /// 该结果只保留纯数据，渲染层可以读取它触发翻页动画；长度不超过 1 的
+    /// stack 切换不会覆盖已有结果，也不会制造伪事件。
+    pub last_stack_cycle: Option<StackCycleOutcome>,
 }
 
 impl CompositorState {
@@ -60,13 +67,18 @@ impl CompositorState {
     /// 初始化三个固定 workspace、空焦点和 1920x1080 虚拟输出；
     /// backend 只被构造，尚未执行 `init()`。
     pub fn new() -> Self {
+        Self::with_backend(Some(DrmBackend::new()), OutputState::default_virtual())
+    }
+
+    fn with_backend(backend: Option<DrmBackend>, output: OutputState) -> Self {
         Self {
-            backend: DrmBackend::new(),
+            backend,
             workspaces: vec![Workspace::new(0), Workspace::new(1), Workspace::new(2)],
             current_workspace: 0,
             focus: FocusState::new(),
-            output: OutputState::default_virtual(),
+            output,
             running: false,
+            last_stack_cycle: None,
         }
     }
 
@@ -75,7 +87,9 @@ impl CompositorState {
     /// EventLoop 根据 `running` 控制 dispatch 循环，该方法是统一的启动边界。
     pub fn start(&mut self) {
         // backend 初始化必须发生在运行阶段，而不是纯状态构造阶段。
-        self.backend.init();
+        if let Some(backend) = &mut self.backend {
+            backend.init();
+        }
 
         // Lifecycle invariant: `running` 只在集中状态边界修改；退出路径也必须通过
         // 对应的统一状态操作更新它，不能由 backend 或 renderer 直接写入。
@@ -104,6 +118,29 @@ impl CompositorState {
     /// 返回当前 workspace 的稳定 ID。
     pub fn current_workspace_id(&self) -> u32 {
         self.current_workspace
+    }
+
+    /// 返回当前 workspace 的全部叠层视觉提示摘要。
+    pub fn slot_stack_summaries(&self) -> Vec<SlotStackSummary> {
+        let focused_slot = self.focus.window.is_some().then_some(self.focus.slot);
+        self.current_workspace()
+            .map(|workspace| workspace.slot_stack_summaries_with_focus(focused_slot))
+            .unwrap_or_default()
+    }
+
+    /// 读取最近一次成功的 stack 循环切换结果。
+    pub fn last_stack_cycle_outcome(&self) -> Option<StackCycleOutcome> {
+        self.last_stack_cycle
+    }
+
+    /// `last_stack_cycle_outcome()` 的简短别名，便于渲染层轮询最近一次结果。
+    pub fn last_stack_cycle(&self) -> Option<StackCycleOutcome> {
+        self.last_stack_cycle_outcome()
+    }
+
+    /// 取出最近一次 stack 循环切换结果，供一次性动画消费。
+    pub fn take_last_stack_cycle_outcome(&mut self) -> Option<StackCycleOutcome> {
+        self.last_stack_cycle.take()
     }
 
     /// 返回当前 OutputState 中的逻辑输出尺寸。
@@ -179,6 +216,28 @@ impl CompositorState {
         }
 
         assigned
+    }
+
+    /// 将当前焦点窗口移动到指定 slot，并让目标 slot 成为新的焦点位置。
+    ///
+    /// Workspace 负责更新源 slot 的 Stack active 索引以及目标 slot 的内容形态；
+    /// CompositorState 只在移动成功后统一刷新焦点，避免 State 与容器出现分叉。
+    pub fn move_focused_window_to_slot(&mut self, target_slot: u8) -> bool {
+        let Some(window) = self.focus.window else {
+            return false;
+        };
+        let source_slot = self.focus.slot;
+        let moved = self
+            .current_workspace_mut()
+            .map(|workspace| workspace.move_window_to_slot(window, source_slot, target_slot))
+            .unwrap_or(false);
+
+        if moved {
+            self.focus.set_slot(target_slot);
+            self.refresh_focus();
+        }
+
+        moved
     }
 
     /// 关闭当前焦点窗口，并修复 workspace 容器与焦点状态。
@@ -405,27 +464,72 @@ impl CompositorState {
         }
     }
 
-    /// 在当前焦点 slot 的 stack 中切换 active window。
+    /// 在指定 slot 中按方向循环切换 stack，并返回动画所需的纯数据结果。
     ///
-    /// stack 状态只存在于 Workspace；CompositorState 在切换后仅同步 focus.window。
-    pub fn next_in_stack(&mut self) {
-        // 先复制 slot，避免可变借用 workspace 时读取 self.focus。
-        let slot = self.focus.slot;
-
-        // Workspace 负责区分 Empty、Single 和 Stack，并返回最终可见窗口。
-        let window = self
+    /// 指定 slot 不等于当前焦点 slot 时只改变该 stack；只有当前焦点正落在目标
+    /// slot 时才同步 `focus.window`，避免后台 slot 的切换抢走键盘焦点。
+    pub fn cycle_stack(
+        &mut self,
+        slot: u8,
+        direction: StackCycleDirection,
+    ) -> Option<StackCycleOutcome> {
+        let outcome = self
             .current_workspace_mut()
-            .and_then(|workspace| workspace.next_in_stack(slot));
+            .and_then(|workspace| workspace.cycle_stack(slot, direction));
 
-        // 切换成功后只更新 window，workspace 与 slot 保持不变。
-        if let Some(window) = window {
-            self.focus.set_window(Some(window));
+        let Some(outcome) = outcome else {
+            return None;
+        };
+
+        if self.focus.window.is_some() && self.focus.slot == slot {
+            self.focus.set_window(Some(outcome.to_window));
+        }
+        self.last_stack_cycle = Some(outcome);
+        println!(
+            "[Stack] workspace={}, slot={}, {:?}: {} -> {}, index={}/{}",
+            outcome.workspace_id,
+            outcome.slot,
+            outcome.direction,
+            outcome.from_window,
+            outcome.to_window,
+            outcome.new_index,
+            outcome.stack_len
+        );
+        Some(outcome)
+    }
+
+    /// 在当前焦点 slot 中循环切换 stack。
+    pub fn cycle_focused_stack(
+        &mut self,
+        direction: StackCycleDirection,
+    ) -> Option<StackCycleOutcome> {
+        let slot = self.focus.slot;
+        self.cycle_stack(slot, direction)
+    }
+
+    /// 在当前焦点 slot 的 stack 中切换到下一个 active window。
+    pub fn next_in_stack(&mut self) {
+        if self
+            .cycle_focused_stack(StackCycleDirection::Next)
+            .is_none()
+        {
             println!(
-                "[Focus] workspace={}, slot={}, window={:?}",
-                self.focus.workspace, self.focus.slot, self.focus.window
+                "[Compositor] No stack/window in focused slot {}",
+                self.focus.slot
             );
-        } else {
-            println!("[Compositor] No stack/window in focused slot {}", slot);
+        }
+    }
+
+    /// 在当前焦点 slot 的 stack 中切换到上一个 active window。
+    pub fn prev_in_stack(&mut self) {
+        if self
+            .cycle_focused_stack(StackCycleDirection::Prev)
+            .is_none()
+        {
+            println!(
+                "[Compositor] No stack/window in focused slot {}",
+                self.focus.slot
+            );
         }
     }
 
@@ -468,6 +572,18 @@ impl CompositorState {
         self.refresh_focus();
     }
 
+    /// 将当前 workspace 的 Split 比例设为目标值，并执行安全钳制。
+    pub fn adjust_split_ratio(&mut self, ratio: f32) {
+        if let Some(workspace) = self.current_workspace_mut() {
+            workspace.set_split_ratio(ratio);
+        }
+    }
+
+    /// 将当前 workspace 的 Split 比例恢复为默认值 0.5。
+    pub fn reset_split_ratio(&mut self) {
+        self.adjust_split_ratio(DEFAULT_SPLIT_RATIO);
+    }
+
     /// 用 session 中的纯数据替换可恢复状态。
     ///
     /// backend、output 和 running 不在参数中，因此不会被 session 覆盖或重建。
@@ -486,6 +602,9 @@ impl CompositorState {
 
         // workspace 集合整体替换，backend、output 和 running 保持当前运行期实例。
         self.workspaces = workspaces;
+
+        // 恢复不是一次新的 stack 动画，不能把旧运行期结果泄漏到新 session。
+        self.last_stack_cycle = None;
 
         // 最后统一修正无效 slot、空窗口或 stack active window 对应关系。
         self.refresh_focus();
@@ -631,12 +750,7 @@ impl State {
     /// 测试窗口用于当前无真实 Wayland client 阶段验证布局和焦点；
     /// 程序入口随后可用 session 数据替换这些默认纯数据状态。
     pub fn new() -> Self {
-        let mut state = Self {
-            compositor: CompositorState::new(),
-            registry: WindowRegistry::new(),
-            surfaces: SurfaceRegistry::new(),
-            clients: ClientRegistry::new(),
-        };
+        let mut state = Self::with_compositor(CompositorState::new());
 
         // 通过统一 spawn 入口创建窗口，确保 registry 与 workspace 分配保持同步。
         for _ in 0..3 {
@@ -644,6 +758,20 @@ impl State {
         }
 
         state
+    }
+
+    /// 为持有自身后端的入口建立空工作区和注册表，首个真实窗口到达时才分配 ID。
+    pub(crate) fn new_empty(size: OutputSize) -> Self {
+        Self::with_compositor(CompositorState::with_backend(None, OutputState::new(size)))
+    }
+
+    fn with_compositor(compositor: CompositorState) -> Self {
+        Self {
+            compositor,
+            registry: WindowRegistry::new(),
+            surfaces: SurfaceRegistry::new(),
+            clients: ClientRegistry::new(),
+        }
     }
 
     /// 注册一个自动分配 ID 的 client 占位记录。
@@ -1041,6 +1169,63 @@ impl State {
         DebugBundle::from_state(self)
     }
 
+    /// 返回当前 workspace 的叠层视觉提示摘要。
+    pub fn slot_stack_summaries(&self) -> Vec<SlotStackSummary> {
+        self.compositor.slot_stack_summaries()
+    }
+
+    /// 读取最近一次成功的 stack 循环切换结果。
+    pub fn last_stack_cycle_outcome(&self) -> Option<StackCycleOutcome> {
+        self.compositor.last_stack_cycle_outcome()
+    }
+
+    /// `last_stack_cycle_outcome()` 的简短别名。
+    pub fn last_stack_cycle(&self) -> Option<StackCycleOutcome> {
+        self.last_stack_cycle_outcome()
+    }
+
+    /// 取出最近一次 stack 循环切换结果，供渲染动画一次性消费。
+    pub fn take_last_stack_cycle_outcome(&mut self) -> Option<StackCycleOutcome> {
+        self.compositor.take_last_stack_cycle_outcome()
+    }
+
+    /// `take_last_stack_cycle_outcome()` 的简短别名。
+    pub fn take_last_stack_cycle(&mut self) -> Option<StackCycleOutcome> {
+        self.take_last_stack_cycle_outcome()
+    }
+
+    /// 在指定 slot 中循环切换 stack，并返回切换结果。
+    pub fn cycle_stack(
+        &mut self,
+        slot: u8,
+        direction: StackCycleDirection,
+    ) -> Option<StackCycleOutcome> {
+        self.compositor.cycle_stack(slot, direction)
+    }
+
+    /// 在当前焦点 slot 中循环切换 stack，并返回切换结果。
+    pub fn cycle_focused_stack(
+        &mut self,
+        direction: StackCycleDirection,
+    ) -> Option<StackCycleOutcome> {
+        self.compositor.cycle_focused_stack(direction)
+    }
+
+    /// 将当前焦点窗口移动到指定 slot。
+    pub fn move_focused_window_to_slot(&mut self, target_slot: u8) -> bool {
+        self.compositor.move_focused_window_to_slot(target_slot)
+    }
+
+    /// 将当前 workspace 的 Split 比例设为目标值并安全钳制。
+    pub fn adjust_split_ratio(&mut self, ratio: f32) {
+        self.compositor.adjust_split_ratio(ratio);
+    }
+
+    /// 将当前 workspace 的 Split 比例恢复为默认值。
+    pub fn reset_split_ratio(&mut self) {
+        self.compositor.reset_split_ratio();
+    }
+
     /// 生成当前 compositor 状态的完整诊断文本。
     ///
     /// 该方法只是 `debug_bundle().pretty_print()` 的便捷封装。
@@ -1185,6 +1370,20 @@ impl State {
             Action::FocusSlot(slot) => self.compositor.focus_slot(slot),
             // stack active window 切换后由 CompositorState 同步 focus.window。
             Action::NextInStack => self.compositor.next_in_stack(),
+            // 上一个 stack window 与下一个方向对称，并保留同一结果查询入口。
+            Action::PrevInStack => self.compositor.prev_in_stack(),
+            // 显式方向动作可供触摸、IPC 或未来手势输入直接复用。
+            Action::CycleStack(direction) => {
+                self.compositor.cycle_focused_stack(direction);
+            }
+            // Split 比例动作使用目标值语义，并由 workspace 统一钳制。
+            Action::AdjustSplitRatio(ratio) => self.compositor.adjust_split_ratio(ratio),
+            // Reset 复用同一状态入口，确保默认值和边界处理一致。
+            Action::ResetSplitRatio => self.compositor.reset_split_ratio(),
+            // 跨 slot 移动由 CompositorState 同时更新源 stack、目标 stack 与 focus。
+            Action::MoveFocusedWindowToSlot(slot) => {
+                self.compositor.move_focused_window_to_slot(slot);
+            }
             // 循环布局只修改当前 workspace.layout，并保持 slot 内容不变。
             Action::CycleLayout => self.compositor.cycle_layout(),
             // 显式 Fullscreen 设置复用统一布局入口和焦点刷新流程。
@@ -1213,13 +1412,111 @@ mod tests {
         SessionWorkspace,
     };
     use crate::core::{
+        action::Action,
         command::{CommandResult, CoreCommand},
         layout::OutputSize,
         render::RenderCommand,
         surface::SurfaceRole,
         validator::ValidationIssueKind,
-        workspace::LayoutMode,
+        workspace::{LayoutMode, SlotContent, StackCycleDirection},
     };
+
+    /// 验证循环切换会更新焦点并在 State 上保留完整 outcome。
+    #[test]
+    fn stack_cycle_outcome_is_retained_on_state() {
+        let mut state = State::new();
+        state.compositor.assign_window_to_current_workspace(4);
+        state.compositor.assign_window_to_current_workspace(5);
+
+        // 第五个窗口进入 slot 0 stack 后成为当前焦点，Prev 应回到历史窗口 1。
+        let outcome = state
+            .cycle_focused_stack(StackCycleDirection::Prev)
+            .expect("当前焦点 slot 的二元素 stack 必须可循环");
+        assert_eq!(outcome.workspace_id, 0);
+        assert_eq!(outcome.slot, 0);
+        assert_eq!(outcome.from_window, 5);
+        assert_eq!(outcome.to_window, 1);
+        assert_eq!(outcome.new_index, 0);
+        assert_eq!(outcome.stack_len, 2);
+        assert_eq!(state.compositor.focus.window, Some(1));
+        assert_eq!(state.last_stack_cycle(), Some(outcome));
+
+        // 通过 Action 入口再次 Next，结果仍应替换为最新一次成功切换。
+        state.dispatch_action(Action::CycleStack(StackCycleDirection::Next));
+        assert_eq!(
+            state.last_stack_cycle().map(|result| result.to_window),
+            Some(5)
+        );
+    }
+
+    /// 验证 Split 比例动作会钳制边界，并支持恢复默认值。
+    #[test]
+    fn split_ratio_actions_clamp_and_reset() {
+        let mut state = State::new();
+
+        state.dispatch_action(Action::AdjustSplitRatio(0.7));
+        assert_eq!(
+            state.compositor.current_workspace().unwrap().split_ratio,
+            0.7
+        );
+
+        state.dispatch_action(Action::AdjustSplitRatio(0.9));
+        assert_eq!(
+            state.compositor.current_workspace().unwrap().split_ratio,
+            0.75
+        );
+
+        state.dispatch_action(Action::AdjustSplitRatio(0.1));
+        assert_eq!(
+            state.compositor.current_workspace().unwrap().split_ratio,
+            0.25
+        );
+
+        state.dispatch_action(Action::ResetSplitRatio);
+        assert_eq!(
+            state.compositor.current_workspace().unwrap().split_ratio,
+            0.5
+        );
+    }
+
+    /// 验证 State 摘要会标记当前焦点 stack，并暴露 active window 与总数。
+    #[test]
+    fn state_slot_stack_summaries_mark_focused_stack() {
+        let mut state = State::new();
+        state.compositor.assign_window_to_current_workspace(4);
+        state.compositor.assign_window_to_current_workspace(5);
+
+        let summaries = state.slot_stack_summaries();
+        assert_eq!(summaries.len(), 4);
+        assert_eq!(summaries[0].active_index, 1);
+        assert_eq!(summaries[0].total_windows, 2);
+        assert_eq!(summaries[0].active_window, Some(5));
+        assert!(summaries[0].is_focused);
+        assert!(!summaries[1].is_focused);
+    }
+
+    /// 验证 Action 跨 slot 移动会更新源内容、目标 active 和焦点。
+    #[test]
+    fn move_focused_window_to_slot_updates_source_target_and_focus() {
+        let mut state = State::new();
+
+        // 初始焦点是 slot 0 的窗口 1，目标 slot 1 已有窗口 2。
+        state.dispatch_action(Action::MoveFocusedWindowToSlot(1));
+
+        assert!(matches!(
+            state.compositor.current_workspace().unwrap().slots[0].content,
+            SlotContent::Empty
+        ));
+        let SlotContent::Stack(target) =
+            &state.compositor.current_workspace().unwrap().slots[1].content
+        else {
+            panic!("目标已有窗口时必须形成 Stack");
+        };
+        assert_eq!(target.windows, vec![2, 1]);
+        assert_eq!(target.active, 1);
+        assert_eq!(state.compositor.focus.slot, 1);
+        assert_eq!(state.compositor.focus.window, Some(1));
+    }
 
     /// 验证关闭焦点窗口后，CompositorState 会刷新到下一个已占用 slot。
     #[test]
@@ -1569,6 +1866,7 @@ mod tests {
             workspaces: vec![SessionWorkspace {
                 id: 0,
                 layout: SessionLayoutMode::Fullscreen,
+                split_ratio: 0.5,
                 slots: vec![SessionSlot {
                     id: 0,
                     content: SessionSlotContent::Single(42),

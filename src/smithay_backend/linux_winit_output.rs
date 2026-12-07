@@ -181,7 +181,7 @@ fn target_readback_region(
     let gl_y = i32::try_from(output_height - element_height).ok()?;
     let width = i32::try_from(element_width).ok()?;
     let height = i32::try_from(element_height).ok()?;
-    Some(Rectangle::from_loc_and_size((0, gl_y), (width, height)))
+    Some(Rectangle::new((0, gl_y).into(), (width, height).into()))
 }
 
 /// 描述两幅回读之间的紧凑关系：长度、首个差异坐标、行/列/180 度翻转与全黑状态。

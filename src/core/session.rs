@@ -5,10 +5,14 @@
 //! 加载时会把可变长度 JSON slot 列表规范化回 Workspace 固定的 `[Slot; 4]`。
 
 use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::{
     focus::FocusState,
-    workspace::{LayoutMode, SlotContent, Stack, WindowId, Workspace},
+    workspace::{DEFAULT_SPLIT_RATIO, LayoutMode, SlotContent, Stack, WindowId, Workspace},
 };
 
 /// 可写入 JSON 的完整 session 根对象。
@@ -22,6 +26,110 @@ pub struct SessionState {
     pub workspaces: Vec<SessionWorkspace>,
     /// WindowRegistry 下一次应分配的 ID。
     pub next_window_id: WindowId,
+}
+
+impl SessionState {
+    /// 从 JSON 文件加载 session；文件缺失、读取失败或 JSON 非法都会返回错误。
+    pub fn load_from_path(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        let contents = fs::read_to_string(path)?;
+        serde_json::from_str(&contents)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    /// 将 session 以 pretty JSON 安全写入文件。
+    ///
+    /// JSON 先完整序列化到内存，再写入目标目录中的新临时文件并同步；只有全部
+    /// 写入成功后才替换目标文件，因此序列化或写入失败不会截断已有文件。
+    pub fn save_to_path(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = path.as_ref();
+        if path.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "session destination must be a file path",
+            ));
+        }
+        let json = serde_json::to_vec_pretty(self)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let (temporary_path, mut temporary_file) = create_temporary_file(path)?;
+
+        let write_result = (|| {
+            temporary_file.write_all(&json)?;
+            temporary_file.sync_all()?;
+            drop(temporary_file);
+            replace_file(&temporary_path, path)
+        })();
+
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temporary_path);
+        }
+        write_result
+    }
+}
+
+static TEMPORARY_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn create_temporary_file(path: &Path) -> io::Result<(PathBuf, File)> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("session");
+
+    for _ in 0..100 {
+        let id = TEMPORARY_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temporary_path = parent.join(format!(".{name}.{id}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary_path)
+        {
+            Ok(file) => return Ok((temporary_path, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique session temporary file",
+    ))
+}
+
+fn replace_file(temporary_path: &Path, destination: &Path) -> io::Result<()> {
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(temporary_path, destination)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        // Windows does not allow rename() to replace an existing file. Move the old
+        // destination aside first, and restore it if installing the new file fails.
+        let backup_path = destination.with_extension(format!(
+            "session-backup-{}",
+            TEMPORARY_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let had_destination = destination.exists();
+        if had_destination {
+            fs::rename(destination, &backup_path)?;
+        }
+
+        match fs::rename(temporary_path, destination) {
+            Ok(()) => {
+                if had_destination {
+                    let _ = fs::remove_file(backup_path);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if had_destination {
+                    let _ = fs::rename(&backup_path, destination);
+                }
+                Err(error)
+            }
+        }
+    }
 }
 
 /// FocusState 的可序列化镜像。
@@ -42,8 +150,16 @@ pub struct SessionWorkspace {
     pub id: u32,
     /// 可序列化布局模式。
     pub layout: SessionLayoutMode,
+    /// Split 布局比例；旧 session 缺少该字段时回退到 0.5。
+    #[serde(default = "default_split_ratio")]
+    pub split_ratio: f32,
     /// JSON 中使用 Vec，加载时会重新规范化为固定四个 slot。
     pub slots: Vec<SessionSlot>,
+}
+
+/// 旧 session JSON 缺少 split_ratio 时使用的兼容默认值。
+fn default_split_ratio() -> f32 {
+    DEFAULT_SPLIT_RATIO
 }
 
 /// LayoutMode 的 session 表示。
@@ -156,6 +272,7 @@ pub fn workspace_to_session(workspace: &Workspace) -> SessionWorkspace {
     SessionWorkspace {
         id: workspace.id,
         layout: layout_to_session(workspace.layout),
+        split_ratio: workspace.effective_split_ratio(),
         slots,
     }
 }
@@ -168,6 +285,7 @@ pub fn workspace_from_session(session: &SessionWorkspace) -> Workspace {
     // 先建立完整合法的默认 Workspace，确保无论 session slots 数量如何都有四个 slot。
     let mut workspace = Workspace::new(session.id);
     workspace.layout = layout_from_session(session.layout);
+    workspace.set_split_ratio(session.split_ratio);
 
     // 只接受固定模型支持的 slot ID 0..=3。
     for session_slot in session.slots.iter().filter(|slot| slot.id < 4) {
@@ -192,22 +310,39 @@ pub fn workspace_from_session(session: &SessionWorkspace) -> Workspace {
 #[cfg(test)]
 mod tests {
     use super::{
-        SessionLayoutMode, SessionSlot, SessionSlotContent, SessionWorkspace,
-        workspace_from_session, workspace_to_session,
+        SessionFocus, SessionLayoutMode, SessionSlot, SessionSlotContent, SessionState,
+        SessionWorkspace, workspace_from_session, workspace_to_session,
     };
-    use crate::core::workspace::{SlotContent, Stack, Workspace};
+    use crate::core::workspace::{DEFAULT_SPLIT_RATIO, SlotContent, Stack, Workspace};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn unique_temp_path(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "sky_mirror_session_{}_{}_{}.json",
+            std::process::id(),
+            id,
+            label
+        ))
+    }
 
     /// 验证 workspace 经过 session 纯数据往返转换后完整保留 stack 状态。
     #[test]
     fn workspace_session_round_trip_preserves_stack() {
         let mut workspace = Workspace::new(0);
+        workspace.set_split_ratio(0.7);
         workspace.slots[0].content = SlotContent::Stack(Stack {
             windows: vec![10, 11],
             active: 1,
         });
 
         let session = workspace_to_session(&workspace);
+        assert_eq!(session.split_ratio, 0.7);
         let restored = workspace_from_session(&session);
+        assert_eq!(restored.split_ratio, 0.7);
 
         let SlotContent::Stack(stack) = &restored.slots[0].content else {
             panic!("session 恢复后 slot 0 必须仍然是 Stack");
@@ -223,12 +358,29 @@ mod tests {
         assert_eq!(restored.slot_window(0), Some(11));
     }
 
+    /// 验证旧 session JSON 缺少 split_ratio 时仍按 0.5 恢复。
+    #[test]
+    fn old_session_json_defaults_split_ratio() {
+        let json = r#"{
+            "id": 9,
+            "layout": "Split",
+            "slots": []
+        }"#;
+        let session: SessionWorkspace =
+            serde_json::from_str(json).expect("旧 session JSON 必须仍能反序列化");
+
+        assert_eq!(session.split_ratio, DEFAULT_SPLIT_RATIO);
+        let restored = workspace_from_session(&session);
+        assert_eq!(restored.split_ratio, DEFAULT_SPLIT_RATIO);
+    }
+
     /// 验证 session 缺少 slot 时，恢复逻辑会补齐固定的四个 Empty slot。
     #[test]
     fn workspace_from_session_pads_missing_slots_with_empty() {
         let session = SessionWorkspace {
             id: 3,
             layout: SessionLayoutMode::Fullscreen,
+            split_ratio: DEFAULT_SPLIT_RATIO,
             slots: vec![SessionSlot {
                 id: 0,
                 content: SessionSlotContent::Single(42),
@@ -249,5 +401,129 @@ mod tests {
                 .iter()
                 .all(|slot| matches!(slot.content, SlotContent::Empty))
         );
+    }
+
+    #[test]
+    fn session_state_file_round_trip() {
+        let path = unique_temp_path("round-trip");
+        let state = SessionState {
+            current_workspace: 7,
+            focus: SessionFocus {
+                workspace: 7,
+                slot: 2,
+                window: Some(42),
+            },
+            workspaces: vec![SessionWorkspace {
+                id: 7,
+                layout: SessionLayoutMode::Split,
+                split_ratio: 0.65,
+                slots: vec![SessionSlot {
+                    id: 2,
+                    content: SessionSlotContent::Single(42),
+                }],
+            }],
+            next_window_id: 43,
+        };
+
+        state
+            .save_to_path(&path)
+            .expect("session save must succeed");
+        let loaded = SessionState::load_from_path(&path).expect("session load must succeed");
+
+        assert_eq!(loaded.current_workspace, state.current_workspace);
+        assert_eq!(loaded.focus.workspace, state.focus.workspace);
+        assert_eq!(loaded.focus.slot, state.focus.slot);
+        assert_eq!(loaded.focus.window, state.focus.window);
+        assert_eq!(loaded.next_window_id, state.next_window_id);
+        assert_eq!(loaded.workspaces.len(), 1);
+        assert_eq!(loaded.workspaces[0].split_ratio, 0.65);
+        assert_eq!(loaded.workspaces[0].slots[0].id, 2);
+        assert!(matches!(
+            loaded.workspaces[0].slots[0].content,
+            SessionSlotContent::Single(42)
+        ));
+
+        fs::remove_file(path).expect("test session file must be cleaned up");
+    }
+
+    #[test]
+    fn session_state_file_missing_returns_error() {
+        let path = unique_temp_path("missing");
+        let error = SessionState::load_from_path(&path).expect_err("missing file must error");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn session_state_file_malformed_json_returns_invalid_data() {
+        let path = unique_temp_path("malformed");
+        fs::write(&path, b"{ not valid json").expect("test fixture must be writable");
+
+        let error = SessionState::load_from_path(&path).expect_err("malformed JSON must error");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+
+        fs::remove_file(path).expect("test session file must be cleaned up");
+    }
+
+    #[test]
+    fn session_state_file_rejects_directory_destination() {
+        let path = unique_temp_path("directory");
+        fs::create_dir(&path).expect("test directory must be creatable");
+
+        let state = SessionState {
+            current_workspace: 0,
+            focus: SessionFocus {
+                workspace: 0,
+                slot: 0,
+                window: None,
+            },
+            workspaces: Vec::new(),
+            next_window_id: 1,
+        };
+        let error = state
+            .save_to_path(&path)
+            .expect_err("directory destination must be rejected");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(path.is_dir(), "directory destination must remain intact");
+        fs::remove_dir(path).expect("test directory must be cleaned up");
+    }
+
+    #[test]
+    fn session_state_file_overwrite_replaces_previous_state() {
+        let path = unique_temp_path("overwrite");
+        let first = SessionState {
+            current_workspace: 1,
+            focus: SessionFocus {
+                workspace: 1,
+                slot: 0,
+                window: None,
+            },
+            workspaces: Vec::new(),
+            next_window_id: 2,
+        };
+        let second = SessionState {
+            current_workspace: 9,
+            focus: SessionFocus {
+                workspace: 9,
+                slot: 3,
+                window: Some(99),
+            },
+            workspaces: Vec::new(),
+            next_window_id: 100,
+        };
+
+        first
+            .save_to_path(&path)
+            .expect("initial save must succeed");
+        second
+            .save_to_path(&path)
+            .expect("overwrite save must succeed");
+        let loaded = SessionState::load_from_path(&path).expect("overwritten file must load");
+
+        assert_eq!(loaded.current_workspace, 9);
+        assert_eq!(loaded.focus.window, Some(99));
+        assert_eq!(loaded.next_window_id, 100);
+
+        fs::remove_file(path).expect("test session file must be cleaned up");
     }
 }

@@ -1,0 +1,113 @@
+# Sky Mirror Nested 上手指南
+
+`sky_mirror_nested` 是基于 Nested Wayland 模式的手机卡片叠式工作区：窗口以卡片形式堆叠在同一画布上，可沿 Z 轴循环翻页。
+
+## 快速开箱
+
+在 Linux Wayland 桌面或 WSL2 + WSLg 的终端中进入仓库根目录。首次编译需要 Rust、Cargo 和项目的 Linux 开发库。默认终端是 `foot`，请先安装它。
+
+1. 运行 `./scripts/run_sky_mirror.sh`。脚本优先复用 release 可执行文件，首次缺少时会先编译，再打开 Sky Mirror 窗口。
+2. 点击 Sky Mirror 画布，按 **Alt+Enter** 打开终端，再按 **Alt+Shift+Enter** 在当前槽位叠加第二个终端。用 **Alt+J** 和 **Alt+K** 在两张卡片之间翻页。
+3. 如需修改默认值，运行 `./scripts/run_sky_mirror.sh --init-config`。此命令只初始化配置并退出，保留已有文件。
+
+更新源码后可用 `--build` 重新构建。调试版使用 `--debug`，也可以与 `--build` 组合。脚本依次检查已有的 `XDG_RUNTIME_DIR`、`/mnt/wslg/runtime-dir` 和 `/run/user/$(id -u)`，使用宿主的 `WAYLAND_DISPLAY`（默认 `wayland-0`）。
+
+若从另一终端接入，请使用相同的 `XDG_RUNTIME_DIR`，并把启动日志中 `SKY_MIRROR_WAYLAND_DISPLAY=` 后的名称传给客户端，例如日志显示 `wayland-1` 时运行 `WAYLAND_DISPLAY=wayland-1 foot`。
+
+## 快捷键速查
+
+| 快捷键 | 操作 |
+| --- | --- |
+| `Alt+Enter` | 用配置的终端命令打开新窗口 |
+| `Alt+Shift+Enter` | 在当前槽位叠加新终端 |
+| `Alt+Q` | 向聚焦窗口发送关闭请求，客户端可以推迟或取消 |
+| `Alt+1` 至 `Alt+4` | 聚焦指定槽位 |
+| `Alt+Shift+1` 至 `Alt+Shift+4` | 将聚焦窗口移到指定槽位 |
+| `Alt+J` / `Alt+K` | 在当前槽位的叠层中翻到下一张 / 上一张 |
+| `Alt+垂直滚轮` | 滚动翻页，普通滚轮事件转发给客户端 |
+| `Alt+Space` 或 `Alt+L` | 循环切换布局 |
+| `Alt+F` / `Alt+S` / `Alt+G` | 直接切换到全屏 / 分屏 / 网格布局 |
+| `Alt+[` 或 `Alt+-` | 左侧分屏比例减少 5 个百分点，最低 25% |
+| `Alt+]` 或 `Alt+=` | 左侧分屏比例增加 5 个百分点，最高 75% |
+| `Alt+V` | 循环切换翻页特效 |
+| `Alt+T` | 循环切换主题预设 |
+| `Alt+/` | 显示或隐藏快捷键帮助 |
+
+若宿主桌面截获组合键，请先点击 nested 窗口，并检查宿主的全局快捷键设置。
+
+## 当前桌面能力与限制
+
+在受控 nested 会话内，两个原生 Wayland 客户端可同时接入、使用会话内剪贴板、接收普通滚轮事件。合成器支持服务端装饰。调整宿主窗口大小或拖动分屏分割线时，合成器会更新布局并通知客户端按新尺寸绘制。礼貌关窗由客户端响应 `Alt+Q` 的关闭请求。
+
+此入口依赖已有 Wayland 宿主，不含 DRM/KMS 独立桌面会话和 XWayland。翻页时当前槽位需要有多张卡片。
+
+## 翻页特效与缓动曲线
+
+卡片动画引擎提供九种翻页特效，`CardFlipStyle::next()` 会按下面的顺序循环切换：
+
+| 特效 | 视觉表现 | 默认曲线 |
+| --- | --- | --- |
+| `DepthStack` | 景深卡片叠，旧卡侧滑缩小，新卡浮现 | `CubicOut` |
+| `VerticalSwipe` | 上下滑页 | `Spring` |
+| `CarouselSlide` | 横向无缝轮播 | `EaseInOut` |
+| `CardDeck` | 旧卡下沉，新卡抽牌覆盖 | `CubicOut` |
+| `ZoomPop` | 缩放弹出 | `Overshoot` |
+| `CrossFade` | 微缩放淡入淡出 | `EaseInOut` |
+| `TiltFly` | 旧卡大幅横向飞出并缩小，新卡从对侧回正 | `CubicOut` |
+| `WaveSlide` | 新旧卡沿垂直方向反向错位 | `Spring` |
+| `BookFlip` | 旧卡横向挤压收缩，新卡从缩小状态展开 | `Overshoot` |
+
+缓动曲线包括 `CubicOut`、`Spring`、`Overshoot` 和 `EaseInOut`。调用方可以通过
+`CardAnimationEngine::trigger_card_flip_with_style_and_curve` 覆盖风格的默认曲线，
+并传入毫秒时长。时长会被限制在 `60..=800ms`，旧的
+`trigger_card_flip` 与 `trigger_card_flip_with_style` 入口继续使用默认风格和 `240ms`。
+
+## 配置文件
+
+配置文件默认位于 `~/.config/sky-mirror/config.json`。如果设置了 `XDG_CONFIG_HOME`，程序和启动脚本使用该目录下的 `sky-mirror/config.json`。
+
+下面的示例可直接复制后按需修改：
+
+```json
+{
+  "theme": {
+    "background": "#0F1117",
+    "focused_border": "#5EEAD4",
+    "unfocused_border": "#262B38",
+    "dot_active": "#5EEAD4",
+    "dot_inactive": "#64748B",
+    "slot_gap_px": 8,
+    "border_width_px": 2
+  },
+  "animation": {
+    "enabled": true,
+    "flip_style": "depth_stack",
+    "card_flip_duration_ms": 240,
+    "layout_transition_duration_ms": 200,
+    "scroll_cooldown_ms": 120
+  },
+  "default_split_ratio": 0.5,
+  "terminal_command": "foot",
+  "default_width": 1280,
+  "default_height": 720
+}
+```
+
+支持 `#RRGGBB` 和 `#RRGGBBAA` 颜色格式。动画时长、滚轮冷却时间和默认分割比例超出支持范围时会自动钳制；缺失配置或配置文件无法读取时使用默认值。
+
+## 受控 smoke 验证
+
+在已有 Wayland 宿主合成器的终端执行下面的命令。
+
+```bash
+# Optional: set these explicitly for a non-default Wayland session.
+# export XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir
+# export WAYLAND_DISPLAY=wayland-0
+./scripts/smoke_nested.sh
+```
+
+脚本会优先使用已设置的 `XDG_RUNTIME_DIR`，否则探测 WSLg 的 `/mnt/wslg/runtime-dir`，再探测桌面会话的 `/run/user/$(id -u)`；`WAYLAND_DISPLAY` 默认使用 `wayland-0`。它会构建并启动 Nested 合成器，使用两个独立的 `foot` 进程连接脚本打印出的私有 socket，并在一个有界启动 deadline 内等待客户端接入、XDG toplevel 接管、SHM 导入、`wl_buffer.release` 与 frame callback done 事件排队。server 标记带有 Core 窗口 ID，脚本会为两个不同窗口分别核对这些事件。随后脚本只终止第一个 client，等待其窗口清理标记，再确认第二个 client 在有限 smoke 窗口内保持存活。标记是 server 侧 callback 或清理观察，只证明本次受控链路，不代表 client 已消费事件，也不代表长期稳定性。
+
+默认启动 deadline 为 15 秒，成功后的保持窗口为 3 秒，进程回收 deadline 为 2 秒。可通过 `SKY_MIRROR_SMOKE_STARTUP_TIMEOUT_SEC`、`SKY_MIRROR_SMOKE_HOLD_SEC` 和 `SKY_MIRROR_SMOKE_REAP_TIMEOUT_SEC` 调整正整数预算。宿主 Wayland socket 或 `cargo`、`stdbuf`、`foot` 缺失时脚本输出明确的 `SKIP`。构建失败、Winit 宿主初始化、双客户端生命周期或后续运行失败时脚本输出明确的 `FAIL`，并保留合成器与两个客户端日志路径。
+
+这个 smoke 脚本不注入键盘或指针事件，也不验证宿主窗口焦点、槽位点击或 Split 分割线拖拽。它不能作为物理输入成功的证据。R3 输入审计使用 `sky_mirror_nested` 的窄范围单元测试覆盖快捷键状态清理与分割线按钮 owner 规则；缺少 GUI 注入工具时，不把 smoke 结果外推为真实键盘或指针验证。
