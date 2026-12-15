@@ -73,6 +73,12 @@ impl NestedCompositor {
         else {
             return;
         };
+        let mut placed = positioner;
+        if surface.get_parent_surface().as_ref() == Some(&root)
+            && let Some(view) = self.windows.get(&id).and_then(|w| w.views.current)
+        {
+            placed.anchor_rect = view.popup_anchor(rect, positioner.anchor_rect);
+        }
         let parent = window_origin(rect) + get_popup_toplevel_coords(&kind);
         let bounds = Rectangle::new(
             (-parent.x, -parent.y).into(),
@@ -84,7 +90,7 @@ impl NestedCompositor {
         );
         surface.with_pending_state(|pending| {
             pending.positioner = positioner;
-            pending.geometry = positioner.get_unconstrained_geometry(bounds);
+            pending.geometry = placed.get_unconstrained_geometry(bounds);
         });
     }
 

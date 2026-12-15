@@ -3290,6 +3290,48 @@ mod linux_nested {
         }
 
         #[test]
+        fn scaled_parent_moves_the_menu_anchor_but_not_the_submenu_or_menu_size() {
+            // 真实 SHM 客户区只有全屏槽的一半。菜单尺寸是自己的逻辑大小，不能一起放大。
+            let (mut display, mut state) = server();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            let (root, mut parent) = client.xdg_surface();
+            let _top = parent.get_toplevel(&qh, ());
+            root.commit();
+            client.pump(&mut display, &mut state);
+            parent.set_window_geometry(8, 12, 392, 292);
+            client.attach_shm(&root, 408, 316);
+            client.pump(&mut display, &mut state);
+            let rect = state.current_placements()[0].2;
+            assert_eq!((rect.width, rect.height), (784, 584));
+            let pos = client
+                .events
+                .shell
+                .as_ref()
+                .unwrap()
+                .create_positioner(&qh, ());
+            pos.set_size(90, 60);
+            pos.set_anchor_rect(15, 10, 10, 8);
+            pos.set_anchor(xdg_positioner::Anchor::BottomRight);
+            pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+            let mut active = Vec::new();
+            for expected in [(50, 36, 90, 60), (25, 18, 90, 60)] {
+                let (surface, shell) = client.xdg_surface();
+                let popup = shell.get_popup(Some(&parent), &pos, &qh, ());
+                surface.commit();
+                client.pump(&mut display, &mut state);
+                assert_eq!(client.events.popup_geometry.last(), Some(&expected));
+                client.attach_shm(&surface, 90, 60);
+                client.pump(&mut display, &mut state);
+                active.push((popup, parent, surface));
+                parent = shell;
+            }
+            // 两层弹窗的累计位置参与真实 surface-tree 命中，覆盖区最上层是子菜单。
+            let (_, origin) = state.popup_under((84., 63.).into()).unwrap();
+            assert_eq!(origin, (83., 62.).into());
+        }
+
+        #[test]
         fn popup_initial_configure_and_reposition_reach_client() {
             let (mut display, mut state) = server();
             let mut client = TestClient::connect(&mut display, &mut state);
@@ -3298,9 +3340,9 @@ mod linux_nested {
             let _window = parent.get_toplevel(&qh, ());
             parent_surface.commit();
             client.pump(&mut display, &mut state);
-            client.attach_buffer(&parent_surface);
+            // 此用例保持 1:1，锚框完全位于父窗口客户区内。
+            client.attach_shm(&parent_surface, 784, 584);
             client.pump(&mut display, &mut state);
-
             let (surface, xdg) = client.xdg_surface();
             let positioner = client
                 .events

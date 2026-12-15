@@ -110,6 +110,27 @@ impl SurfaceView {
         })
     }
 
+    /// 顶层位置器以客户区原点为基准。只缩放锚框，不缩放菜单纹理及其子菜单。
+    /// 分别换算两条边，避免非整倍缩放时右边缘出现额外的舍入偏差。
+    pub(super) fn popup_anchor(
+        self,
+        rect: Rect,
+        anchor: Rectangle<i32, Logical>,
+    ) -> Rectangle<i32, Logical> {
+        let axis = |start: i32, span: i32, source: i32, target: u32| {
+            let convert = |edge: i32| {
+                (f64::from(edge.clamp(0, source)) * f64::from(target) / f64::from(source)).round()
+                    as i32
+            };
+            let left = convert(start);
+            let right = convert(start.saturating_add(span));
+            (left, (right - left).max(1))
+        };
+        let (x, w) = axis(anchor.loc.x, anchor.size.w, self.src.size.w, rect.width);
+        let (y, h) = axis(anchor.loc.y, anchor.size.h, self.src.size.h, rect.height);
+        Rectangle::new((x, y).into(), (w, h).into())
+    }
+
     /// Smithay 0.7 的静态纹理元素以目标大小为变换支点。先在完整源图内旋转，
     /// 再换算到该元素的支点，避免非正向缓冲区在卡片缩放时采到纹理之外。
     pub(super) fn element_src(self, dst: Size<i32, Logical>) -> Rectangle<f64, Logical> {
