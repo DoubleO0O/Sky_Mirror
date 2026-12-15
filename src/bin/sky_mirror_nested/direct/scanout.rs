@@ -1,0 +1,479 @@
+//! 仅管理一条 KMS 连接。两个 dumb buffer 交替扫描，既不把真实设备交给
+//! Core，也不要求 VM 驱动能把 EGL 纹理直接导出为可扫描的 DMA-BUF。
+
+use std::{
+    cell::Cell,
+    io,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    path::Path,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+use smithay::{
+    backend::session::{Session, libseat::LibSeatSession},
+    reexports::{
+        calloop::{
+            Interest, LoopHandle, Mode as PollMode, PostAction, RegistrationToken, generic::Generic,
+        },
+        drm::{
+            self, Device as _, DriverCapability,
+            buffer::{Buffer, DrmFourcc},
+            control::{
+                Device as _, Event, Mode, ModeTypeFlags, PageFlipFlags, connector, crtc,
+                dumbbuffer::DumbBuffer, framebuffer,
+            },
+        },
+        rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl},
+    },
+    utils::{Physical, Size},
+};
+
+use super::{Batch, Result};
+
+/// ioctl 只借用 libseat 发出的描述符。不能自行 open、抢占 DRM master 或绕过 seat 权限。
+struct Card<'a>(BorrowedFd<'a>);
+
+impl AsFd for Card<'_> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0
+    }
+}
+
+impl drm::Device for Card<'_> {}
+impl drm::control::Device for Card<'_> {}
+
+/// 最后一个所有者释放时把原始 fd 交回 libseat。中途初始化失败也走同一条退出路径。
+struct Lease {
+    session: LibSeatSession,
+    fd: Option<OwnedFd>,
+    revoked: Cell<bool>,
+}
+
+impl Lease {
+    fn open(session: &LibSeatSession, path: &Path) -> Result<Rc<Self>> {
+        let mut session = session.clone();
+        let fd = session.open(path, OFlags::RDWR | OFlags::CLOEXEC | OFlags::NONBLOCK)?;
+        let lease = Rc::new(Self {
+            session,
+            fd: Some(fd),
+            revoked: Cell::new(false),
+        });
+        let card = lease.card()?;
+        // libseat 不一定传递 open 的 flags。保证事件就绪与实际 read 之间的竞争不会挂起主循环。
+        fcntl_setfl(&card, fcntl_getfl(&card)? | OFlags::NONBLOCK)?;
+        if card.get_driver_capability(DriverCapability::DumbBuffer)? == 0 {
+            return Err("当前 DRM 设备不支持 dumb buffer".into());
+        }
+        Ok(lease)
+    }
+
+    fn card(&self) -> io::Result<Card<'_>> {
+        if self.revoked.get() || !self.session.is_active() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "DRM seat 已暂停",
+            ));
+        }
+        self.fd
+            .as_ref()
+            .map(|fd| Card(fd.as_fd()))
+            .ok_or_else(|| io::Error::other("设备已关闭"))
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(fd) = self.fd.take()
+            && let Err(error) = self.session.close(fd)
+        {
+            eprintln!("[Sky Mirror] 归还 DRM 设备失败: {error}");
+        }
+    }
+}
+
+/// 记录本次接手的连接与原有 CRTC 状态；只还原由本会话改动过的 CRTC。
+struct Route {
+    connector: connector::Handle,
+    previous: crtc::Info,
+    mode: Mode,
+}
+
+impl Route {
+    fn find(card: &Card<'_>, size: Option<Size<i32, Physical>>) -> Result<Self> {
+        let resources = card.resource_handles()?;
+        let mut connected = None;
+        for &id in resources.connectors() {
+            let info = card.get_connector(id, true)?;
+            if info.state() == connector::State::Connected && connected.replace(info).is_some() {
+                return Err("直接会话当前只支持一个已连接输出，未接管多个屏幕".into());
+            }
+        }
+        let connector = connected.ok_or("没有已连接的 DRM 输出")?;
+        let current = connector
+            .current_encoder()
+            .map(|enc| card.get_encoder(enc))
+            .transpose()?
+            .and_then(|encoder| encoder.crtc());
+
+        // 沿用该连接器的当前 CRTC，或在允许的 encoder 掩码中找未占用的 CRTC。
+        let previous = if let Some(crtc) = current {
+            card.get_crtc(crtc)?
+        } else {
+            let mut available = None;
+            'search: for &id in connector.encoders() {
+                for handle in resources.filter_crtcs(card.get_encoder(id)?.possible_crtcs()) {
+                    let crtc = card.get_crtc(handle)?;
+                    if crtc.mode().is_none() && crtc.framebuffer().is_none() {
+                        available = Some(crtc);
+                        break 'search;
+                    }
+                }
+            }
+            available.ok_or("连接器没有可以安全使用的 CRTC")?
+        };
+        let mode = connector
+            .modes()
+            .iter()
+            .copied()
+            .filter(|mode| size.is_none_or(|expected| mode_size(*mode) == expected))
+            .max_by_key(|mode| {
+                (
+                    Some(*mode) == previous.mode(),
+                    mode.mode_type().contains(ModeTypeFlags::PREFERRED),
+                    u32::from(mode.size().0) * u32::from(mode.size().1),
+                    mode.vrefresh(),
+                )
+            })
+            .ok_or("当前 DRM 输出没有可用的显示模式")?;
+        Ok(Self {
+            connector: connector.handle(),
+            previous,
+            mode,
+        })
+    }
+
+    fn restore(&self, card: &Card<'_>) -> io::Result<()> {
+        match (self.previous.framebuffer(), self.previous.mode()) {
+            (Some(fb), Some(mode)) => card.set_crtc(
+                self.previous.handle(),
+                Some(fb),
+                self.previous.position(),
+                &[self.connector],
+                Some(mode),
+            ),
+            _ => card.set_crtc(self.previous.handle(), None, (0, 0), &[], None),
+        }
+    }
+}
+
+fn mode_size(mode: Mode) -> Size<i32, Physical> {
+    let (w, h) = mode.size();
+    (i32::from(w), i32::from(h)).into()
+}
+
+/// 每块扫描缓冲只拥有一个 framebuffer。映射仅在复制期间存在，解除映射后才允许提交。
+struct ScanBuffer {
+    lease: Rc<Lease>,
+    pixels: DumbBuffer,
+    fb: framebuffer::Handle,
+}
+
+impl ScanBuffer {
+    fn new(lease: &Rc<Lease>, mode: Mode) -> io::Result<Self> {
+        let card = lease.card()?;
+        let (w, h) = mode.size();
+        let pixels = card.create_dumb_buffer((w.into(), h.into()), DrmFourcc::Xrgb8888, 32)?;
+        let fb = match card.add_framebuffer(&pixels, 24, 32) {
+            Ok(fb) => fb,
+            Err(error) => {
+                // framebuffer 未创建，只有 CREATE_DUMB 的 handle 需要补偿。
+                if let Err(cleanup) = card.destroy_dumb_buffer(pixels) {
+                    eprintln!("[Sky Mirror] 释放未注册的扫描缓冲失败: {cleanup}");
+                }
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            lease: Rc::clone(lease),
+            pixels,
+            fb,
+        })
+    }
+
+    fn copy(&mut self, src: &[u8], stride: usize, flip_y: bool) -> io::Result<()> {
+        let card = self.lease.card()?;
+        let (width, height) = self.pixels.size();
+        let pitch = self.pixels.pitch() as usize;
+        let mut map = card.map_dumb_buffer(&mut self.pixels)?;
+        copy_rows(
+            &mut map,
+            pitch,
+            src,
+            stride,
+            (width as usize, height as usize),
+            flip_y,
+        )
+    }
+}
+
+impl Drop for ScanBuffer {
+    fn drop(&mut self) {
+        // 授权已收回时不再执行 ioctl；最后关闭 fd 由内核收回该文件的 framebuffer 和 GEM 对象。
+        let Ok(card) = self.lease.card() else { return };
+        if let Err(error) = card.destroy_framebuffer(self.fb) {
+            eprintln!("[Sky Mirror] 注销 framebuffer 失败: {error}");
+        }
+        if let Err(error) = card.destroy_dumb_buffer(self.pixels) {
+            eprintln!("[Sky Mirror] 销毁扫描缓冲失败: {error}");
+        }
+    }
+}
+
+/// 先审核两个平面的最后一个可读写字节，再开始逐行复制，避免错误输入留下半帧。
+fn copy_rows(
+    dst: &mut [u8],
+    pitch: usize,
+    src: &[u8],
+    stride: usize,
+    (width, height): (usize, usize),
+    flip_y: bool,
+) -> io::Result<()> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "XRGB8888 尺寸、步幅或缓冲区长度无效",
+        )
+    };
+    let bytes = width.checked_mul(4).ok_or_else(invalid)?;
+    let last = height.checked_sub(1).ok_or_else(invalid)?;
+    let fits = |step: usize, len: usize| {
+        step >= bytes
+            && last
+                .checked_mul(step)
+                .and_then(|offset| offset.checked_add(bytes))
+                .is_some_and(|end| end <= len)
+    };
+    if bytes == 0 || !fits(pitch, dst.len()) || !fits(stride, src.len()) {
+        return Err(invalid());
+    }
+    for y in 0..height {
+        let from = if flip_y { last - y } else { y } * stride;
+        let to = y * pitch;
+        dst[to..to + bytes].copy_from_slice(&src[from..from + bytes]);
+    }
+    Ok(())
+}
+
+/// 首次 modeset 同步返回，后续只允许一个在途 page flip。未收到完成事件前不重用任何一面。
+#[derive(Default)]
+enum FrameState {
+    #[default]
+    Cold,
+    Modeset,
+    Visible(usize),
+    Pending {
+        next: usize,
+        submitted: Instant,
+    },
+}
+
+const FLIP_TIMEOUT: Duration = Duration::from_secs(2);
+
+impl FrameState {
+    fn available(&self) -> Option<usize> {
+        match self {
+            Self::Cold => Some(0),
+            Self::Visible(front) => Some(1 - front),
+            _ => None,
+        }
+    }
+
+    fn wait_bound(&self, timeout: Duration, now: Instant) -> Duration {
+        match self {
+            Self::Modeset => Duration::ZERO,
+            Self::Pending { submitted, .. } => {
+                timeout.min(FLIP_TIMEOUT.saturating_sub(now.saturating_duration_since(*submitted)))
+            }
+            _ => timeout,
+        }
+    }
+
+    fn complete(&mut self, flipped: bool, now: Instant) -> io::Result<bool> {
+        let front = match *self {
+            Self::Modeset => 0,
+            Self::Pending { next, .. } if flipped => next,
+            Self::Pending { submitted, .. }
+                if now.saturating_duration_since(submitted) >= FLIP_TIMEOUT =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "DRM 翻页完成事件超时",
+                ));
+            }
+            _ => return Ok(false),
+        };
+        *self = Self::Visible(front);
+        Ok(true)
+    }
+}
+
+/// 仅为当前激活周期持有显示路由、双缓冲和翻页事件源。
+pub(super) struct Output {
+    lease: Rc<Lease>,
+    route: Route,
+    buffers: [ScanBuffer; 2],
+    frame: FrameState,
+    token: RegistrationToken,
+    handle: LoopHandle<'static, Batch>,
+}
+
+impl Output {
+    /// 在分配好双缓冲之后注册翻页通知。首次真正改变输出须等到提交了有效像素。
+    pub(super) fn open(
+        handle: LoopHandle<'static, Batch>,
+        session: &LibSeatSession,
+        path: &Path,
+        size: Option<Size<i32, Physical>>,
+    ) -> Result<Self> {
+        let lease = Lease::open(session, path)?;
+        let card = lease.card()?;
+        let route = Route::find(&card, size)?;
+        let buffers = [
+            ScanBuffer::new(&lease, route.mode)?,
+            ScanBuffer::new(&lease, route.mode)?,
+        ];
+        let crtc = route.previous.handle();
+        let session = session.clone();
+        let source = Generic::new(
+            card.as_fd().try_clone_to_owned()?,
+            Interest::READ,
+            PollMode::Level,
+        );
+        let token = handle
+            .insert_source(source, move |ready, fd, batch| {
+                if !session.is_active() {
+                    return Ok(PostAction::Continue);
+                }
+                if ready.error {
+                    return Err(io::Error::other("DRM 事件源已失效"));
+                }
+                let device = Card(fd.as_fd());
+                match device.receive_events() {
+                    Ok(mut events) => {
+                        batch.flipped |= events.any(
+                            |event| matches!(event, Event::PageFlip(done) if done.crtc == crtc),
+                        );
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
+                Ok(PostAction::Continue)
+            })
+            .map_err(|e| e.error)?;
+        Ok(Self {
+            lease,
+            route,
+            buffers,
+            frame: FrameState::Cold,
+            token,
+            handle,
+        })
+    }
+
+    /// 所选模式的扫描尺寸，未经过逻辑坐标缩放。
+    pub(super) fn size(&self) -> Size<i32, Physical> {
+        mode_size(self.route.mode)
+    }
+
+    /// 热插拔后只复核原有输出，不能悄悄接管新设备。
+    pub(super) fn connected(&self) -> io::Result<bool> {
+        let info = self
+            .lease
+            .card()?
+            .get_connector(self.route.connector, true)?;
+        Ok(info.state() == connector::State::Connected && info.modes().contains(&self.route.mode))
+    }
+
+    /// 有空闲的后缓冲时才允许绘制下一帧。
+    pub(super) fn can_present(&self) -> bool {
+        self.frame.available().is_some()
+    }
+
+    /// 将外层等待时间限制在剩余的翻页期限内。
+    pub(super) fn wait_bound(&self, timeout: Duration) -> Duration {
+        self.frame.wait_bound(timeout, Instant::now())
+    }
+
+    /// 仅消费已同步返回的 modeset 或匹配本 CRTC 的翻页完成通知。
+    pub(super) fn complete(&mut self, flipped: bool) -> io::Result<bool> {
+        self.frame.complete(flipped, Instant::now())
+    }
+
+    /// 旧租约永久失效。即使同一批事件内马上重获 seat，也不得再通过旧 fd 操作显示器。
+    pub(super) fn revoke(&mut self) {
+        self.lease.revoked.set(true);
+    }
+
+    /// 写入未在扫描的缓冲。只有 KMS 接受操作后才改变提交状态。
+    pub(super) fn present(&mut self, src: &[u8], stride: usize, flip_y: bool) -> io::Result<()> {
+        let index = self
+            .frame
+            .available()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "上一帧尚未完成"))?;
+        let buffer = &mut self.buffers[index];
+        buffer.copy(src, stride, flip_y)?;
+        let card = self.lease.card()?;
+        let crtc = self.route.previous.handle();
+        if matches!(self.frame, FrameState::Cold) {
+            card.set_crtc(
+                crtc,
+                Some(buffer.fb),
+                (0, 0),
+                &[self.route.connector],
+                Some(self.route.mode),
+            )?;
+            self.frame = FrameState::Modeset;
+        } else {
+            card.page_flip(crtc, buffer.fb, PageFlipFlags::EVENT, None)?;
+            self.frame = FrameState::Pending {
+                next: index,
+                submitted: Instant::now(),
+            };
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        // 事件源持有 dup fd。先注销它，再还原本会话接手的 CRTC，最后释放缓冲与原 fd。
+        self.handle.remove(self.token);
+        if matches!(self.frame, FrameState::Cold) {
+            return;
+        }
+        let Ok(card) = self.lease.card() else { return };
+        match card.get_crtc(self.route.previous.handle()) {
+            Ok(current)
+                if self
+                    .buffers
+                    .iter()
+                    .any(|buf| Some(buf.fb) == current.framebuffer()) =>
+            {
+                if let Err(error) = self.route.restore(&card) {
+                    eprintln!("[Sky Mirror] 恢复原显示模式失败: {error}");
+                }
+            }
+            Ok(_) => {} // 已被其他 owner 接管，不能覆盖其模式。
+            Err(error) => eprintln!("[Sky Mirror] 退出前读取 CRTC 失败: {error}"),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;
