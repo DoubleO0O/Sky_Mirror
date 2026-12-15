@@ -42,6 +42,7 @@ use smithay::{
             fs::{OFlags, fcntl_getfl, fcntl_setfl},
             io::{Errno, FdFlags, fcntl_getfd, fcntl_setfd},
         },
+        wayland_server::{Display, ListeningSocket},
     },
     utils::{Physical, Size},
 };
@@ -358,12 +359,38 @@ impl DirectBackend {
                 .is_some_and(|seat| seat.output.can_present())
     }
 
+    fn wait_bound(&self, timeout: Duration) -> Duration {
+        self.active
+            .as_ref()
+            .map_or(timeout, |seat| seat.output.wait_bound(timeout))
+    }
+
+    /// 同时等待底层设备、已连接客户端和新连接。只在本次调用中借用 fd，
+    /// 不延长监听套接字寿命。返回后仍由主循环负责 accept、dispatch_clients 和 flush。
+    pub(crate) fn dispatch_with_clients<D: 'static>(
+        &mut self,
+        timeout: Duration,
+        display: &Display<D>,
+        listener: &ListeningSocket,
+    ) -> Result<Vec<DirectEvent>> {
+        let timeout = self.wait_bound(timeout);
+        if !timeout.is_zero() {
+            wait_readable(
+                &mut [
+                    PollFd::new(&self.events, PollFlags::IN),
+                    PollFd::new(display, PollFlags::IN),
+                    PollFd::new(listener, PollFlags::IN),
+                ],
+                timeout,
+            )?;
+        }
+        // 外侧 poll 已消耗等待预算，不能再按原 timeout 阻塞一次。
+        self.dispatch(Duration::ZERO)
+    }
+
     /// 一次有界事件分发。暂停后整批旧事件失效，先交还所有资源再考虑重新进入。
     pub(crate) fn dispatch(&mut self, timeout: Duration) -> Result<Vec<DirectEvent>> {
-        let timeout = self
-            .active
-            .as_ref()
-            .map_or(timeout, |seat| seat.output.wait_bound(timeout));
+        let timeout = self.wait_bound(timeout);
         let mut batch = Batch::dispatch(&mut self.events, timeout)?;
         if batch.removed {
             self.revoke();

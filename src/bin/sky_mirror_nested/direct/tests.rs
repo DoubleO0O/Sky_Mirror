@@ -1,19 +1,70 @@
 //! 覆盖内存布局、提交次序和设备边界，不打开 seat、输入设备或图形会话。
 
-use super::super::{Batch, DirectEvent, ExitKeyboards, configure_device, supports_exit};
+use super::super::{
+    Batch, DirectEvent, ExitKeyboards, configure_device, supports_exit, wait_readable,
+};
 use super::{FLIP_TIMEOUT, FrameState, OutputTarget, copy_rows};
 use smithay::backend::libinput::LibinputSessionInterface;
 use smithay::reexports::{
     calloop::{EventLoop, channel},
     input::Libinput,
-    rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd},
+    rustix::{
+        event::{PollFd, PollFlags},
+        io::{FdFlags, fcntl_getfd, fcntl_setfd},
+    },
+    wayland_server::Display,
 };
 use std::{
-    io,
+    io::{self, Read, Write},
     num::NonZeroU32,
     os::unix::net::UnixStream,
+    sync::Arc,
     time::{Duration, Instant},
 };
+
+#[test]
+fn polling_leaves_seat_and_wayland_work_for_their_respective_owners() {
+    // calloop 队列和本地 Wayland display 均使用真实 fd。匿名 socket 模拟监听源，
+    // 不占用用户桌面的名称、不写文件，也不连接任何现有会话。
+    let mut events = EventLoop::<Batch>::try_new().unwrap();
+    let (send, source) = channel::channel();
+    events
+        .handle()
+        .insert_source(source, |_, _, batch| batch.changed = true)
+        .unwrap();
+    let mut display = Display::<()>::new().unwrap();
+    let (peer, stream) = UnixStream::pair().unwrap();
+    display
+        .handle()
+        .insert_client(stream, Arc::new(()))
+        .unwrap();
+    let (mut listener, mut writer) = UnixStream::pair().unwrap();
+    send.send(()).unwrap();
+    drop(peer);
+    writer.write_all(&[1]).unwrap();
+    let mut sources = [
+        PollFd::new(&events, PollFlags::IN),
+        PollFd::new(&display, PollFlags::IN),
+        PollFd::new(&listener, PollFlags::IN),
+    ];
+    wait_readable(&mut sources, Duration::ZERO).unwrap();
+    assert!(
+        sources
+            .iter()
+            .all(|fd| fd.revents().contains(PollFlags::IN))
+    );
+    // 同步等待只观察就绪状态。每个 owner 都能继续消费自己的消息。
+    assert!(
+        Batch::dispatch(&mut events, Duration::ZERO)
+            .unwrap()
+            .changed
+    );
+    display.dispatch_clients(&mut ()).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut data = [0];
+    listener.read_exact(&mut data).unwrap();
+    assert_eq!(data, [1]);
+}
 
 #[test]
 fn a_keyboard_must_offer_the_whole_session_exit_chord() {
