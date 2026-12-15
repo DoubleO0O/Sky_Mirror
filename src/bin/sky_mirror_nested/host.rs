@@ -33,8 +33,11 @@ impl HostEvents {
         let status = self.inner.dispatch_new_events(|event| {
             if matches!(event, WinitEvent::CloseRequested) {
                 self.exit = Some(0);
+            } else {
+                // Wayland 下 Winit 可能先发 CloseRequested，再发同批已排队的输入。
+                // 正常关闭以本批结束为界。exit 标志禁止下一次泵送。
+                self.pending.push(event);
             }
-            self.pending.push(event);
         });
         if let PumpStatus::Exit(code) = status {
             self.exit = Some(code);
@@ -71,17 +74,18 @@ impl EventSource for HostEvents {
         if Some(token) != self.wake {
             self.pump();
         }
-        if let Some(code) = self.exit {
-            if code != 0 {
-                return Err(std::io::Error::other(format!(
-                    "宿主事件循环异常退出，状态码 {code}"
-                )));
-            }
-            callback(WinitEvent::CloseRequested, &mut ());
-            return Ok(PostAction::Remove);
+        if let Some(code) = self.exit.filter(|&code| code != 0) {
+            return Err(std::io::Error::other(format!(
+                "宿主事件循环异常退出，状态码 {code}"
+            )));
         }
         for event in self.pending.drain(..) {
             callback(event, &mut ());
+        }
+        // 正常关闭要先应用之前的命令，保证会话快照记录最后一次布局选择。
+        if self.exit.is_some() {
+            callback(WinitEvent::CloseRequested, &mut ());
+            return Ok(PostAction::Remove);
         }
         Ok(PostAction::Continue)
     }
