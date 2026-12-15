@@ -11,6 +11,7 @@ smithay-linux = [
     "dep:smithay",
     "smithay/renderer_test",
     "smithay/backend_winit",
+    "smithay/desktop",
     "dep:wayland-client",
     "dep:wayland-protocols",
 ]

@@ -27,7 +27,9 @@ fn main() {
 mod host;
 
 #[cfg(feature = "smithay-linux")]
+#[path = "sky_mirror_nested"]
 mod linux_nested {
+    mod popups;
     use std::{
         collections::{HashMap, HashSet},
         ffi::OsStr,
@@ -486,6 +488,7 @@ mod linux_nested {
         _xdg_decoration_state: XdgDecorationState,
         seat_state: SeatState<Self>,
         data_device_state: DataDeviceState,
+        popups: popups::Popups,
         _output_manager_state: OutputManagerState,
         seat: Seat<Self>,
         output: Output,
@@ -569,6 +572,7 @@ mod linux_nested {
                 _xdg_decoration_state: xdg_decoration_state,
                 seat_state,
                 data_device_state,
+                popups: popups::Popups::default(),
                 _output_manager_state: output_manager_state,
                 seat,
                 output,
@@ -671,11 +675,12 @@ mod linux_nested {
             // 先在 Core 中校准可见焦点。Activated、键盘、关闭请求和边框共用同一个窗口。
             // 隐藏槽位可能刚被新窗口或快捷键选中。旧的键盘目标只作候选，
             // 由 Core 用本次布局判断它是否仍可见。
-            let previous = self
-                .seat
-                .get_keyboard()
-                .and_then(|keyboard| keyboard.current_focus())
-                .and_then(|surface| self.surface_to_window.get(&surface.id()).copied());
+            let previous = self.popup_owner().or_else(|| {
+                self.seat
+                    .get_keyboard()
+                    .and_then(|keyboard| keyboard.current_focus())
+                    .and_then(|surface| self.surface_to_window.get(&surface.id()).copied())
+            });
             let placements = self
                 .core
                 .compositor
@@ -734,6 +739,7 @@ mod linux_nested {
                     managed.last_configured_activated = Some(decision.activated);
                 }
             }
+            self.reconcile_popups();
             self.sync_keyboard_focus();
             // 布局会在静止指针下移动或隐藏窗口，下一次点击不会自带 motion。
             self.sync_pointer_focus();
@@ -745,6 +751,9 @@ mod linux_nested {
             let target_surface = self
                 .host_focused
                 .then(|| {
+                    if let Some(surface) = self.popup_focus() {
+                        return Some(surface);
+                    }
                     self.core
                         .compositor
                         .focus
@@ -965,6 +974,7 @@ mod linux_nested {
         /// 清理已断开连接客户端残留的窗口，并回收过期或已退出的待分配终端进程。
         fn prune_disconnected_windows(&mut self) {
             prune_pending_spawn(&mut self.pending_spawn, Instant::now());
+            self.cleanup_popups();
             let dead_windows: Vec<WindowId> = self
                 .windows
                 .iter()
@@ -1256,6 +1266,9 @@ mod linux_nested {
                     if let Some(keyboard) = self.seat.get_keyboard() {
                         let serial = SERIAL_COUNTER.next_serial();
                         let time = event.time_msec();
+                        if state == KeyState::Pressed {
+                            self.remember_press(serial, keyboard.current_focus());
+                        }
                         keyboard.input::<(), _>(self, keycode, state, serial, time, |_, _, _| {
                             FilterResult::Forward
                         });
@@ -1291,8 +1304,15 @@ mod linux_nested {
                 }
                 SmithayInputEvent::PointerButton { event } => {
                     let serial = SERIAL_COUNTER.next_serial();
+                    // 点击另一个窗口时按正常点击顺序转移键盘焦点，布局同步会先撤销
+                    // 原有菜单抓取。命中跨槽的菜单本身则绝不向下穿透。
+                    let menu = self.popup_under(self.pointer_location).is_some();
                     let divider_owned = match event.state() {
-                        ButtonState::Pressed => self.begin_divider_drag(event.button_code()),
+                        ButtonState::Pressed => {
+                            !menu
+                                && self.popup_owner().is_none()
+                                && self.begin_divider_drag(event.button_code())
+                        }
                         ButtonState::Released => {
                             divider_release_owned(self.divider_drag_button, event.button_code())
                         }
@@ -1302,8 +1322,8 @@ mod linux_nested {
                         self.divider_drag_button = None;
                     }
                     if event.state() == ButtonState::Pressed {
-                        if divider_owned {
-                            // 命中分割线：本次按下只用于拖拽，不抢槽位焦点。
+                        if divider_owned || menu {
+                            // 弹窗可跨槽位，不能先把键盘焦点交给背后的窗口。
                         } else if let Some(slot) = self.slot_at(self.pointer_location)
                             && self.core.compositor.focus.slot != slot
                         {
@@ -1313,6 +1333,9 @@ mod linux_nested {
                     }
                     if !divider_owned {
                         if let Some(pointer) = self.seat.get_pointer() {
+                            if event.state() == ButtonState::Pressed {
+                                self.remember_press(serial, pointer.current_focus());
+                            }
                             pointer.button(
                                 self,
                                 &ButtonEvent {
@@ -1424,6 +1447,9 @@ mod linux_nested {
             &self,
             pos: Point<f64, Logical>,
         ) -> Option<(WlSurface, Point<f64, Logical>)> {
+            if let Some(hit) = self.popup_under(pos) {
+                return Some(hit);
+            }
             for (_slot, win_id, rect) in self.current_placements().into_iter().rev() {
                 if pointer_point_in_rect(pos, rect) {
                     if let Some(managed) = self.windows.get(&win_id) {
@@ -1471,6 +1497,7 @@ mod linux_nested {
 
         /// 发送所有已排队的 frame done 回调，驱动客户端持续刷新。
         fn send_frame_callbacks(&mut self) {
+            self.send_popup_frames();
             let elapsed_ms = self.start_time.elapsed().as_millis() as u32;
             for managed in self.windows.values_mut() {
                 for cb in managed.pending_callbacks.drain(..) {
@@ -1498,6 +1525,7 @@ mod linux_nested {
             {
                 let (renderer, mut framebuffer) = backend.bind()?;
                 self.import_pending_buffers(renderer);
+                let menus = self.popup_elements(renderer);
 
                 // 按 z_order 收集需要绘制的卡片纹理元素。
                 let mut draw_cards = Vec::new();
@@ -1699,6 +1727,14 @@ mod linux_nested {
                     }
                 }
 
+                if !menus.is_empty() {
+                    draw_render_elements::<GlesRenderer, _, _>(
+                        &mut frame,
+                        1.0,
+                        &menus,
+                        &[output_damage],
+                    )?;
+                }
                 let _ = frame.finish()?;
             }
 
@@ -1741,17 +1777,7 @@ mod linux_nested {
         fn commit(&mut self, surface: &WlSurface) {
             let sid = surface.id();
             let Some(&win_id) = self.surface_to_window.get(&sid) else {
-                // popup 的初始 configure 由首次空提交触发，之后的提交不可重复发送。
-                if let Some(popup) = self
-                    .xdg_shell_state
-                    .popup_surfaces()
-                    .iter()
-                    .find(|popup| popup.wl_surface() == surface)
-                    && !popup.is_initial_configure_sent()
-                    && let Err(error) = popup.send_configure()
-                {
-                    eprintln!("[Sky Mirror] popup {sid} 初始 configure 失败: {error}");
-                }
+                self.commit_popup(surface);
                 return;
             };
             let Some(managed) = self.windows.get_mut(&win_id) else {
@@ -1860,12 +1886,16 @@ mod linux_nested {
             self.sync_layout_and_configure();
         }
 
-        fn new_popup(&mut self, _surface: PopupSurface, _positioner: PositionerState) {
-            // Smithay 已按 positioner 初始化几何并登记 popup，首次 commit 再发送 configure。
+        fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+            self.track_popup(surface, positioner);
         }
 
-        fn grab(&mut self, _surface: PopupSurface, _seat: WlSeat, _serial: Serial) {
-            // 当前仅处理 popup 配置握手，尚未实现独占输入 grab。
+        fn grab(&mut self, surface: PopupSurface, seat: WlSeat, serial: Serial) {
+            self.grab_popup(surface, seat, serial);
+        }
+
+        fn popup_destroyed(&mut self, _surface: PopupSurface) {
+            self.popup_changed();
         }
 
         fn reposition_request(
@@ -1874,10 +1904,7 @@ mod linux_nested {
             positioner: PositionerState,
             token: u32,
         ) {
-            surface.with_pending_state(|pending| {
-                pending.positioner = positioner;
-                pending.geometry = positioner.get_geometry();
-            });
+            self.position_popup(&surface, positioner);
             // Smithay 将原 token 和新几何放进同一轮 xdg_surface.configure。
             surface.send_repositioned(token);
         }
@@ -2376,6 +2403,7 @@ mod linux_nested {
             decorations: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
             decoration_modes: Vec<wayland_client::WEnum<zxdg_toplevel_decoration_v1::Mode>>,
             popup_geometry: Vec<(i32, i32, i32, i32)>,
+            popup_done: usize,
             repositioned: Vec<u32>,
             configures: usize,
         }
@@ -2474,6 +2502,7 @@ mod linux_nested {
                         height,
                     } => state.popup_geometry.push((x, y, width, height)),
                     xdg_popup::Event::Repositioned { token } => state.repositioned.push(token),
+                    xdg_popup::Event::PopupDone => state.popup_done += 1,
                     _ => {}
                 }
             }
@@ -2720,6 +2749,96 @@ mod linux_nested {
                         .all(|mode| *mode == wayland_client::WEnum::Value(Mode::ServerSide))
                 );
             }
+        }
+
+        #[test]
+        fn a_popup_cannot_grab_without_an_input_serial_from_its_parent() {
+            // 真实协议请求没有对应的按键或按钮。必须拒绝，并保留原窗口的键盘焦点。
+            let (mut display, mut state) = server();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            let (root, parent) = client.xdg_surface();
+            let _window = parent.get_toplevel(&qh, ());
+            root.commit();
+            client.pump(&mut display, &mut state);
+            let keyboard = state.seat.get_keyboard().unwrap();
+            let previous = keyboard.current_focus().unwrap();
+            let (_surface, shell) = client.xdg_surface();
+            let pos = client
+                .events
+                .shell
+                .as_ref()
+                .unwrap()
+                .create_positioner(&qh, ());
+            pos.set_size(80, 30);
+            pos.set_anchor_rect(3, 4, 20, 10);
+            let popup = shell.get_popup(Some(&parent), &pos, &qh, ());
+            popup.grab(client.events.seat.as_ref().unwrap(), 0);
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.popup_done, 1);
+            assert_eq!(keyboard.current_focus(), Some(previous));
+            assert!(!keyboard.is_grabbed());
+            assert!(!state.seat.get_pointer().unwrap().is_grabbed());
+        }
+
+        #[test]
+        fn nested_menus_return_both_grabs_when_the_parent_becomes_hidden() {
+            // 两个不同连接。第二个窗口拥有一个菜单和复用同一按下序号的子菜单。
+            let (mut display, mut state) = server();
+            let mut first = TestClient::connect(&mut display, &mut state);
+            first.open_window();
+            first.pump(&mut display, &mut state);
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            let (root, parent) = client.xdg_surface();
+            let _role = parent.get_toplevel(&qh, ());
+            root.commit();
+            client.pump(&mut display, &mut state);
+            let keyboard = state.seat.get_keyboard().unwrap();
+            let pointer = state.seat.get_pointer().unwrap();
+            let root_focus = keyboard.current_focus().unwrap();
+            assert_eq!(root_focus.client().unwrap().id(), client.server_id);
+            let serial = SERIAL_COUNTER.next_serial();
+            state.remember_press(serial, Some(root_focus.clone()));
+            let pos = client
+                .events
+                .shell
+                .as_ref()
+                .unwrap()
+                .create_positioner(&qh, ());
+            pos.set_size(64, 24);
+            pos.set_anchor_rect(4, 4, 20, 12);
+            let mut parent_role = parent;
+            let mut stack = Vec::new();
+            for _ in 0..2 {
+                let (surface, shell) = client.xdg_surface();
+                let popup = shell.get_popup(Some(&parent_role), &pos, &qh, ());
+                popup.grab(client.events.seat.as_ref().unwrap(), serial.into());
+                surface.commit();
+                client.pump(&mut display, &mut state);
+                assert!(keyboard.has_grab(serial));
+                assert!(pointer.has_grab(serial));
+                assert_ne!(keyboard.current_focus().unwrap(), root_focus);
+                stack.push((popup, surface, parent_role));
+                parent_role = shell;
+            }
+            // 切至第一个客户端后，旧菜单既不能截获键盘，也不能在将来恢复时重现。
+            alt(&mut state, XKB_KEY_1);
+            alt(&mut state, XKB_KEY_F);
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.popup_done, 2);
+            assert!(!keyboard.is_grabbed());
+            assert!(!pointer.is_grabbed());
+            assert_eq!(
+                keyboard.current_focus().unwrap().client().unwrap().id(),
+                first.server_id
+            );
+            assert!(state.popup_owner().is_none());
+            // 客户端按子菜单在前的协议顺序解除角色并结束连接。
+            for (popup, _, _) in stack.into_iter().rev() {
+                popup.destroy();
+            }
+            client.pump(&mut display, &mut state);
         }
 
         #[test]
