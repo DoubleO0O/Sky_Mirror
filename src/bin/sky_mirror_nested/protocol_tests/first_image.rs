@@ -2,6 +2,78 @@
 use super::*;
 use crate::direct::Offscreen;
 
+/// 同一角色先收到全屏提示，再跨越顶栏阈值或变更布局。真正导入时只认当前工作区。
+#[test]
+fn late_first_image_and_remap_follow_the_live_work_area() -> Result<(), Box<dyn std::error::Error>>
+{
+    Offscreen::test_with_software_egl(|| {
+        let (mut display, mut state) = server();
+        state.desktop = Some(desktop::Desktop::default());
+        let mut client = TestClient::connect(&mut display, &mut state);
+        let qh = client.queue.handle();
+        client.events.seat.as_ref().unwrap().get_keyboard(&qh, ());
+        let (root, xdg) = client.xdg_surface();
+        let _role = xdg.get_toplevel(&qh, ());
+        let gap = 2 * state.config.theme.slot_gap_px as i32;
+        let bar = crate::direct::StatusBar::HEIGHT;
+
+        for (from, to, mode) in [
+            ((640, 360), (638, 358), LayoutMode::Split),
+            ((638, 358), (640, 360), LayoutMode::Grid),
+            ((640, 360), (640, 360), LayoutMode::Fullscreen),
+        ] {
+            state
+                .core
+                .compositor
+                .current_workspace_mut()
+                .unwrap()
+                .layout = LayoutMode::Fullscreen;
+            state.resize_host(from.into());
+            let before = client.events.sizes.len();
+            root.commit();
+            client.pump(&mut display, &mut state);
+            let height = from.1 - gap - if from.0 == 640 { bar } else { 0 };
+            let hint = (from.0 - gap, height);
+            assert_eq!(&client.events.sizes[before..], &[hint]);
+            assert!(!client.events.activated && client.events.enter_serial.is_none());
+
+            // 客户端按旧提示交图。上传前，切布局与输出变化均不得把这个角色纳入焦点。
+            state
+                .core
+                .compositor
+                .current_workspace_mut()
+                .unwrap()
+                .layout = mode;
+            state.resize_host(to.into());
+            state.sync_layout_and_configure();
+            let image = client.attach_shm(&root, hint.0, hint.1);
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.sizes.len(), before + 1);
+            assert!(state.current_placements().is_empty());
+            assert!(client.events.enter_serial.is_none());
+
+            let mut output = Offscreen::new(to.into())?;
+            output.draw(|renderer, target| state.paint_scene(renderer, target, to.into()))?;
+            client.pump(&mut display, &mut state);
+            let [(_, _, rect)] = state.current_placements()[..] else {
+                panic!("首图导入后应有唯一的可见窗口");
+            };
+            let actual = (rect.width as i32, rect.height as i32);
+            assert_eq!(&client.events.sizes[before..], &[hint, actual]);
+            assert_eq!(actual == hint, mode == LayoutMode::Fullscreen);
+            assert!(client.events.activated && client.events.enter_serial.is_some());
+
+            // 取消映射释放用户可见状态，下一轮仍使用同一角色并重新协商尺寸。
+            root.attach(None, 0, 0);
+            root.commit();
+            client.pump(&mut display, &mut state);
+            assert!(state.current_placements().is_empty() && client.events.enter_serial.is_none());
+            image.destroy();
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn popup_committed_before_parent_import_uses_the_accepted_view()
 -> Result<(), Box<dyn std::error::Error>> {
