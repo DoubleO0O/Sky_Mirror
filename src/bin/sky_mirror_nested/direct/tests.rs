@@ -1,8 +1,8 @@
 //! 覆盖内存布局、提交次序和设备边界，不打开 seat、输入设备或图形会话。
 
 use super::super::{
-    Batch, DirectEvent, ExitKeyboards, PAUSE_GRACE, SeatStep, configure_device, supports_exit,
-    wait_readable,
+    Batch, DirectEvent, ExitKeyboards, PAUSE_GRACE, SeatStep, configure_device, retry_acquisition,
+    supports_exit, wait_readable,
 };
 use super::{FLIP_TIMEOUT, FrameState, OutputTarget, copy_rows};
 use smithay::backend::libinput::LibinputSessionInterface;
@@ -92,6 +92,65 @@ fn an_empty_libinput_queue_cannot_pass_the_first_modeset_gate() {
         io::ErrorKind::TimedOut
     );
     assert!(error.to_string().contains("Alt+Shift+Esc"));
+}
+
+#[test]
+fn a_second_pause_during_keyboard_enumeration_is_recoverable() {
+    // 用无设备的本地 libinput context 模拟恢复中再次失权。最后一次 Enable
+    // 可能已在同批把 active 恢复为 true，仍不能使用刚才的半初始化设备。
+    for (paused, active) in [(true, false), (true, true), (false, false)] {
+        let mut input = Libinput::new_from_path(LibinputSessionInterface::from(()));
+        let mut events = EventLoop::<Batch>::try_new().unwrap();
+        let (notify, source) = channel::channel();
+        events
+            .handle()
+            .insert_source(source, move |_, _, batch| batch.paused = paused)
+            .unwrap();
+        notify.send(()).unwrap();
+        let attempt = ExitKeyboards::wait(&mut input, &mut events, || active, Instant::now());
+        assert!(
+            matches!(attempt, Ok(None)),
+            "再次暂停应放弃候选设备并保留会话"
+        );
+    }
+}
+
+#[test]
+fn unplug_while_acquiring_is_fatal_even_if_a_pause_is_also_queued() {
+    // 实际节点移除不能因为同批 Pause 被误判为可以重试的短暂撤权。
+    let mut input = Libinput::new_from_path(LibinputSessionInterface::from(()));
+    let mut events = EventLoop::<Batch>::try_new().unwrap();
+    let (notify, source) = channel::channel();
+    events
+        .handle()
+        .insert_source(source, |_, _, batch| {
+            batch.removed = true;
+            batch.paused = true;
+        })
+        .unwrap();
+    notify.send(()).unwrap();
+    let error = ExitKeyboards::wait(&mut input, &mut events, || false, Instant::now())
+        .err()
+        .expect("原 DRM 主节点已移除");
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::NotConnected
+    );
+}
+
+#[test]
+fn repeated_activation_defers_reopen_without_extending_the_budget() {
+    // 重新失权应立即退还主循环。Pause 与 Enable 同批时等待退避，持续波动也有截止时间。
+    let mut events = EventLoop::<Batch>::try_new().unwrap();
+    assert!(!retry_acquisition(&mut events, || false, true, Instant::now()).unwrap());
+    let now = Instant::now();
+    assert!(retry_acquisition(&mut events, || true, true, now + Duration::from_secs(1)).unwrap());
+    assert!(now.elapsed() >= Duration::from_millis(40));
+    let expired = retry_acquisition(&mut events, || true, true, now).unwrap_err();
+    assert_eq!(
+        expired.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::TimedOut
+    );
 }
 
 #[test]

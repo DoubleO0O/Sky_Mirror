@@ -80,6 +80,17 @@ struct Batch {
 }
 
 impl Batch {
+    /// 设备真移除不可恢复。暂停与同批重新激活都会使本次申请失效，必须重做。
+    fn may_acquire(&self, active: bool) -> io::Result<bool> {
+        if self.removed {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "申请期间原 DRM 设备已移除",
+            ));
+        }
+        Ok(active && !self.paused)
+    }
+
     fn discard_device_work(&mut self) {
         self.events.clear();
         self.flipped = false;
@@ -190,10 +201,15 @@ impl ExitKeyboards {
         events: &mut EventLoop<'static, Batch>,
         is_active: impl Fn() -> bool,
         deadline: Instant,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
         let mut keyboards = Self::default();
         loop {
-            input.dispatch()?;
+            let dispatched = input.dispatch();
+            let batch = Batch::dispatch(events, Duration::ZERO)?;
+            if !batch.may_acquire(is_active())? {
+                return Ok(None);
+            }
+            dispatched?;
             for event in input.by_ref() {
                 match event {
                     RawEvent::Device(DeviceEvent::Added(event)) => keyboards.add(&event.device()),
@@ -203,12 +219,8 @@ impl ExitKeyboards {
                     _ => {}
                 }
             }
-            let batch = Batch::dispatch(events, Duration::ZERO)?;
-            if batch.removed || batch.paused || !is_active() {
-                return Err("确认键盘期间失去登录 seat 或原 DRM 设备".into());
-            }
             if !keyboards.devices.is_empty() {
-                return Ok(keyboards);
+                return Ok(Some(keyboards));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -263,6 +275,42 @@ impl ExitKeyboards {
     }
 }
 
+/// 恢复期间再次暂停时，把控制交还原主循环；同批重新激活时先等待事件，
+/// 避免反复打开设备。首次登录还没有输出尺寸，必须在同一预算内等待授权。
+fn retry_acquisition(
+    events: &mut EventLoop<'static, Batch>,
+    active: impl Fn() -> bool,
+    resuming: bool,
+    deadline: Instant,
+) -> Result<bool> {
+    const BACKOFF: Duration = Duration::from_millis(40);
+    let mut retry_at = Instant::now() + BACKOFF;
+    loop {
+        let enabled = active();
+        if resuming && !enabled {
+            return Ok(false);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(
+                io::Error::new(io::ErrorKind::TimedOut, "等待稳定的登录 seat 授权超时").into(),
+            );
+        }
+        if enabled && now >= retry_at {
+            return Ok(true);
+        }
+        let wake = if enabled {
+            retry_at.min(deadline)
+        } else {
+            deadline
+        };
+        let batch = Batch::dispatch(events, wake.saturating_duration_since(now))?;
+        if !batch.may_acquire(active())? {
+            retry_at = Instant::now() + BACKOFF;
+        }
+    }
+}
+
 /// 只在 seat 可用时存在的一组输入和显示资源。
 struct ActiveSeat {
     output: Output,
@@ -273,25 +321,66 @@ struct ActiveSeat {
 }
 
 impl ActiveSeat {
-    /// 每次恢复都新建 libinput context 和扫描缓冲，不复用已被 logind 收回的设备。
+    /// 同一次申请共用三秒预算，暂停后的下一次真实激活由外层事件循环触发。
     fn open(
         events: &mut EventLoop<'static, Batch>,
         session: &LibSeatSession,
         path: &Path,
         target: Option<OutputTarget>,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(seat) = Self::try_open(events, session, path, target, deadline)? {
+                return Ok(Some(seat));
+            }
+            if !retry_acquisition(events, || session.is_active(), target.is_some(), deadline)? {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// 每次恢复都新建 libinput context 和扫描缓冲，不复用已被 logind 收回的设备。
+    fn try_open(
+        events: &mut EventLoop<'static, Batch>,
+        session: &LibSeatSession,
+        path: &Path,
+        target: Option<OutputTarget>,
+        deadline: Instant,
+    ) -> Result<Option<Self>> {
         let mut input = Libinput::new_with_udev(PrivateInput(session.clone().into()));
-        input
-            .udev_assign_seat(&session.seat())
-            .map_err(|()| io::Error::other("libinput 无法绑定当前登录会话的 seat"))?;
-        let keyboards = ExitKeyboards::wait(
-            &mut input,
-            events,
-            || session.is_active(),
-            Instant::now() + Duration::from_secs(3),
-        )?;
+        if input.udev_assign_seat(&session.seat()).is_err() {
+            if !Batch::dispatch(events, Duration::ZERO)?.may_acquire(session.is_active())? {
+                return Ok(None);
+            }
+            return Err(io::Error::other("libinput 无法绑定当前登录会话的 seat").into());
+        }
+        let Some(keyboards) =
+            ExitKeyboards::wait(&mut input, events, || session.is_active(), deadline)?
+        else {
+            input.suspend();
+            return Ok(None);
+        };
         let handle = events.handle();
-        let output = Output::open(handle.clone(), session, path, target)?;
+        let mut candidate = Output::open(handle.clone(), session, path, target);
+        // 打开 DRM 和分配缓冲也可能跨一次 VT 切换。候选输出还没有 modeset，
+        // 必须先处理通知并确认授权，才能注册输入源和向上层发送 Resume。
+        let batch = Batch::dispatch(events, Duration::ZERO)?;
+        let allowed = batch.may_acquire(session.is_active());
+        if !matches!(allowed, Ok(true)) {
+            if let Ok(output) = &mut candidate {
+                output.revoke();
+            }
+            input.suspend();
+            allowed?;
+            return Ok(None);
+        }
+        let output = candidate?;
+        if let Some(error) = batch.output_error {
+            return Err(error.into());
+        }
+        if batch.changed && !output.connected()? {
+            return Err("申请期间原 DRM 连接器已断开".into());
+        }
         let input_token = handle
             .insert_source(
                 LibinputInputBackend::new(input.clone()),
@@ -300,13 +389,13 @@ impl ActiveSeat {
                 },
             )
             .map_err(|e| e.error)?;
-        Ok(Self {
+        Ok(Some(Self {
             output,
             keyboards,
             input,
             input_token: Some(input_token),
             handle,
-        })
+        }))
     }
 
     /// 先注销两个事件源，再挂起输入。冻结与最终 Drop 共用这条幂等路径。
@@ -375,7 +464,8 @@ impl DirectBackend {
             })
             .map_err(|e| e.error)?;
 
-        let active = ActiveSeat::open(&mut events, &session, &device, None)?;
+        let active = ActiveSeat::open(&mut events, &session, &device, None)?
+            .ok_or("首次接管前未获得稳定的登录 seat 授权")?;
         let target = active.output.target();
         eprintln!(
             "[Sky Mirror] seat={seat} DRM={} {}x{} XRGB8888",
@@ -481,13 +571,16 @@ impl DirectBackend {
                 }
             }
         }
-        if self.active.is_none() && active {
-            self.active = Some(ActiveSeat::open(
+        if self.active.is_none()
+            && active
+            && let Some(seat) = ActiveSeat::open(
                 &mut self.events,
                 &self.session,
                 &self.device,
                 Some(self.target),
-            )?);
+            )?
+        {
+            self.active = Some(seat);
             eprintln!("[Sky Mirror] seat 已恢复，已重建输入与原连接器的扫描缓冲");
             batch
                 .events
