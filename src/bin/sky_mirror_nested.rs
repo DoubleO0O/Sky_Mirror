@@ -341,10 +341,6 @@ mod linux_nested {
             && pos.y < rect.y as f64 + rect.height as f64
     }
 
-    fn render_error_requires_quit<T, E>(result: &Result<T, E>) -> bool {
-        result.is_err()
-    }
-
     /// 通过稳定的 Wayland `ObjectId` 判断待导入 resource 是否就是 destroy callback
     /// 指向的对象。比较 object identity 本身，避免把不同 client 的数值 ID 混为一谈。
     fn destroyed_buffer_matches_pending_id(
@@ -900,6 +896,27 @@ mod linux_nested {
                 std::fs::create_dir_all(parent)?;
             }
             session.save_to_path(path)
+        }
+
+        /// 即使外层事件循环失败也要回收启动中的子进程，并尝试保存工作区。
+        /// 双重失败时保留原始运行错误，额外报告保存失败，避免清理掩盖主因。
+        fn finish_session(
+            &mut self,
+            path: &Path,
+            outcome: Result<(), Box<dyn std::error::Error>>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            self.cleanup_pending_spawn();
+            let saved = self.save_session_to_path(path);
+            if let Err(error) = saved {
+                let context = format!("保存会话 {} 失败: {error}", path.display());
+                if outcome.is_ok() {
+                    return Err(context.into());
+                }
+                eprintln!("[Session] {context}");
+            } else {
+                println!("[Session] 已保存会话到 {}", path.display());
+            }
+            outcome
         }
 
         /// 一键启动配置中的终端程序并连接到当前 Sky Mirror Wayland socket。
@@ -2206,7 +2223,10 @@ mod linux_nested {
         let mut last_config_poll = Instant::now();
         let mut last_config_state: Option<ConfigFileState> = None;
 
-        while running.load(Ordering::Relaxed) && !state.should_quit {
+        let outcome: Result<(), Box<dyn std::error::Error>> = loop {
+            if !running.load(Ordering::Relaxed) || state.should_quit {
+                break Ok(());
+            }
             // 1. 非阻塞接受新 Wayland 客户端连接。
             while let Ok((stream, _addr)) = listener.accept() {
                 match display
@@ -2238,15 +2258,22 @@ mod linux_nested {
                     }
                 }
             });
-            if matches!(
-                status,
-                smithay::reexports::winit::platform::pump_events::PumpStatus::Exit(_)
-            ) {
-                break;
+            if let smithay::reexports::winit::platform::pump_events::PumpStatus::Exit(code) = status
+            {
+                break if code == 0 {
+                    Ok(())
+                } else {
+                    Err(format!("宿主事件循环异常退出，状态码 {code}").into())
+                };
+            }
+            if state.should_quit {
+                break Ok(());
             }
 
             // 3. 分发 Wayland 协议请求并清理已断连窗口。
-            let _ = display.dispatch_clients(&mut state);
+            if let Err(error) = display.dispatch_clients(&mut state) {
+                break Err(format!("分发 Wayland 请求失败: {error}").into());
+            }
             state.prune_disconnected_windows();
 
             // 4. 低开销轮询配置文件热重载并推进卡片叠动画时钟。
@@ -2268,30 +2295,19 @@ mod linux_nested {
 
             // 5. 需要时渲染并提交一帧。
             if state.needs_redraw {
-                let render_result = state.render_frame(&mut backend);
-                if render_error_requires_quit(&render_result) {
-                    if let Err(err) = render_result {
-                        eprintln!("[Sky Mirror] 帧渲染错误: {err}");
-                    }
-                    state.should_quit = true;
-                    break;
+                if let Err(error) = state.render_frame(&mut backend) {
+                    break Err(format!("帧渲染失败: {error}").into());
                 }
             }
 
-            let _ = display.flush_clients();
+            if let Err(error) = display.flush_clients() {
+                break Err(format!("发送 Wayland 事件失败: {error}").into());
+            }
 
             // 动画期间保持 ~60fps 流畅帧率；静止时低 CPU 占用休眠。
             let sleep_ms = if state.anim.is_animating() { 8 } else { 12 };
             thread::sleep(Duration::from_millis(sleep_ms));
-        }
-
-        if let Err(err) = state.save_session_to_path(&session_path) {
-            eprintln!("[Session] 保存会话 {} 失败: {err}", session_path.display());
-        } else {
-            println!("[Session] 已保存会话到 {}", session_path.display());
-        }
-
-        state.cleanup_pending_spawn();
+        };
 
         drop(listener);
         drop(listening_socket);
@@ -2299,6 +2315,7 @@ mod linux_nested {
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_file(format!("{}.lock", path.display()));
         }
+        state.finish_session(&session_path, outcome)?;
         println!("[Sky Mirror] 已优雅退出。");
         Ok(())
     }
@@ -2724,6 +2741,19 @@ mod linux_nested {
             assert!(state.windows.is_empty());
             assert_eq!(state.core.registry.next_id(), 1);
             assert!(state.core.registry.get(1).is_none());
+        }
+
+        #[test]
+        fn shutdown_preserves_dispatch_error_and_rejects_failed_save() {
+            // 可执行文件是普通文件，不可能在其下创建会话目录，无需修改真实用户配置。
+            let (_display, mut state) = server();
+            let invalid = std::env::current_exe().unwrap().join("session.json");
+            let saved = state.finish_session(&invalid, Ok(())).unwrap_err();
+            assert!(saved.to_string().contains("保存会话"));
+
+            // 渲染或协议出错后，随后的保存错误不能吞掉首个故障。资源由作用域回收。
+            let failed = state.finish_session(&invalid, Err("帧渲染失败".into()));
+            assert_eq!(failed.unwrap_err().to_string(), "帧渲染失败");
         }
 
         /// 经 Nested 的快捷键入口执行完整按下与释放，避免修饰键污染下一次断言。
@@ -3209,14 +3239,6 @@ mod linux_nested {
             assert!(rect.loc.x + rect.size.w <= output.width as i32);
             assert!(rect.loc.y + rect.size.h <= output.height as i32);
             assert!(overlay_rectangle(OverlayRect::new(10.0, 10.0, 0.4, 0.4), output).is_none());
-        }
-
-        #[test]
-        fn render_error_marks_main_loop_for_quit() {
-            assert!(render_error_requires_quit(&Err::<(), _>(
-                "renderer failure"
-            )));
-            assert!(!render_error_requires_quit(&Ok::<(), &str>(())));
         }
 
         #[test]
