@@ -26,6 +26,10 @@ fn main() {
 #[path = "sky_mirror_nested/host.rs"]
 mod host;
 
+#[cfg(feature = "smithay-session")]
+#[path = "sky_mirror_nested/direct.rs"]
+mod direct;
+
 #[cfg(feature = "smithay-linux")]
 #[path = "sky_mirror_nested"]
 mod linux_nested {
