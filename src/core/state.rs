@@ -28,7 +28,7 @@ use crate::{
         session::{SessionState, workspace_from_session, workspace_to_session},
         surface::{SurfaceId, SurfaceRegistry, SurfaceRole},
         validator::{StateValidator, ValidationReport},
-        window::{WindowKind, WindowRegistry},
+        window::{ApplicationLabels, WindowKind, WindowRegistry},
         workspace::{DEFAULT_SPLIT_RATIO, LayoutMode, WindowId, Workspace},
     },
 };
@@ -883,12 +883,38 @@ impl State {
     /// WindowRegistry 是唯一 ID 来源；分配失败时仍保留已创建 ID，
     /// 但记录日志以暴露无效 current_workspace 状态。
     pub fn spawn_window(&mut self) -> WindowId {
-        // 当前无真实 client，先创建带默认 metadata 的 mock 窗口记录。
+        // 纯数据演示入口有自己的模拟窗口，真实应用经 reserve_application 登记。
         let window = self.registry.create_mock();
         if !self.compositor.assign_window_to_current_workspace(window) {
             println!("[State] No current workspace for window {}", window);
         }
         return window;
+    }
+
+    /// 应用先取得稳定身份，等首个可用图像导入后再分配槽位。
+    pub(super) fn reserve_application(&mut self) -> Option<WindowId> {
+        self.registry
+            .try_create_with_metadata("", None, WindowKind::Application)
+    }
+
+    /// 只认存活应用的逻辑编号。过期或重复的通知不会改变元数据和布局。
+    pub(super) fn update_application_labels(
+        &mut self,
+        window: WindowId,
+        labels: ApplicationLabels,
+    ) -> bool {
+        let Some(record) = self.registry.get_mut(window) else {
+            return false;
+        };
+        if !record.alive
+            || record.kind != WindowKind::Application
+            || (record.title == labels.title && record.app_id == labels.app_id)
+        {
+            return false;
+        }
+        record.title = labels.title;
+        record.app_id = labels.app_id;
+        true
     }
 
     /// 使用指定 metadata 注册窗口，并分配到当前 workspace。

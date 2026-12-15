@@ -11,15 +11,51 @@ use crate::core::workspace::WindowId;
 
 /// 窗口来源类型。
 ///
-/// 当前系统还没有真实 Wayland client，因此大部分窗口都是 Mock。
-/// 后续接入 Smithay surface 后，可以使用 WaylandPlaceholder 作为过渡类型。
+/// 真实应用、模拟窗口和纯数据协议占位各有独立的生命周期。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowKind {
     /// 当前 MVP 中由 State::spawn_window 创建的测试窗口。
     Mock,
 
-    /// 为未来真实 Wayland surface 预留的占位类型。
+    /// 纯数据 surface 绑定路径使用的占位类型。
     WaylandPlaceholder,
+
+    /// 活动应用角色。取得 ID 不代表已经有可显示的图像。
+    Application,
+}
+
+/// 应用自报的单行文本，仅供界面显示，不能用作身份、权限或启动命令。
+/// 标题可能包含文档名和网址，事件与命令的调试输出不展开原文。
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApplicationLabels {
+    pub(super) title: String,
+    pub(super) app_id: Option<String>,
+}
+
+impl std::fmt::Debug for ApplicationLabels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApplicationLabels(..)")
+    }
+}
+
+impl ApplicationLabels {
+    /// 按 Unicode 标量限制长度，去掉控制字符、换行分隔符与双向覆盖指令。
+    pub fn new(title: Option<&str>, app_id: Option<&str>) -> Self {
+        fn single_line(text: &str) -> String {
+            text.chars()
+                .filter(|&c| !c.is_control() && !matches!(
+                    c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                ))
+                .take(256)
+                .collect::<String>()
+                .trim()
+                .to_owned()
+        }
+        Self {
+            title: title.map(single_line).unwrap_or_default(),
+            app_id: app_id.map(single_line).filter(|s| !s.is_empty()),
+        }
+    }
 }
 
 /// 一个逻辑窗口的元数据记录。
@@ -33,12 +69,12 @@ pub struct WindowRecord {
 
     /// 窗口标题。
     ///
-    /// 当前 mock 窗口使用自动标题；未来真实 client 可从 xdg_toplevel title 更新。
+    /// 应用可独立于图像提交更新标题，空字符串表示暂无标题。
     pub title: String,
 
     /// 应用 ID。
     ///
-    /// 当前 mock 窗口没有真实 app_id；未来真实 client 可从 xdg_toplevel app_id 更新。
+    /// 仅用于显示，不作为资源归属依据。
     pub app_id: Option<String>,
 
     /// 窗口来源类型。
@@ -202,7 +238,7 @@ impl WindowRegistry {
 
     /// 将指定窗口标记为不再存活。
     ///
-    /// metadata 记录继续保留，便于未来诊断或延迟资源释放；可见引用由 Workspace 删除。
+    /// 保留 ID 和来源供生命周期诊断，释放真实应用的私有文本。可见引用由 Workspace 删除。
     pub fn mark_dead(&mut self, id: WindowId) -> bool {
         let Some(record) = self.get_mut(id) else {
             return false;
@@ -210,6 +246,10 @@ impl WindowRegistry {
 
         // 生命周期状态只在 registry 中修改，不直接操作 slot 或 focus。
         record.alive = false;
+        if record.kind == WindowKind::Application {
+            record.title = String::new();
+            record.app_id = None;
+        }
         println!("[WindowRegistry] Marked window {} dead", id);
         true
     }

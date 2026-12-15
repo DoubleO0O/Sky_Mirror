@@ -86,10 +86,10 @@ pub struct WindowDebugInfo {
     /// 稳定逻辑窗口 ID。
     pub id: WindowId,
 
-    /// 窗口标题。
+    /// 诊断标题，真实应用的私有文本不进入快照。
     pub title: String,
 
-    /// 应用 ID。
+    /// 诊断用的应用 ID，真实应用省略。
     pub app_id: Option<String>,
 
     /// 窗口来源类型。
@@ -389,11 +389,16 @@ impl Inspector {
             .iter()
             .map(|record| {
                 let location = locations.get(&record.id);
+                let (title, app_id) = if record.kind == WindowKind::Application {
+                    (String::new(), None)
+                } else {
+                    (record.title.clone(), record.app_id.clone())
+                };
 
                 WindowDebugInfo {
                     id: record.id,
-                    title: record.title.clone(),
-                    app_id: record.app_id.clone(),
+                    title,
+                    app_id,
                     kind: record.kind.clone(),
                     alive: record.alive,
                     focused: focused_window == Some(record.id),

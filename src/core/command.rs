@@ -9,7 +9,7 @@ use crate::core::{
     client::{ClientId, ClientKind},
     state::{DetachWindowFromSurfaceError, DetachWindowFromSurfaceResult, State},
     surface::{SurfaceId, SurfaceRole},
-    window::WindowKind,
+    window::{ApplicationLabels, WindowKind},
     workspace::WindowId,
 };
 
@@ -45,6 +45,17 @@ pub enum CoreCommand {
     /// 命令由 State 统一标记 client dead，并级联关闭归属 surface 与绑定 window；
     /// Command 层不直接操作 workspace、slot 或 stack。
     CloseClient(ClientId),
+
+    /// 仅分配应用角色的逻辑身份，不占用工作区或创建占位 surface。
+    ReserveApplication,
+
+    /// 只更新仍存活的应用记录，过期通知不能恢复关闭的窗口。
+    UpdateApplicationLabels {
+        /// 应用角色对应的逻辑窗口。
+        window: WindowId,
+        /// 私有显示文本，不写入会话。
+        labels: ApplicationLabels,
+    },
 
     /// 注册一个新逻辑窗口，并把它分配到当前 workspace。
     ///
@@ -197,6 +208,12 @@ pub enum CommandResult {
     /// 创建或注册了一个窗口。
     WindowRegistered(WindowId),
 
+    /// 已分配的应用身份，ID 耗尽时返回 None。
+    ApplicationReserved(Option<WindowId>),
+
+    /// 仅在存活应用的显示文本确实改变时返回 true。
+    ApplicationLabelsUpdated(bool),
+
     /// 注册了一个 surface。
     SurfaceRegistered {
         /// 被注册或请求注册的 surface ID。
@@ -333,6 +350,14 @@ impl CommandHandler {
                     marked_window_dead_count: result.marked_window_dead_count,
                 }
             }
+            CoreCommand::ReserveApplication => {
+                CommandResult::ApplicationReserved(state.reserve_application())
+            }
+            CoreCommand::UpdateApplicationLabels { window, labels } => {
+                CommandResult::ApplicationLabelsUpdated(
+                    state.update_application_labels(window, labels),
+                )
+            }
             // 外部 map 事件提供 metadata，由 State 协调 registry 和 workspace。
             CoreCommand::RegisterWindow {
                 title,
@@ -440,6 +465,46 @@ mod tests {
     use crate::core::{
         action::Action, client::ClientKind, state::State, surface::SurfaceRole, window::WindowKind,
     };
+
+    #[test]
+    fn application_labels_are_bounded_and_only_update_live_application_roles() {
+        use crate::core::window::ApplicationLabels;
+        // 预留身份不分配槽位，不得以客户端文本覆盖演示窗口或已关闭的记录。
+        let mut state = State::new();
+        let focus = state.compositor.focus;
+        let CommandResult::ApplicationReserved(Some(id)) =
+            state.handle_command(CoreCommand::ReserveApplication)
+        else {
+            panic!("未能为角色预留 ID")
+        };
+        let title = "应用".repeat(300);
+        let update = |window| CoreCommand::UpdateApplicationLabels {
+            window,
+            labels: ApplicationLabels::new(Some(&title), Some("\t\u{2066}\u{2069}")),
+        };
+        assert_eq!(state.compositor.focus, focus);
+        assert!(!format!("{:?}", update(id)).contains("应用"));
+        for (window, changed) in [(1, false), (id + 1, false), (id, true), (id, false)] {
+            assert_eq!(
+                state.handle_command(update(window)),
+                CommandResult::ApplicationLabelsUpdated(changed)
+            );
+        }
+        let record = state.registry.get(id).unwrap();
+        assert_eq!(record.title.chars().count(), 256);
+        assert!(record.app_id.is_none());
+        state.handle_command(CoreCommand::CloseWindow(id));
+        assert_eq!(
+            state.handle_command(update(id)),
+            CommandResult::ApplicationLabelsUpdated(false)
+        );
+        assert!(state.registry.get(id).unwrap().title.is_empty());
+        state.registry.set_next_id(u64::MAX);
+        assert_eq!(
+            state.handle_command(CoreCommand::ReserveApplication),
+            CommandResult::ApplicationReserved(None)
+        );
+    }
 
     /// 验证 Action 命令会复用现有 dispatch_action 状态链路。
     #[test]

@@ -106,6 +106,7 @@ mod linux_nested {
             },
             shell::xdg::{
                 PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+                XdgToplevelSurfaceData,
                 decoration::{XdgDecorationHandler, XdgDecorationState},
             },
             shm::{ShmHandler, ShmState},
@@ -118,6 +119,7 @@ mod linux_nested {
         card_animation::{
             AnimRect, CardAnimationEngine, CardFlipDirection, CardFlipStyle, compute_stack_dots,
         },
+        command::CommandResult,
         config::{ConfigFileState, ConfigFileWatcher, RgbaColor, SkyMirrorConfig, ThemeConfig},
         focus::FocusState,
         layout::{OutputSize, Rect},
@@ -129,6 +131,7 @@ mod linux_nested {
             OverlayRect, clip_to_output, empty_desktop_panel, focus_glow_layers_rect,
             help_panel_geometry, outer_frame_edges,
         },
+        window::ApplicationLabels,
         workspace::{LayoutMode, SlotContent, Stack, WindowId, Workspace},
     };
 
@@ -1152,8 +1155,33 @@ mod linux_nested {
                     println!("SKY_MIRROR_SMOKE_WINDOW_CLEANED window={win_id}");
                 }
             }
-            self.core.close_window(win_id);
+            self.core.handle_command(BackendEventTranslator::translate(
+                BackendEvent::WindowClosed { window: win_id },
+            ));
             self.needs_redraw = true;
+        }
+
+        /// 先核对角色身份，再在短暂持锁期间复制有界文本。释放协议锁后才交给 Core。
+        fn update_application_labels(&mut self, surface: &ToplevelSurface) {
+            let Some(&window) = self.toplevel_to_window.get(&surface.xdg_toplevel().id()) else {
+                return;
+            };
+            let Some(labels) = with_states(surface.wl_surface(), |states| {
+                let role = states
+                    .data_map
+                    .get::<XdgToplevelSurfaceData>()?
+                    .lock()
+                    .ok()?;
+                Some(ApplicationLabels::new(
+                    role.title.as_deref(),
+                    role.app_id.as_deref(),
+                ))
+            }) else {
+                return;
+            };
+            let event = BackendEvent::ApplicationLabelsChanged { window, labels };
+            self.core
+                .handle_command(BackendEventTranslator::translate(event));
         }
 
         /// 映射只通过 Core 分配槽位，保持同一角色在取消映射与重映射之间的身份。
@@ -2156,7 +2184,9 @@ mod linux_nested {
         }
 
         fn new_toplevel(&mut self, surface: ToplevelSurface) {
-            let Some(win_id) = self.core.registry.try_create_mock() else {
+            let CommandResult::ApplicationReserved(Some(win_id)) = self.core.handle_command(
+                BackendEventTranslator::translate(BackendEvent::ApplicationCreated),
+            ) else {
                 eprintln!("[Sky Mirror] 窗口 ID 空间已耗尽，拒绝接管新 toplevel");
                 return;
             };
@@ -2200,6 +2230,14 @@ mod linux_nested {
             if smoke_evidence_enabled() {
                 println!("SKY_MIRROR_SMOKE_TOPLEVEL_ADMITTED window={win_id}");
             }
+        }
+
+        fn title_changed(&mut self, surface: ToplevelSurface) {
+            self.update_application_labels(&surface);
+        }
+
+        fn app_id_changed(&mut self, surface: ToplevelSurface) {
+            self.update_application_labels(&surface);
         }
 
         fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
@@ -3452,6 +3490,62 @@ mod linux_nested {
 
         #[cfg(feature = "smithay-session")]
         mod first_image;
+
+        #[test]
+        fn xdg_labels_follow_their_live_role_without_stealing_focus_or_leaking_to_disk() {
+            // 两个独立连接。第二个角色提交标题时还没有交给合成器任何可见内容。
+            let (mut display, mut state) = server();
+            let mut first = TestClient::connect(&mut display, &mut state);
+            let a = first.open_window(&mut display, &mut state);
+            let active = state.core.compositor.focus.window.unwrap();
+            let mut second = TestClient::connect(&mut display, &mut state);
+            let (surface, shell) = second.xdg_surface();
+            let b = shell.get_toplevel(&second.queue.handle(), ());
+            b.set_title("  资料\u{202e}窗口\n  ".into());
+            b.set_app_id("org.example.Reader".into());
+            surface.commit();
+            second.pump(&mut display, &mut state);
+            let id = *state.windows.keys().find(|&&w| w != active).unwrap();
+            let labels = state.core.registry.get(id).unwrap();
+            assert_eq!(labels.title, "资料窗口");
+            assert_eq!(labels.app_id.as_deref(), Some("org.example.Reader"));
+            assert_eq!(state.core.compositor.focus.window, Some(active));
+            assert!(state.current_placements().iter().all(|(_, w, _)| *w != id));
+
+            // 接受图像后再改名，无须补交画面。另一个连接的改名不能影响焦点。
+            second.attach_shm(&surface, 100, 80);
+            second.pump_accepted_image(&mut display, &mut state);
+            b.set_title("PrivateNote".into());
+            b.set_app_id("org.example.Note".into());
+            second.pump(&mut display, &mut state);
+            a.set_title("Terminal".into());
+            first.pump(&mut display, &mut state);
+            assert_eq!(state.core.registry.get(active).unwrap().title, "Terminal");
+            let labels = state.core.registry.get(id).unwrap();
+            assert_eq!(labels.title, "PrivateNote");
+            assert_eq!(labels.app_id.as_deref(), Some("org.example.Note"));
+            assert_eq!(state.core.compositor.focus.window, Some(id));
+
+            // 只读诊断、正常会话存档都不得泄漏应用私有文本。仅回收本测试独占的文件。
+            let diagnostic = state.core.debug_snapshot().pretty_print();
+            let path = std::env::temp_dir().join(format!("sky-labels-{}.json", std::process::id()));
+            drop(std::fs::File::create_new(&path).unwrap());
+            state.save_session_to_path(&path).unwrap();
+            let session = std::fs::read_to_string(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            for text in [&diagnostic, &session] {
+                assert!(!text.contains("PrivateNote"));
+                assert!(!text.contains("org.example.Note"));
+            }
+            let old = state.windows[&id].toplevel.clone();
+            b.destroy();
+            second.pump(&mut display, &mut state);
+            state.title_changed(old);
+            let closed = state.core.registry.get(id).unwrap();
+            assert!(!closed.alive);
+            assert!(closed.title.is_empty() && closed.app_id.is_none());
+            assert_eq!(state.core.compositor.focus.window, Some(active));
+        }
 
         #[test]
         fn discarded_first_buffer_cannot_keep_a_slot_or_keyboard_and_can_recover() {
