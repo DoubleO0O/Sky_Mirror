@@ -85,6 +85,20 @@ impl NestedCompositor {
     }
 }
 
+/// 独立登录与同一账户下的 Nested 可以并行，不能交替覆盖同一个布局文件。
+fn session_path() -> PathBuf {
+    default_session_path().with_file_name("session-kms.json")
+}
+
+/// 未确认过一次实际呈现的登录不具备可保存的桌面状态。
+fn finish_display(presented: bool) -> Result<()> {
+    if presented {
+        Ok(())
+    } else {
+        Err("独立会话在首帧呈现前退出，保留原会话文件".into())
+    }
+}
+
 /// 单独保存已提交批次，绝不在收到完成通知时从新一轮客户端请求中摘取回调。
 /// 暂停使旧的提交失效，待恢复后的新帧确认完成，才允许向仍存活的客户端发回调。
 fn drive(
@@ -98,6 +112,7 @@ fn drive(
     let size = backend.size();
     let mut batch = FrameBatch::default();
     let mut submitted = false;
+    let mut presented = false;
     while !EXIT_REQUESTED.load(Ordering::Relaxed) {
         let timeout = clock.timeout(state, backend.can_present());
         for event in backend.dispatch_with_clients(timeout, display, listener)? {
@@ -113,13 +128,14 @@ fn drive(
                 DirectEvent::Input(_) => {}
                 DirectEvent::Presented if submitted => {
                     batch.presented(state.start_time.elapsed());
+                    presented = true;
                     submitted = false;
                 }
                 DirectEvent::Presented => return Err("收到没有对应提交的翻页完成事件".into()),
                 DirectEvent::Quit => return Err("直接会话失去原显示设备或连接器".into()),
             }
             if state.should_quit {
-                return Ok(());
+                return finish_display(presented);
             }
         }
         if EXIT_REQUESTED.load(Ordering::Relaxed) {
@@ -144,7 +160,7 @@ fn drive(
             state.display_handle.flush_clients()?;
         }
     }
-    Ok(())
+    finish_display(presented)
 }
 
 /// 显式独立入口。任一初始化失败都交回登录器，不尝试改走宿主窗口。
@@ -172,8 +188,8 @@ pub(super) fn run() -> Result<()> {
     )?;
     state.desktop = Some(desktop::Desktop::default());
     state.pointer_location = (f64::from(size.w) * 0.5, f64::from(size.h) * 0.5).into();
-    let path = default_session_path();
-    state.load_session_from_path(&path);
+    let path = session_path();
+    let restored = state.load_session_from_path(&path);
     eprintln!("[Sky Mirror] 独立会话已初始化，Alt+Shift+Esc 退出");
     let outcome = drive(
         &mut backend,
@@ -191,7 +207,7 @@ pub(super) fn run() -> Result<()> {
     if let Err(error) = state.display_handle.flush_clients() {
         eprintln!("[Sky Mirror] 退出前发送关闭请求失败: {error}");
     }
-    let result = state.finish_session(&path, outcome);
+    let result = state.finish_session(&path, outcome.and(restored));
     let mut clients = state.desktop.take().map(|desktop| desktop.clients);
     drop(state);
     drop(display);
@@ -206,6 +222,17 @@ pub(super) fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_state_requires_a_presented_frame_and_has_a_separate_path() {
+        let direct = session_path();
+        let nested = default_session_path();
+        assert_eq!(direct.parent(), nested.parent());
+        assert_ne!(direct, nested);
+        assert_eq!(direct.file_name().unwrap(), "session-kms.json");
+        assert!(finish_display(false).is_err());
+        assert!(finish_display(true).is_ok());
+    }
 
     #[test]
     fn public_or_unowned_runtime_is_rejected_before_opening_devices() {
