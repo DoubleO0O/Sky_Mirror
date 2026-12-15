@@ -28,13 +28,9 @@ mod linux_nested {
         collections::{HashMap, HashSet},
         ffi::OsStr,
         io::ErrorKind,
-        os::unix::net::UnixListener,
         path::{Path, PathBuf},
         process::Command,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
+        sync::Arc,
         thread,
         time::{Duration, Instant},
     };
@@ -1950,9 +1946,8 @@ mod linux_nested {
     smithay::delegate_data_device!(NestedCompositor);
     smithay::delegate_output!(NestedCompositor);
 
-    /// 确保 `XDG_RUNTIME_DIR` 存在，并返回绑定的 `ListeningSocket` 及其清理路径。
-    fn bind_wayland_socket()
-    -> Result<(ListeningSocket, String, Option<PathBuf>), Box<dyn std::error::Error>> {
+    /// 监听器独占 socket 和锁文件，释放时由 wayland-server 注销，不能再次按名字删除。
+    fn bind_wayland_socket() -> Result<(ListeningSocket, String), Box<dyn std::error::Error>> {
         if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
             let fallback = PathBuf::from("/tmp/sky-mirror-runtime");
             std::fs::create_dir_all(&fallback)?;
@@ -1972,9 +1967,28 @@ mod linux_nested {
             .and_then(|s| s.to_str())
             .ok_or("无法获取 Wayland socket 名称")?
             .to_owned();
-        let socket_path =
-            std::env::var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join(&socket_name));
-        Ok((socket, socket_name, socket_path))
+        Ok((socket, socket_name))
+    }
+
+    /// 直接使用非阻塞监听器接入客户端。单个客户端注册失败只拒绝该连接；
+    /// 监听器本身失效时返回错误，防止循环空转却不再接受客户端。
+    fn accept_clients(
+        listener: &ListeningSocket,
+        mut display: DisplayHandle,
+    ) -> std::io::Result<()> {
+        loop {
+            let stream = match listener.accept() {
+                Ok(Some(stream)) => stream,
+                Ok(None) => return Ok(()),
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            match display.insert_client(stream, Arc::new(NestedClientData::default())) {
+                Ok(_) if smoke_evidence_enabled() => println!("SKY_MIRROR_SMOKE_CLIENT_ACCEPTED"),
+                Ok(_) => {}
+                Err(error) => eprintln!("[Sky Mirror] 接入新客户端失败: {error}"),
+            }
+        }
     }
 
     /// 仅在受控 smoke harness 中输出可机器匹配的运行时证据标记。
@@ -2194,19 +2208,10 @@ mod linux_nested {
         let mut display: Display<NestedCompositor> = Display::new()?;
         let display_handle = display.handle();
 
-        let (listening_socket, socket_name, socket_path) = bind_wayland_socket()?;
+        let (listening_socket, socket_name) = bind_wayland_socket()?;
         let mut state =
             NestedCompositor::new(display_handle, config, socket_name.clone(), initial_size)?;
         state.load_session_from_path(&session_path);
-
-        // 设为非阻塞 accept，便于单线程主循环同时响应 Winit、Wayland 与 60fps 动画。
-        let listener: UnixListener = unsafe {
-            use std::os::fd::{AsRawFd, FromRawFd};
-            let dup_fd = libc_dup(listening_socket.as_raw_fd())?;
-            let ul = UnixListener::from_raw_fd(dup_fd);
-            ul.set_nonblocking(true)?;
-            ul
-        };
 
         println!("============================================================");
         println!("  Sky Mirror (Nested) 已启动！");
@@ -2218,30 +2223,14 @@ mod linux_nested {
         println!("          Alt+1..4 切槽位 (加 Shift 移窗) | Alt+Q 关窗");
         println!("============================================================");
 
-        let running = Arc::new(AtomicBool::new(true));
         let mut last_tick = Instant::now();
         let mut last_config_poll = Instant::now();
         let mut last_config_state: Option<ConfigFileState> = None;
 
         let outcome: Result<(), Box<dyn std::error::Error>> = loop {
-            if !running.load(Ordering::Relaxed) || state.should_quit {
-                break Ok(());
-            }
             // 1. 非阻塞接受新 Wayland 客户端连接。
-            while let Ok((stream, _addr)) = listener.accept() {
-                match display
-                    .handle()
-                    .insert_client(stream, Arc::new(NestedClientData::default()))
-                {
-                    Ok(_) => {
-                        if smoke_evidence_enabled() {
-                            println!("SKY_MIRROR_SMOKE_CLIENT_ACCEPTED");
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("[Sky Mirror] 接入新客户端失败: {err}");
-                    }
-                }
+            if let Err(error) = accept_clients(&listening_socket, display.handle()) {
+                break Err(format!("监听 Wayland 客户端失败: {error}").into());
             }
 
             // 2. 泵送宿主 Winit 窗口与输入事件。
@@ -2309,24 +2298,10 @@ mod linux_nested {
             thread::sleep(Duration::from_millis(sleep_ms));
         };
 
-        drop(listener);
         drop(listening_socket);
-        if let Some(path) = socket_path {
-            let _ = std::fs::remove_file(&path);
-            let _ = std::fs::remove_file(format!("{}.lock", path.display()));
-        }
         state.finish_session(&session_path, outcome)?;
         println!("[Sky Mirror] 已优雅退出。");
         Ok(())
-    }
-
-    /// 使用 Rust 标准 `OwnedFd::try_clone` 安全复制 listening socket fd（无需直接调用 libc）。
-    fn libc_dup(raw_fd: i32) -> std::io::Result<i32> {
-        use std::os::fd::{BorrowedFd, IntoRawFd};
-        // SAFETY: `listening_socket` 在调用期间存活，借用其 fd 并通过 `try_clone_to_owned` 复制。
-        let borrowed = unsafe { BorrowedFd::borrow_raw(raw_fd) };
-        let owned = borrowed.try_clone_to_owned()?;
-        Ok(owned.into_raw_fd())
     }
 
     #[cfg(test)]
