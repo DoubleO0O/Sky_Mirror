@@ -744,6 +744,18 @@ mod linux_nested {
             }
         }
 
+        /// 完整工作区的客户区大小。首次全屏握手和输出变化都要扣除同一份顶栏与间距。
+        fn content_bounds(&self) -> (i32, i32) {
+            let area = self.layout_size();
+            let bounds = self.inset_rect(Rect {
+                x: 0,
+                y: 0,
+                width: area.width,
+                height: area.height,
+            });
+            (bounds.width as i32, bounds.height as i32)
+        }
+
         /// 计算当前工作区全部可见槽位布局。
         fn current_placements(&self) -> Vec<(u8, WindowId, Rect)> {
             self.core
@@ -762,15 +774,7 @@ mod linux_nested {
             let resized = size != self.output_size;
             self.output_size = size;
             let area = self.layout_size();
-            let resized_bounds = resized.then(|| {
-                let bounds = self.inset_rect(Rect {
-                    x: 0,
-                    y: 0,
-                    width: area.width,
-                    height: area.height,
-                });
-                (bounds.width as i32, bounds.height as i32)
-            });
+            let resized_bounds = resized.then(|| self.content_bounds());
             // 先在 Core 中校准可见焦点。Activated、键盘、关闭请求和边框共用同一个窗口。
             // 隐藏槽位可能刚被新窗口或快捷键选中。旧的键盘目标只作候选，
             // 由 Core 用本次布局判断它是否仍可见。
@@ -2247,19 +2251,30 @@ mod linux_nested {
                 };
                 self.core
                     .handle_command(BackendEventTranslator::translate(event));
-            } else if !managed.mapped && !managed.toplevel.is_initial_configure_sent() {
-                managed.toplevel.with_pending_state(|state| {
-                    state.size = None;
+            } else if !managed.mapped {
+                if managed.toplevel.is_initial_configure_sent() {
+                    return;
+                }
+                // 全屏客户区不依赖槽号。先给出可用大小以避免客户端按默认尺寸绘制后立即改尺寸。
+                // 这只是建议，不能占槽或激活。真正导入首图时仍按当时的布局重新配置。
+                let toplevel = managed.toplevel.clone();
+                let size = self
+                    .core
+                    .compositor
+                    .current_workspace()
+                    .filter(|ws| ws.layout == LayoutMode::Fullscreen)
+                    .map(|_| self.content_bounds().into());
+                toplevel.with_pending_state(|state| {
+                    state.size = size;
                     state.states.unset(xdg_toplevel::State::Activated);
                 });
-                managed.toplevel.send_configure();
+                toplevel.send_configure();
+                // 主循环在判断重绘前 flush。空提交不能清掉其它来源已经请求的帧。
+                return;
             }
-            // 初始空提交只需发送 configure，主循环会在判断重绘前 flush。
-            // 已映射角色的帧回调与取消映射仍要唤醒绘制，不能清掉其它来源的请求。
-            if was_mapped || managed.mapped {
-                self.sync_window_view(win_id, previous);
-                self.needs_redraw = true;
-            }
+            // 已映射角色的帧回调与取消映射仍要唤醒绘制。
+            self.sync_window_view(win_id, previous);
+            self.needs_redraw = true;
         }
     }
 
@@ -3730,6 +3745,69 @@ mod linux_nested {
             surface.commit();
             client.pump(&mut display, &mut state);
             assert_eq!(state.core.compositor.focus.window, Some(id));
+        }
+
+        #[test]
+        fn initial_size_uses_only_known_fullscreen_bounds_without_assigning_focus() {
+            // 首个无图 commit 只能谈尺寸。分屏和四格要等入槽后才知道窗口位置。
+            for (layout, bar) in [
+                (LayoutMode::Fullscreen, 0),
+                #[cfg(feature = "smithay-session")]
+                (
+                    LayoutMode::Fullscreen,
+                    crate::direct::StatusBar::HEIGHT as i32,
+                ),
+                (LayoutMode::Split, 0),
+                (LayoutMode::Grid, 0),
+            ] {
+                let (mut display, mut state) = server();
+                #[cfg(feature = "smithay-session")]
+                if bar != 0 {
+                    state.desktop = Some(desktop::Desktop::default());
+                }
+                state
+                    .core
+                    .compositor
+                    .current_workspace_mut()
+                    .unwrap()
+                    .layout = layout;
+                let mut client = TestClient::connect(&mut display, &mut state);
+                let qh = client.queue.handle();
+                client.events.seat.as_ref().unwrap().get_keyboard(&qh, ());
+                let (surface, xdg) = client.xdg_surface();
+                let _role = xdg.get_toplevel(&qh, ());
+                state.needs_redraw = false;
+                surface.commit();
+                client.pump(&mut display, &mut state);
+
+                // Red：全屏原先给出 0×0，终端会先按自己的默认大小绘图，再按工作区重建。
+                let gap = 2 * state.config.theme.slot_gap_px as i32;
+                let initial = if layout == LayoutMode::Fullscreen {
+                    (800 - gap, 600 - gap - bar)
+                } else {
+                    (0, 0)
+                };
+                assert_eq!(client.events.sizes, [initial], "{layout:?}");
+                assert!(!client.events.activated && client.events.enter_serial.is_none());
+                assert!(state.current_placements().is_empty());
+                assert_eq!(state.core.compositor.focus.window, None);
+                assert!(!state.needs_redraw);
+
+                // 客户端可能晚于输出变化才上传。新 placement 的尺寸和焦点始终优先。
+                state.resize_host((1000, 700).into());
+                client.pump(&mut display, &mut state);
+                assert_eq!(client.events.sizes, [initial]);
+                client.attach_buffer(&surface);
+                client.pump_accepted_image(&mut display, &mut state);
+                let [(_, _, rect)] = state.current_placements()[..] else {
+                    panic!("导入完成后首个窗口应当可见");
+                };
+                assert_eq!(
+                    client.events.sizes.last(),
+                    Some(&(rect.width as i32, rect.height as i32))
+                );
+                assert!(client.events.activated && client.events.enter_serial.is_some());
+            }
         }
 
         #[test]
