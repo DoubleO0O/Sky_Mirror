@@ -686,18 +686,24 @@ mod linux_nested {
             };
             self.core
                 .handle_command(BackendEventTranslator::translate(event));
-            // 动态输出只有当前宿主尺寸可用，避免新绑定的客户端枚举到拖动途中的旧 mode。
-            if let Some(old) = self.output.current_mode() {
-                self.output.delete_mode(old);
-            }
-            let mode = Mode {
+            self.replace_output_mode(Mode {
                 size,
                 refresh: 60_000,
-            };
+            });
+            self.sync_layout_and_configure();
+        }
+
+        /// 仅公布当前可用模式。宿主尺寸和直接会话的刷新率都可能单独变化。
+        fn replace_output_mode(&self, mode: Mode) {
+            if let Some(old) = self.output.current_mode() {
+                if old == mode {
+                    return;
+                }
+                self.output.delete_mode(old);
+            }
             self.output.set_preferred(mode);
             self.output
                 .change_current_state(Some(mode), None, None, None);
-            self.sync_layout_and_configure();
         }
 
         /// 计算某槽位扣除间距后的内容矩形。
@@ -2524,6 +2530,7 @@ mod linux_nested {
         last_config_state: Option<ConfigFileState>,
         last_config_poll: Instant,
         last_frame: Option<Instant>,
+        frame_interval: Duration,
     }
 
     impl SceneClock {
@@ -2537,6 +2544,7 @@ mod linux_nested {
                 last_config_state: None,
                 last_config_poll: Instant::now(),
                 last_frame: None,
+                frame_interval: Self::FRAME_INTERVAL,
             }
         }
 
@@ -2548,7 +2556,7 @@ mod linux_nested {
             }
             if can_render {
                 if let Some(frame) = self.last_frame {
-                    timeout = timeout.min(Self::FRAME_INTERVAL.saturating_sub(frame.elapsed()));
+                    timeout = timeout.min(self.frame_interval.saturating_sub(frame.elapsed()));
                 } else if state.needs_redraw {
                     return Duration::ZERO;
                 }
@@ -2584,7 +2592,7 @@ mod linux_nested {
             if state.anim.is_animating() {
                 if let Some(previous) = self.last_frame {
                     let elapsed = now.saturating_duration_since(previous);
-                    if elapsed < Self::FRAME_INTERVAL {
+                    if elapsed < self.frame_interval {
                         return Ok(false);
                     }
                     state.anim.tick(elapsed.as_secs_f32());
@@ -3826,6 +3834,27 @@ mod linux_nested {
             assert_eq!(state.windows.len(), 1);
             assert!(!state.surface_to_window.values().any(|id| *id == focused));
             assert!(!state.toplevel_to_window.values().any(|id| *id == focused));
+        }
+
+        #[cfg(feature = "smithay-session")]
+        #[test]
+        fn direct_mode_and_animation_follow_a_same_size_refresh_change() {
+            let (_display, state) = server();
+            let mut clock = SceneClock::new();
+            assert_eq!(state.output.current_mode().unwrap().refresh, 60_000);
+            for (reported, refresh, ns) in [
+                (Some(59_940), 59_940, 16_683_350),
+                (Some(120_000), 120_000, 8_333_333),
+                (None, 0, 16_666_666),
+            ] {
+                clock.sync_direct_mode(&state, reported);
+                let mode = state.output.current_mode().unwrap();
+                assert_eq!(mode.size, (800, 600).into());
+                assert_eq!(mode.refresh, refresh);
+                assert_eq!(state.output.modes(), vec![mode]);
+                assert_eq!(state.output.preferred_mode(), Some(mode));
+                assert_eq!(clock.frame_interval, Duration::from_nanos(ns));
+            }
         }
 
         #[test]

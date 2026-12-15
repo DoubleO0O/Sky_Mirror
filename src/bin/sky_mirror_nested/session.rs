@@ -85,6 +85,24 @@ impl NestedCompositor {
     }
 }
 
+impl SceneClock {
+    /// KMS 可在相同分辨率下重选刷新率。时序未知时向客户端报告 0，
+    /// 内部使用原有的调度上限，实际提交仍须等待扫描缓冲空闲。
+    pub(super) fn sync_direct_mode(&mut self, state: &NestedCompositor, millihz: Option<u32>) {
+        let refresh = millihz.and_then(|r| i32::try_from(r).ok()).unwrap_or(0);
+        let size = state.output_size;
+        state.replace_output_mode(Mode {
+            size: (size.width as i32, size.height as i32).into(),
+            refresh,
+        });
+        self.frame_interval = 1_000_000_000_000u64
+            .checked_div(refresh as u64)
+            .map(Duration::from_nanos)
+            .unwrap_or(Self::FRAME_INTERVAL);
+        self.last_frame = None;
+    }
+}
+
 /// 独立登录与同一账户下的 Nested 可以并行，不能交替覆盖同一个布局文件。
 fn session_path() -> PathBuf {
     default_session_path().with_file_name("session-kms.json")
@@ -122,7 +140,10 @@ fn drive(
                     clock.last_frame = None;
                     state.pause_seat();
                 }
-                DirectEvent::Resume => state.restore_host_focus(),
+                DirectEvent::Resume => {
+                    clock.sync_direct_mode(state, backend.refresh_millihz());
+                    state.restore_host_focus();
+                }
                 DirectEvent::Redraw => state.needs_redraw = true,
                 DirectEvent::Input(input) if state.host_focused => state.handle_input(input),
                 DirectEvent::Input(_) => {}
@@ -186,6 +207,7 @@ pub(super) fn run() -> Result<()> {
         "sky-mirror-kms-0",
         "Single-output KMS",
     )?;
+    clock.sync_direct_mode(&state, backend.refresh_millihz());
     state.desktop = Some(desktop::Desktop::default());
     state.pointer_location = (f64::from(size.w) * 0.5, f64::from(size.h) * 0.5).into();
     let path = session_path();
