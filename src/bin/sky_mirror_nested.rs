@@ -1860,6 +1860,13 @@ mod linux_nested {
             }
         }
 
+        /// 在绘制或再次分发可能阻塞前，把已经排队的输入和 configure 交给客户端。
+        fn flush_client_events(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+            self.display_handle
+                .flush_clients()
+                .map_err(|error| format!("发送 Wayland 事件失败: {error}").into())
+        }
+
         /// Nested 的帧只由宿主窗口提交。提交失败时不能通知客户端已经完成。
         fn render_frame(
             &mut self,
@@ -2768,10 +2775,7 @@ mod linux_nested {
                     state.apply_config(config);
                 }
             }
-            state
-                .display_handle
-                .flush_clients()
-                .map_err(|error| format!("发送 Wayland 事件失败: {error}"))?;
+            state.flush_client_events()?;
             if !can_render {
                 return Ok(false);
             }
@@ -2817,6 +2821,34 @@ mod linux_nested {
             }
             _ => Err(USAGE.into()),
         }
+    }
+
+    /// 在 Nested 里，事件分发失败或收到关闭请求都必须先于绘制进入原有的清理路径。
+    fn prepare_nested_frame(
+        events: &mut EventLoop<'_, NestedCompositor>,
+        clock: &mut SceneClock,
+        state: &mut NestedCompositor,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let mut dispatch = |timeout, state: &mut NestedCompositor| {
+            events
+                .dispatch(timeout, state)
+                .map_err(|error| format!("分发宿主或 Wayland 事件失败: {error}"))
+        };
+        dispatch(clock.timeout(state, true), state)?;
+        if state.should_quit {
+            return Ok(false);
+        }
+        // 宿主可能将快捷键和紧随的普通键分批送达。先发出首批已有事件，避免
+        // 下一批关闭或出错时丢失它们，再给所有已就绪事件源一次首帧前的机会。
+        // 零超时只限制等待。不能循环排空，否则持续输入会推迟绘制。
+        if clock.last_frame.is_none() && state.anim.is_animating() {
+            state.flush_client_events()?;
+            dispatch(Duration::ZERO, state)?;
+            if state.should_quit {
+                return Ok(false);
+            }
+        }
+        clock.prepare(state, true)
     }
 
     fn run_nested() -> Result<(), Box<dyn std::error::Error>> {
@@ -2888,14 +2920,8 @@ mod linux_nested {
         println!("============================================================");
 
         let outcome: Result<(), Box<dyn std::error::Error>> = loop {
-            let timeout = clock.timeout(&state, true);
-            if let Err(error) = events.dispatch(timeout, &mut state) {
-                break Err(format!("分发宿主或 Wayland 事件失败: {error}").into());
-            }
-            if state.should_quit {
-                break Ok(());
-            }
-            let render = match clock.prepare(&mut state, true) {
+            let render = match prepare_nested_frame(&mut events, &mut clock, &mut state) {
+                Ok(_) if state.should_quit => break Ok(()),
                 Ok(render) => render,
                 Err(error) => break Err(error),
             };
@@ -3258,6 +3284,11 @@ mod linux_nested {
                     .backend()
                     .flush(Some(self.server_id.clone()))
                     .unwrap();
+                self.receive_pending();
+            }
+
+            /// 只接收服务端已经写出的事件，避免测试额外执行分发或刷出缓冲。
+            fn receive_pending(&mut self) {
                 if let Some(guard) = self.queue.prepare_read() {
                     match guard.read() {
                         Ok(_) => {}
@@ -4066,14 +4097,8 @@ mod linux_nested {
             state.handle_compositor_shortcut(XKB_KEY_ALT_L, KeyState::Released);
         }
 
-        /// 逐条独立连接收取真实 wl_keyboard、xdg_toplevel 事件。按键从 Seat 送入，
-        /// 只证明协议分发，宿主的物理输入和实际高亮另做图形验收。
-        fn assert_key_target(
-            display: &mut Display<NestedCompositor>,
-            state: &mut NestedCompositor,
-            clients: &mut [TestClient],
-            expected: Option<usize>,
-        ) {
+        /// 通过实际 Seat 发送 x 的按下和释放，接收端另行检查。
+        fn send_test_x(state: &mut NestedCompositor) {
             let keyboard = state.seat.get_keyboard().unwrap();
             for key_state in [KeyState::Pressed, KeyState::Released] {
                 keyboard.input::<(), _>(
@@ -4085,6 +4110,17 @@ mod linux_nested {
                     |_, _, _| FilterResult::Forward,
                 );
             }
+        }
+
+        /// 逐条独立连接收取真实 wl_keyboard、xdg_toplevel 事件。按键从 Seat 送入，
+        /// 只证明协议分发，宿主的物理输入和实际高亮另做图形验收。
+        fn assert_key_target(
+            display: &mut Display<NestedCompositor>,
+            state: &mut NestedCompositor,
+            clients: &mut [TestClient],
+            expected: Option<usize>,
+        ) {
+            send_test_x(state);
             let mut recipients = Vec::new();
             for (index, client) in clients.iter_mut().enumerate() {
                 client.pump(display, state);
@@ -4110,6 +4146,96 @@ mod linux_nested {
                 {
                     assert_eq!(client.events.activated, expected == Some(index));
                 }
+            }
+        }
+
+        /// 用可读的 socket 模拟相邻两个唤醒批次。第二条消息在首批回调内写入，
+        /// 无需计时或睡眠。实际走 Nested 事件循环、Seat 和三个 wl_keyboard。
+        #[test]
+        fn nested_animation_handles_the_next_ready_input_before_paint() {
+            for follow_up in [b'x', b'q', b'e'] {
+                let (mut display, mut state) = server();
+                let mut clock = SceneClock::new();
+                alt(&mut state, XKB_KEY_G);
+                let mut clients = Vec::new();
+                let mut roles = Vec::new();
+                for _ in 0..3 {
+                    let mut client = TestClient::connect(&mut display, &mut state);
+                    client
+                        .events
+                        .seat
+                        .as_ref()
+                        .unwrap()
+                        .get_keyboard(&client.queue.handle(), ());
+                    roles.push(client.open_window(&mut display, &mut state));
+                    clients.push(client);
+                }
+                // 选中的第三格会被分屏隐藏。不能沿用切换前的键盘目标。
+                alt(&mut state, XKB_KEY_3);
+                for _ in 0..10 {
+                    state.anim.tick(0.1);
+                }
+                assert!(!state.anim.is_animating());
+                for client in &mut clients {
+                    client.pump(&mut display, &mut state);
+                    assert!(client.events.pressed.is_empty());
+                }
+
+                assert!(clients[2].events.enter_serial.is_some());
+
+                // 每轮只读一个字节。首帧前若不再分发，x 仍留在 socket 中。
+                let mut events = EventLoop::<NestedCompositor>::try_new().unwrap();
+                let (reader, mut writer) = UnixStream::pair().unwrap();
+                reader.set_nonblocking(true).unwrap();
+                writer.write_all(b"s").unwrap();
+                events
+                    .handle()
+                    .insert_source(
+                        Generic::new(reader, Interest::READ, PollMode::Level),
+                        move |_, fd, state| {
+                            let mut command = [0];
+                            (&**fd).read_exact(&mut command)?;
+                            match command[0] {
+                                b's' => {
+                                    alt(state, XKB_KEY_S);
+                                    assert!(state.anim.is_animating());
+                                    if follow_up != b'x' {
+                                        send_test_x(state);
+                                    }
+                                    writer.write_all(&[follow_up, b'!'])?;
+                                }
+                                b'x' => send_test_x(state),
+                                b'q' => state.should_quit = true,
+                                b'e' => return Err(std::io::Error::other("第二批错误")),
+                                _ => panic!("不能为排空输入而无限推迟绘制"),
+                            }
+                            Ok(PostAction::Continue)
+                        },
+                    )
+                    .unwrap();
+
+                let result = prepare_nested_frame(&mut events, &mut clock, &mut state);
+                match follow_up {
+                    b'x' => assert!(result.unwrap()),
+                    b'q' => assert!(!result.unwrap() && state.should_quit),
+                    _ => assert!(result.unwrap_err().to_string().contains("第二批错误")),
+                }
+                // 只读客户端。不能在断言里替服务端 flush，否则会掩盖关闭前漏发。
+                for (index, client) in clients.iter_mut().enumerate() {
+                    client.receive_pending();
+                    let focused = index == 0;
+                    let expected: &[u32] = if focused { &[45] } else { &[] };
+                    assert_eq!(client.events.enter_serial.is_some(), focused);
+                    assert_eq!(client.events.activated, focused);
+                    assert_eq!(
+                        client.events.pressed,
+                        expected,
+                        "第二批事件 {}，客户端 {index}",
+                        char::from(follow_up)
+                    );
+                }
+                assert_eq!(clock.last_frame.is_some(), follow_up == b'x');
+                // 事件源、两条私有连接和窗口角色随每个用例一并释放。
             }
         }
 
