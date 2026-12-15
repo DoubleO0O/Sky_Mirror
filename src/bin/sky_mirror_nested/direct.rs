@@ -14,6 +14,7 @@ pub(crate) use launcher::{LaunchAction, Launcher};
 pub(crate) use offscreen::Offscreen;
 
 use std::{
+    collections::HashSet,
     error::Error,
     io,
     os::fd::{AsFd, OwnedFd},
@@ -30,17 +31,22 @@ use smithay::{
     },
     reexports::{
         calloop::{EventLoop, LoopHandle, RegistrationToken},
-        input::{Libinput, LibinputInterface},
+        input::{
+            Device, DeviceCapability, Event as RawEvent, Libinput, LibinputInterface,
+            SendEventsMode,
+            event::{DeviceEvent, EventTrait},
+        },
         rustix::{
             self,
+            event::{PollFd, PollFlags, Timespec, poll},
             fs::{OFlags, fcntl_getfl, fcntl_setfl},
-            io::{FdFlags, fcntl_getfd, fcntl_setfd},
+            io::{Errno, FdFlags, fcntl_getfd, fcntl_setfd},
         },
     },
     utils::{Physical, Size},
 };
 
-use scanout::Output;
+use scanout::{Output, OutputTarget};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -112,9 +118,114 @@ impl LibinputInterface for PrivateInput {
     }
 }
 
+/// 只借用事件源，既不读取数据也不产生跨越本次等待的 fd 副本。
+fn wait_readable(sources: &mut [PollFd<'_>], timeout: Duration) -> Result<()> {
+    match poll(sources, Some(&Timespec::try_from(timeout)?)) {
+        Ok(_) => {
+            if sources.iter().any(|fd| {
+                fd.revents()
+                    .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
+            }) {
+                return Err("直接会话的事件源已断开".into());
+            }
+            Ok(())
+        }
+        // 交还上层重新计算剩余期限，不能按原始超时无限重试。
+        Err(Errno::INTR) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// libinput 的能力查询使用 Linux evdev 键码，没有 XKB 的 +8 偏移。
+/// 电源键、媒体键等也可声明 Keyboard，须在同一设备上具备完整退出组合键。
+fn supports_exit(has: impl Fn(u32) -> bool) -> bool {
+    const ESC: u32 = 1;
+    const ALT: [u32; 2] = [56, 100];
+    const SHIFT: [u32; 2] = [42, 54];
+    has(ESC) && ALT.into_iter().any(&has) && SHIFT.into_iter().any(has)
+}
+
+/// 按当前 libinput context 的设备身份去重，不以热插拔后可能复用的路径计数。
+#[derive(Default)]
+struct ExitKeyboards(HashSet<Device>);
+
+impl ExitKeyboards {
+    fn add(&mut self, device: &Device) {
+        if device.has_capability(DeviceCapability::Keyboard)
+            && device.config_send_events_mode() == SendEventsMode::ENABLED
+            && supports_exit(|key| device.keyboard_has_key(key) == Ok(true))
+        {
+            self.0.insert(device.clone());
+        }
+    }
+
+    /// 绑定 seat 成功并不保证任何设备成功打开。先消费已经排队的枚举事件，
+    /// 此后才等待输入或授权变更。初始化阶段的旧按键不投递给新会话。
+    fn wait(
+        input: &mut Libinput,
+        events: &mut EventLoop<'static, Batch>,
+        is_active: impl Fn() -> bool,
+        deadline: Instant,
+    ) -> Result<Self> {
+        let mut keyboards = Self::default();
+        loop {
+            input.dispatch()?;
+            for event in input.by_ref() {
+                match event {
+                    RawEvent::Device(DeviceEvent::Added(event)) => keyboards.add(&event.device()),
+                    RawEvent::Device(DeviceEvent::Removed(event)) => {
+                        keyboards.0.remove(&event.device());
+                    }
+                    _ => {}
+                }
+            }
+            let batch = Batch::dispatch(events, Duration::ZERO)?;
+            if batch.removed || batch.paused || !is_active() {
+                return Err("确认键盘期间失去登录 seat 或原 DRM 设备".into());
+            }
+            if !keyboards.0.is_empty() {
+                return Ok(keyboards);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(io::ErrorKind::TimedOut,
+                    "3 秒内未检测到可用的 Alt+Shift+Esc 键盘，拒绝接管屏幕，请检查键盘与登录 seat 权限").into());
+            }
+            wait_readable(
+                &mut [
+                    PollFd::new(input, PollFlags::IN),
+                    PollFd::new(events, PollFlags::IN),
+                ],
+                remaining,
+            )?;
+        }
+    }
+
+    /// 先合并同批热插拔，再决定是否仍有退出手段。暂停不会走此分支，恢复时重建集合。
+    fn check(&mut self, events: &[DirectEvent]) -> io::Result<()> {
+        for event in events {
+            match event {
+                DirectEvent::Input(InputEvent::DeviceAdded { device }) => self.add(device),
+                DirectEvent::Input(InputEvent::DeviceRemoved { device }) => {
+                    self.0.remove(device);
+                }
+                _ => {}
+            }
+        }
+        if self.0.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "最后一个可用的 Alt+Shift+Esc 键盘已移除，结束直接会话",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// 只在 seat 可用时存在的一组输入和显示资源。
 struct ActiveSeat {
     output: Output,
+    keyboards: ExitKeyboards,
     input: Libinput,
     input_token: RegistrationToken,
     handle: LoopHandle<'static, Batch>,
@@ -123,16 +234,23 @@ struct ActiveSeat {
 impl ActiveSeat {
     /// 每次恢复都新建 libinput context 和扫描缓冲，不复用已被 logind 收回的设备。
     fn open(
-        handle: LoopHandle<'static, Batch>,
+        events: &mut EventLoop<'static, Batch>,
         session: &LibSeatSession,
         path: &Path,
-        size: Option<Size<i32, Physical>>,
+        target: Option<OutputTarget>,
     ) -> Result<Self> {
-        let output = Output::open(handle.clone(), session, path, size)?;
         let mut input = Libinput::new_with_udev(PrivateInput(session.clone().into()));
         input
             .udev_assign_seat(&session.seat())
             .map_err(|()| io::Error::other("libinput 无法绑定当前登录会话的 seat"))?;
+        let keyboards = ExitKeyboards::wait(
+            &mut input,
+            events,
+            || session.is_active(),
+            Instant::now() + Duration::from_secs(3),
+        )?;
+        let handle = events.handle();
+        let output = Output::open(handle.clone(), session, path, target)?;
         let input_token = handle
             .insert_source(
                 LibinputInputBackend::new(input.clone()),
@@ -143,6 +261,7 @@ impl ActiveSeat {
             .map_err(|e| e.error)?;
         Ok(Self {
             output,
+            keyboards,
             input,
             input_token,
             handle,
@@ -164,7 +283,7 @@ pub(crate) struct DirectBackend {
     session: LibSeatSession,
     events: EventLoop<'static, Batch>,
     device: PathBuf,
-    size: Size<i32, Physical>,
+    target: OutputTarget,
 }
 
 impl DirectBackend {
@@ -208,26 +327,26 @@ impl DirectBackend {
             })
             .map_err(|e| e.error)?;
 
-        let active = ActiveSeat::open(handle, &session, &device, None)?;
-        let size = active.output.size();
+        let active = ActiveSeat::open(&mut events, &session, &device, None)?;
+        let target = active.output.target();
         eprintln!(
             "[Sky Mirror] seat={seat} DRM={} {}x{} XRGB8888",
             device.display(),
-            size.w,
-            size.h
+            target.size.w,
+            target.size.h
         );
         Ok(Self {
             active: Some(active),
             session,
             events,
             device,
-            size,
+            target,
         })
     }
 
-    /// 当前单输出的物理像素尺寸。恢复时要求设备仍支持该分辨率。
+    /// 当前单输出的物理像素尺寸。恢复时要求原连接器仍支持该分辨率。
     pub(crate) fn size(&self) -> Size<i32, Physical> {
-        self.size
+        self.target.size
     }
 
     /// 当前没有在途翻页且仍获授权时，主循环才需要为此输出绘制下一帧。
@@ -261,6 +380,11 @@ impl DirectBackend {
             }
         }
         if let Some(seat) = &mut self.active {
+            if let Err(error) = seat.keyboards.check(&batch.events) {
+                // 此时 seat 仍有授权，走正常 Drop 尝试恢复 CRTC，不能误标为撤权。
+                self.active = None;
+                return Err(error.into());
+            }
             if batch.changed {
                 if !seat.output.connected()? {
                     self.revoke();
@@ -273,10 +397,10 @@ impl DirectBackend {
             }
         } else {
             self.active = Some(ActiveSeat::open(
-                self.events.handle(),
+                &mut self.events,
                 &self.session,
                 &self.device,
-                Some(self.size),
+                Some(self.target),
             )?);
             batch
                 .events

@@ -1,16 +1,68 @@
 //! 覆盖内存布局、提交次序和设备边界，不打开 seat、输入设备或图形会话。
 
-use super::super::{Batch, DirectEvent, configure_device};
-use super::{FLIP_TIMEOUT, FrameState, copy_rows};
+use super::super::{Batch, DirectEvent, ExitKeyboards, configure_device, supports_exit};
+use super::{FLIP_TIMEOUT, FrameState, OutputTarget, copy_rows};
+use smithay::backend::libinput::LibinputSessionInterface;
 use smithay::reexports::{
     calloop::{EventLoop, channel},
+    input::Libinput,
     rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd},
 };
 use std::{
     io,
+    num::NonZeroU32,
     os::unix::net::UnixStream,
     time::{Duration, Instant},
 };
+
+#[test]
+fn a_keyboard_must_offer_the_whole_session_exit_chord() {
+    // 使用 evdev 键码覆盖左右修饰键、仅有媒体键和缺少一种修饰键的设备。
+    for keys in [[1, 42, 56], [1, 54, 100], [1, 42, 100], [1, 54, 56]] {
+        assert!(supports_exit(|key| keys.contains(&key)));
+    }
+    for keys in [[116, 113, 114], [1, 42, 54], [1, 56, 100], [28, 42, 56]] {
+        assert!(!supports_exit(|key| keys.contains(&key)));
+    }
+}
+
+#[test]
+fn an_empty_libinput_queue_cannot_pass_the_first_modeset_gate() {
+    // path context 没有自动枚举，且空 Session 拒绝所有设备。已到期时仍取一次初始队列，
+    // 然后必须以超时返回，不等待宿主的输入或真实时钟推进。
+    let mut input = Libinput::new_from_path(LibinputSessionInterface::from(()));
+    let mut events = EventLoop::try_new().unwrap();
+    let error = ExitKeyboards::wait(&mut input, &mut events, || true, Instant::now())
+        .err()
+        .expect("no input device was added");
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert!(error.to_string().contains("Alt+Shift+Esc"));
+}
+
+#[test]
+fn a_seat_without_an_exit_keyboard_must_not_deliver_a_redraw() {
+    // 模拟同批移除结束后的空集合，不访问真实键盘。输出仍有权限，应走正常退出。
+    let error = ExitKeyboards::default()
+        .check(&[DirectEvent::Redraw])
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    assert!(error.to_string().contains("Alt+Shift+Esc"));
+}
+
+#[test]
+fn resume_rejects_a_different_connector_even_with_the_same_size() {
+    // 相同显卡、相同模式也可能是另一根线。不能静默接管新出现的输出。
+    let current = OutputTarget {
+        connector: NonZeroU32::new(3).unwrap().into(),
+        size: (1280, 720).into(),
+    };
+    assert!(current.accepts(current.connector, current.size));
+    assert!(!current.accepts(current.connector, (1024, 768).into()));
+    assert!(!current.accepts(NonZeroU32::new(4).unwrap().into(), current.size));
+}
 
 #[test]
 fn device_flags_prevent_client_inheritance_even_when_open_flags_were_ignored() {

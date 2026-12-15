@@ -92,6 +92,19 @@ impl Drop for Lease {
     }
 }
 
+/// 在同一 DRM 节点上恢复时固定原连接器和扫描尺寸，不推断 EDID 或物理屏幕身份。
+#[derive(Clone, Copy)]
+pub(super) struct OutputTarget {
+    connector: connector::Handle,
+    pub(super) size: Size<i32, Physical>,
+}
+
+impl OutputTarget {
+    fn accepts(self, id: connector::Handle, size: Size<i32, Physical>) -> bool {
+        self.connector == id && self.size == size
+    }
+}
+
 /// 记录本次接手的连接与原有 CRTC 状态；只还原由本会话改动过的 CRTC。
 struct Route {
     connector: connector::Handle,
@@ -100,7 +113,7 @@ struct Route {
 }
 
 impl Route {
-    fn find(card: &Card<'_>, size: Option<Size<i32, Physical>>) -> Result<Self> {
+    fn find(card: &Card<'_>, target: Option<OutputTarget>) -> Result<Self> {
         let resources = card.resource_handles()?;
         let mut connected = None;
         for &id in resources.connectors() {
@@ -136,7 +149,9 @@ impl Route {
             .modes()
             .iter()
             .copied()
-            .filter(|mode| size.is_none_or(|expected| mode_size(*mode) == expected))
+            .filter(|mode| {
+                target.is_none_or(|expected| expected.accepts(connector.handle(), mode_size(*mode)))
+            })
             .max_by_key(|mode| {
                 (
                     Some(*mode) == previous.mode(),
@@ -145,7 +160,11 @@ impl Route {
                     mode.vrefresh(),
                 )
             })
-            .ok_or("当前 DRM 输出没有可用的显示模式")?;
+            .ok_or(if target.is_some() {
+                "恢复失败：原 DRM 连接器或原扫描尺寸已不可用"
+            } else {
+                "当前 DRM 输出没有可用的显示模式"
+            })?;
         Ok(Self {
             connector: connector.handle(),
             previous,
@@ -334,11 +353,11 @@ impl Output {
         handle: LoopHandle<'static, Batch>,
         session: &LibSeatSession,
         path: &Path,
-        size: Option<Size<i32, Physical>>,
+        target: Option<OutputTarget>,
     ) -> Result<Self> {
         let lease = Lease::open(session, path)?;
         let card = lease.card()?;
-        let route = Route::find(&card, size)?;
+        let route = Route::find(&card, target)?;
         let buffers = [
             ScanBuffer::new(&lease, route.mode)?,
             ScanBuffer::new(&lease, route.mode)?,
@@ -385,9 +404,12 @@ impl Output {
         })
     }
 
-    /// 所选模式的扫描尺寸，未经过逻辑坐标缩放。
-    pub(super) fn size(&self) -> Size<i32, Physical> {
-        mode_size(self.route.mode)
+    /// 记录初次选择的连接器与扫描尺寸，暂停时不保留任何设备引用。
+    pub(super) fn target(&self) -> OutputTarget {
+        OutputTarget {
+            connector: self.route.connector,
+            size: mode_size(self.route.mode),
+        }
     }
 
     /// 热插拔后只复核原有输出，不能悄悄接管新设备。
