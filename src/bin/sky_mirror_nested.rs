@@ -1,8 +1,8 @@
-//! Sky Mirror 交互式 Nested Wayland 合成器入口。
+//! Sky Mirror 的 Nested 与可选独立 Wayland 会话入口。
 //!
 //! 本入口将纯数据 `Core`（X/Y/Z 空间槽位与循环栈）、手机卡片叠动画引擎
 //! `CardAnimationEngine`、暗夜玻璃主题配置 `SkyMirrorConfig` 与 Smithay 0.7
-//! Winit/EGL/GLES 宿主窗口直接汇合，提供可持续运行的真实 Wayland 桌面体验。
+//! 共享同一套 Wayland 客户端、输入与场景。默认使用 Winit 宿主，独立会话使用单输出 KMS。
 
 #[path = "../backend/mod.rs"]
 #[allow(dead_code)]
@@ -20,6 +20,7 @@ fn main() {
         "sky_mirror_nested 需要 Linux 与 `smithay-linux` feature：\n\
          cargo run --features smithay-linux --bin sky_mirror_nested"
     );
+    std::process::exit(1);
 }
 
 #[cfg(feature = "smithay-linux")]
@@ -38,6 +39,8 @@ mod linux_nested {
     #[cfg(feature = "smithay-session")]
     mod desktop;
     mod popups;
+    #[cfg(feature = "smithay-session")]
+    mod session;
     use std::{
         collections::{HashMap, HashSet},
         ffi::OsStr,
@@ -568,6 +571,25 @@ mod linux_nested {
             socket_name: String,
             initial_size: OutputSize,
         ) -> Result<Self, Box<dyn std::error::Error>> {
+            Self::new_on_output(
+                display_handle,
+                config,
+                socket_name,
+                initial_size,
+                "sky-mirror-nested-0",
+                "Nested Winit",
+            )
+        }
+
+        /// 逻辑输出、全局协议与 Core 属于当前 Display，显示后端独立持有实际设备。
+        fn new_on_output(
+            display_handle: DisplayHandle,
+            config: SkyMirrorConfig,
+            socket_name: String,
+            initial_size: OutputSize,
+            name: &str,
+            model: &str,
+        ) -> Result<Self, Box<dyn std::error::Error>> {
             let compositor_state = CompositorState::new::<Self>(&display_handle);
             let shm_state = ShmState::new::<Self>(&display_handle, vec![]);
             let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
@@ -582,12 +604,12 @@ mod linux_nested {
             seat.add_pointer();
 
             let output = Output::new(
-                "sky-mirror-nested-0".to_owned(),
+                name.to_owned(),
                 PhysicalProperties {
                     size: (0, 0).into(),
                     subpixel: Subpixel::Unknown,
                     make: "Sky Mirror".to_owned(),
-                    model: "Nested Winit".to_owned(),
+                    model: model.to_owned(),
                 },
             );
             let mode = Mode {
@@ -2537,7 +2559,35 @@ mod linux_nested {
         }
     }
 
+    /// 无参数仍运行 Nested。只有显式 --session 才允许尝试获取本地 seat。
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+        const USAGE: &str = "用法: sky-mirror [--session | --help]\n无参数使用 Nested 宿主窗口。--session 需要 smithay-session 和本地登录会话。";
+        let mut args = std::env::args_os().skip(1);
+        let flag = args.next();
+        if args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        match flag.as_deref() {
+            None => run_nested(),
+            Some(arg) if arg == "--help" || arg == "-h" => {
+                println!("{USAGE}");
+                Ok(())
+            }
+            Some(arg) if arg == "--session" => {
+                #[cfg(feature = "smithay-session")]
+                {
+                    session::run()
+                }
+                #[cfg(not(feature = "smithay-session"))]
+                {
+                    Err("当前程序未启用 smithay-session，无法启动独立会话".into())
+                }
+            }
+            _ => Err(USAGE.into()),
+        }
+    }
+
+    fn run_nested() -> Result<(), Box<dyn std::error::Error>> {
         let mut clock = SceneClock::new();
         let config = clock.watcher.config().clone();
         let session_path = default_session_path();

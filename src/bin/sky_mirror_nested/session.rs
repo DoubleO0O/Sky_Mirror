@@ -1,0 +1,226 @@
+//! 普通用户的单输出独立会话。登录器负责分配 seat，libseat 负责设备授权。
+//! 不启动 Winit，不向其它合成器申请窗口，也不改变设备节点权限。
+
+use super::*;
+use crate::direct::{DirectBackend, DirectEvent, Offscreen};
+use std::{
+    os::unix::fs::MetadataExt,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn request_exit(_: libc::c_int) {
+    // 信号上下文不能记录日志、调用 EGL、分配内存或等待子进程。
+    EXIT_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+fn listen_for_exit() -> std::io::Result<()> {
+    // SAFETY: 独立会话在创建渲染线程前安装进程级处理器。仅写原子标记，不阻塞信号；
+    // exec 后子进程恢复默认处置。正常退出与运行错误都通过主线程执行清理。
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = request_exit as *const () as libc::sighandler_t;
+        if libc::sigemptyset(&mut action.sa_mask) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            if libc::sigaction(signal, &action, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 独立会话必须使用登录器提供的私有运行目录，不能落入 Nested 的临时目录后备路径。
+fn validate_runtime(path: &Path, uid: u32) -> Result<()> {
+    if uid == 0 || !path.is_absolute() {
+        return Err("独立会话要求普通用户和绝对路径 XDG_RUNTIME_DIR".into());
+    }
+    let meta = path.symlink_metadata()?;
+    if !meta.is_dir()
+        || meta.uid() != uid
+        || meta.mode() & 0o7777 != 0o700
+        || path.canonicalize()? != path
+    {
+        return Err("XDG_RUNTIME_DIR 必须是当前用户所有的 0700 真实目录".into());
+    }
+    Ok(())
+}
+
+impl NestedCompositor {
+    /// 设备重建不会补发暂停期间的释放事件。先撤销焦点，再清空 seat 内的按键状态。
+    fn pause_seat(&mut self) {
+        self.clear_host_focus();
+        let time = self.start_time.elapsed().as_millis() as u32;
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            for key in keyboard.pressed_keys() {
+                keyboard.input::<(), _>(
+                    self,
+                    key,
+                    KeyState::Released,
+                    SERIAL_COUNTER.next_serial(),
+                    time,
+                    |_, _, _| FilterResult::Forward,
+                );
+            }
+        }
+        if let Some(pointer) = self.seat.get_pointer() {
+            for button in std::mem::take(&mut self.forwarded_buttons) {
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        button,
+                        state: ButtonState::Released,
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time,
+                    },
+                );
+            }
+            pointer.frame(self);
+        }
+    }
+}
+
+/// 单独保存已提交批次，绝不在收到完成通知时从新一轮客户端请求中摘取回调。
+/// 暂停使旧的提交失效，待恢复后的新帧确认完成，才允许向仍存活的客户端发回调。
+fn drive(
+    backend: &mut DirectBackend,
+    offscreen: &mut Offscreen,
+    display: &mut Display<NestedCompositor>,
+    listener: &ListeningSocket,
+    state: &mut NestedCompositor,
+    clock: &mut SceneClock,
+) -> Result<()> {
+    let size = backend.size();
+    let mut batch = FrameBatch::default();
+    let mut submitted = false;
+    while !EXIT_REQUESTED.load(Ordering::Relaxed) {
+        let timeout = clock.timeout(state, backend.can_present());
+        for event in backend.dispatch_with_clients(timeout, display, listener)? {
+            match event {
+                DirectEvent::Pause => {
+                    submitted = false;
+                    clock.last_frame = None;
+                    state.pause_seat();
+                }
+                DirectEvent::Resume => state.restore_host_focus(),
+                DirectEvent::Redraw => state.needs_redraw = true,
+                DirectEvent::Input(input) if state.host_focused => state.handle_input(input),
+                DirectEvent::Input(_) => {}
+                DirectEvent::Presented if submitted => {
+                    batch.presented(state.start_time.elapsed());
+                    submitted = false;
+                }
+                DirectEvent::Presented => return Err("收到没有对应提交的翻页完成事件".into()),
+                DirectEvent::Quit => return Err("直接会话失去原显示设备或连接器".into()),
+            }
+            if state.should_quit {
+                return Ok(());
+            }
+        }
+        if EXIT_REQUESTED.load(Ordering::Relaxed) {
+            break;
+        }
+        accept_clients(listener, state.display_handle.clone())?;
+        display.dispatch_clients(state)?;
+        if let Some(desktop) = &mut state.desktop {
+            desktop.clients.reap();
+        }
+        if clock.prepare(state, backend.can_present())? {
+            let pixels =
+                offscreen.draw(|renderer, target| state.paint_scene(renderer, target, size))?;
+            backend.present(pixels.pixels, pixels.stride, pixels.flip_y)?;
+            state.collect_frame_callbacks(&mut batch);
+            submitted = true;
+            state.needs_redraw = false;
+            // SHM buffer 在导入后就可复用。frame 回调仍须等本批提交的完成通知。
+            state.display_handle.flush_clients()?;
+        }
+    }
+    Ok(())
+}
+
+/// 显式独立入口。任一初始化失败都交回登录器，不尝试改走宿主窗口。
+pub(super) fn run() -> Result<()> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or("独立会话缺少 XDG_RUNTIME_DIR")?;
+    // SAFETY: 只读取本进程的有效用户 ID，无指针或外部资源。
+    validate_runtime(Path::new(&runtime), unsafe { libc::geteuid() })?;
+    listen_for_exit()?;
+    let mut clock = SceneClock::new();
+    let mut display = Display::new()?;
+    let (listener, socket) = bind_wayland_socket()?;
+    let mut backend = DirectBackend::open()?;
+    let size = backend.size();
+    let mut offscreen = Offscreen::new(size)?;
+    let mut state = NestedCompositor::new_on_output(
+        display.handle(),
+        clock.watcher.config().clone(),
+        socket,
+        OutputSize {
+            width: size.w as u32,
+            height: size.h as u32,
+        },
+        "sky-mirror-kms-0",
+        "Single-output KMS",
+    )?;
+    state.desktop = Some(desktop::Desktop::default());
+    state.pointer_location = (f64::from(size.w) * 0.5, f64::from(size.h) * 0.5).into();
+    let path = default_session_path();
+    state.load_session_from_path(&path);
+    eprintln!("[Sky Mirror] 独立会话已初始化，Alt+Shift+Esc 退出");
+    let outcome = drive(
+        &mut backend,
+        &mut offscreen,
+        &mut display,
+        &listener,
+        &mut state,
+        &mut clock,
+    );
+    // 停止接受新连接，尽力通知现有客户端，保留实际运行错误与保存错误。
+    drop(listener);
+    for window in state.windows.values().filter(|w| w.toplevel.alive()) {
+        window.toplevel.send_close();
+    }
+    if let Err(error) = state.display_handle.flush_clients() {
+        eprintln!("[Sky Mirror] 退出前发送关闭请求失败: {error}");
+    }
+    let result = state.finish_session(&path, outcome);
+    let mut clients = state.desktop.take().map(|desktop| desktop.clients);
+    drop(state);
+    drop(display);
+    drop(offscreen);
+    drop(backend);
+    if let Some(clients) = &mut clients {
+        clients.shutdown();
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_or_unowned_runtime_is_rejected_before_opening_devices() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let path = std::env::temp_dir().join(format!("session-runtime-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        let uid = path.metadata().unwrap().uid();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(validate_runtime(&path, uid).is_ok(), uid != 0);
+        assert!(validate_runtime(&path, uid.wrapping_add(1)).is_err());
+        assert!(validate_runtime(&path, 0).is_err());
+        assert!(validate_runtime(Path::new("relative"), uid).is_err());
+        let link = path.join("link");
+        symlink(&path, &link).unwrap();
+        assert!(validate_runtime(&link, uid).is_err());
+        std::fs::remove_file(&link).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(validate_runtime(&path, uid).is_err());
+        std::fs::remove_dir(&path).unwrap();
+    }
+}
