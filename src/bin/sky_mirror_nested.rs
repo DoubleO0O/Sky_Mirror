@@ -475,6 +475,10 @@ mod linux_nested {
         window_id: WindowId,
         toplevel: ToplevelSurface,
         surface_id: ObjectId,
+        /// 角色与映射的生命周期分开。仅非空 attach 提交后才占用槽位。
+        mapped: bool,
+        /// 客户端首次映射时消费一次，重新映射不重复执行启动请求。
+        launch_slot: Option<u8>,
         pending_buffer: Option<WlBuffer>,
         texture: Option<GlesTexture>,
         last_buffer_error: Option<String>,
@@ -727,6 +731,10 @@ mod linux_nested {
             }
 
             for (&win_id, managed) in &mut self.windows {
+                if !managed.mapped {
+                    // 未映射的角色只响应初始化握手，不能跟着其它窗口接收布局和焦点。
+                    continue;
+                }
                 let placement_size = placed_sizes
                     .iter()
                     .find(|(id, _)| *id == win_id)
@@ -1039,6 +1047,26 @@ mod linux_nested {
             }
             self.core.close_window(win_id);
             self.needs_redraw = true;
+        }
+
+        /// 映射只通过 Core 分配槽位，保持同一角色在取消映射与重映射之间的身份。
+        fn map_window(&mut self, id: WindowId, launch_slot: Option<u8>) {
+            if !self.core.compositor.assign_window_to_current_workspace(id) {
+                return;
+            }
+            if let Some(slot) = self
+                .core
+                .compositor
+                .current_workspace()
+                .and_then(|workspace| {
+                    (0..workspace.slots.len() as u8).find(|&s| workspace.slot_window(s) == Some(id))
+                })
+            {
+                self.core.dispatch_action(Action::FocusSlot(slot));
+                if let Some(target) = launch_slot.filter(|&t| t != slot) {
+                    self.core.move_focused_window_to_slot(target);
+                }
+            }
         }
 
         /// 丢弃已经收到 destroy callback 的待导入 buffer。
@@ -1831,17 +1859,20 @@ mod linux_nested {
                 return;
             };
 
+            let was_mapped = managed.mapped;
             with_states(surface, |states| {
                 let mut attrs = states.cached_state.get::<SurfaceAttributes>();
                 let current = attrs.current();
                 if let Some(assignment) = current.buffer.take() {
                     match assignment {
                         BufferAssignment::NewBuffer(buf) => {
+                            managed.mapped = true;
                             if let Some(old) = managed.pending_buffer.replace(buf) {
                                 release_buffer(managed.window_id, old);
                             }
                         }
                         BufferAssignment::Removed => {
+                            managed.mapped = false;
                             if let Some(old) = managed.pending_buffer.take() {
                                 release_buffer(managed.window_id, old);
                             }
@@ -1854,6 +1885,24 @@ mod linux_nested {
                     .extend(current.frame_callbacks.drain(..));
             });
 
+            if !was_mapped && managed.mapped {
+                let requested = managed.launch_slot.take();
+                self.map_window(win_id, requested);
+                self.sync_layout_and_configure();
+            } else if was_mapped && !managed.mapped {
+                // 顶层走自管 SHM 导入，Smithay 的默认 renderer hook 不会替它重置握手。
+                managed.toplevel.reset_initial_configure_sent();
+                managed.last_configured_size = None;
+                managed.last_configured_activated = None;
+                self.core.compositor.remove_window(win_id);
+                self.sync_layout_and_configure();
+            } else if !managed.mapped && !managed.toplevel.is_initial_configure_sent() {
+                managed.toplevel.with_pending_state(|state| {
+                    state.size = None;
+                    state.states.unset(xdg_toplevel::State::Activated);
+                });
+                managed.toplevel.send_configure();
+            }
             self.needs_redraw = true;
         }
     }
@@ -1887,23 +1936,6 @@ mod linux_nested {
                 .and_then(|creds| u32::try_from(creds.pid).ok());
             let target_slot =
                 resolve_pending_spawn_slot(&mut self.pending_spawn, client_pid, Instant::now());
-            if let Some(ws) = self.core.compositor.current_workspace_mut() {
-                ws.assign_window(win_id);
-                // 聚焦到新分配窗口所在槽位，便于立刻操作。
-                for idx in 0..ws.slots.len() {
-                    if ws.slot_window(idx as u8) == Some(win_id) {
-                        self.core.compositor.focus.slot = idx as u8;
-                        self.core.compositor.focus.window = Some(win_id);
-                        break;
-                    }
-                }
-            }
-            // 若由 Alt+Shift+Enter 触发，则直接把新窗口叠进原聚焦槽位的卡片栈！
-            if let Some(slot) = target_slot {
-                if self.core.compositor.focus.slot != slot {
-                    self.core.move_focused_window_to_slot(slot);
-                }
-            }
             let surface_id = surface.wl_surface().id();
             let toplevel_id = surface.xdg_toplevel().id();
             let client_id = surface.wl_surface().client().map(|c| c.id());
@@ -1916,6 +1948,8 @@ mod linux_nested {
                     window_id: win_id,
                     toplevel: surface,
                     surface_id,
+                    mapped: false,
+                    launch_slot: target_slot,
                     pending_buffer: None,
                     texture: None,
                     last_buffer_error: None,
@@ -1929,8 +1963,6 @@ mod linux_nested {
             if smoke_evidence_enabled() {
                 println!("SKY_MIRROR_SMOKE_TOPLEVEL_ADMITTED window={win_id}");
             }
-
-            self.sync_layout_and_configure();
         }
 
         fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
@@ -2422,8 +2454,9 @@ mod linux_nested {
             Connection, Dispatch, EventQueue, QueueHandle,
             backend::WaylandError,
             protocol::{
-                wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
-                wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface,
+                wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager,
+                wl_data_offer, wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat,
+                wl_shm, wl_shm_pool, wl_surface,
             },
         };
         use wayland_protocols::xdg::{
@@ -2437,6 +2470,7 @@ mod linux_nested {
         #[derive(Default)]
         struct ClientEvents {
             compositor: Option<wl_compositor::WlCompositor>,
+            shm: Option<wl_shm::WlShm>,
             shell: Option<xdg_wm_base::XdgWmBase>,
             seat: Option<wl_seat::WlSeat>,
             manager: Option<wl_data_device_manager::WlDataDeviceManager>,
@@ -2505,6 +2539,7 @@ mod linux_nested {
                 {
                     match interface.as_str() {
                         "wl_compositor" => state.compositor = Some(registry.bind(name, 1, qh, ())),
+                        "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
                         "xdg_wm_base" => {
                             state.shell = Some(registry.bind(name, version.min(3), qh, ()))
                         }
@@ -2522,6 +2557,9 @@ mod linux_nested {
         }
 
         wayland_client::delegate_noop!(ClientEvents: ignore wl_compositor::WlCompositor);
+        wayland_client::delegate_noop!(ClientEvents: ignore wl_shm::WlShm);
+        wayland_client::delegate_noop!(ClientEvents: ignore wl_shm_pool::WlShmPool);
+        wayland_client::delegate_noop!(ClientEvents: ignore wl_buffer::WlBuffer);
         wayland_client::delegate_noop!(ClientEvents: ignore wl_surface::WlSurface);
         wayland_client::delegate_noop!(ClientEvents: ignore xdg_wm_base::XdgWmBase);
         wayland_client::delegate_noop!(ClientEvents: ignore wl_seat::WlSeat);
@@ -2739,10 +2777,35 @@ mod linux_nested {
                 (surface, xdg)
             }
 
-            fn open_window(&self) -> xdg_toplevel::XdgToplevel {
+            /// 只在收到初始 configure 后提交真实的共享内存 buffer。匿名文件随连接回收。
+            fn attach_buffer(&self, surface: &wl_surface::WlSurface) {
+                use smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
+                let fd = memfd_create(c"sky-mirror-pixel", MemfdFlags::CLOEXEC).unwrap();
+                let file = std::fs::File::from(fd);
+                file.set_len(4).unwrap();
+                let qh = self.queue.handle();
+                let pool = self
+                    .events
+                    .shm
+                    .as_ref()
+                    .unwrap()
+                    .create_pool(file.as_fd(), 4, &qh, ());
+                let buffer = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Xrgb8888, &qh, ());
+                pool.destroy();
+                surface.attach(Some(&buffer), 0, 0);
+                surface.commit();
+            }
+
+            fn open_window(
+                &mut self,
+                display: &mut Display<NestedCompositor>,
+                state: &mut NestedCompositor,
+            ) -> xdg_toplevel::XdgToplevel {
                 let (surface, xdg) = self.xdg_surface();
                 let window = xdg.get_toplevel(&self.queue.handle(), ());
                 surface.commit();
+                self.pump(display, state);
+                self.attach_buffer(&surface);
                 window
             }
 
@@ -2822,6 +2885,8 @@ mod linux_nested {
             let _window = parent.get_toplevel(&qh, ());
             root.commit();
             client.pump(&mut display, &mut state);
+            client.attach_buffer(&root);
+            client.pump(&mut display, &mut state);
             let keyboard = state.seat.get_keyboard().unwrap();
             let previous = keyboard.current_focus().unwrap();
             let (_surface, shell) = client.xdg_surface();
@@ -2847,13 +2912,15 @@ mod linux_nested {
             // 两个不同连接。第二个窗口拥有一个菜单和复用同一按下序号的子菜单。
             let (mut display, mut state) = server();
             let mut first = TestClient::connect(&mut display, &mut state);
-            first.open_window();
+            first.open_window(&mut display, &mut state);
             first.pump(&mut display, &mut state);
             let mut client = TestClient::connect(&mut display, &mut state);
             let qh = client.queue.handle();
             let (root, parent) = client.xdg_surface();
             let _role = parent.get_toplevel(&qh, ());
             root.commit();
+            client.pump(&mut display, &mut state);
+            client.attach_buffer(&root);
             client.pump(&mut display, &mut state);
             let keyboard = state.seat.get_keyboard().unwrap();
             let pointer = state.seat.get_pointer().unwrap();
@@ -2911,6 +2978,8 @@ mod linux_nested {
             let _window = parent.get_toplevel(&qh, ());
             parent_surface.commit();
             client.pump(&mut display, &mut state);
+            client.attach_buffer(&parent_surface);
+            client.pump(&mut display, &mut state);
 
             let (surface, xdg) = client.xdg_surface();
             let positioner = client
@@ -2943,6 +3012,43 @@ mod linux_nested {
                 [(12, 13, 20, 10), (8, 18, 30, 15)]
             );
             assert_eq!(client.events.configures, before + 2);
+        }
+
+        #[test]
+        fn unmapped_toplevel_cannot_hold_focus_or_a_slot_and_can_map_again() {
+            let (mut display, mut state) = server();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            client.events.seat.as_ref().unwrap().get_keyboard(&qh, ());
+            let (surface, xdg) = client.xdg_surface();
+            let _role = xdg.get_toplevel(&qh, ());
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert!(client.events.configures > 0);
+            assert!(state.current_placements().is_empty(), "角色尚未提交像素");
+            assert!(client.events.enter_serial.is_none());
+            let id = *state.windows.keys().next().unwrap();
+            for _ in 0..2 {
+                client.attach_buffer(&surface);
+                client.pump(&mut display, &mut state);
+                assert_eq!(state.current_placements()[0].1, id);
+                assert_eq!(state.core.compositor.focus.window, Some(id));
+                assert!(client.events.enter_serial.is_some());
+                state.move_pointer((100.0, 100.0).into(), 10);
+                assert!(state.seat.get_pointer().unwrap().current_focus().is_some());
+                // 显式 null attach 只撤销映射，不结束仍存活的角色和连接。
+                surface.attach(None, 0, 0);
+                surface.commit();
+                client.pump(&mut display, &mut state);
+                assert!(state.current_placements().is_empty());
+                assert!(client.events.enter_serial.is_none());
+                assert!(state.seat.get_pointer().unwrap().current_focus().is_none());
+                assert!(state.core.registry.is_alive(id));
+                let before = client.events.configures;
+                surface.commit();
+                client.pump(&mut display, &mut state);
+                assert_eq!(client.events.configures, before + 1);
+            }
         }
 
         #[test]
@@ -3101,7 +3207,7 @@ mod linux_nested {
                     .as_ref()
                     .unwrap()
                     .get_keyboard(&client.queue.handle(), ());
-                windows.push(client.open_window());
+                windows.push(client.open_window(&mut display, &mut state));
                 client.pump(&mut display, &mut state);
                 clients.push(client);
             }
@@ -3147,7 +3253,7 @@ mod linux_nested {
                     .as_ref()
                     .unwrap()
                     .get_keyboard(&client.queue.handle(), ());
-                client.open_window();
+                client.open_window(&mut display, &mut state);
                 client.pump(&mut display, &mut state);
                 clients.push(client);
                 assert_key_target(&mut display, &mut state, &mut clients, Some(i.min(1)));
@@ -3174,7 +3280,7 @@ mod linux_nested {
                     .as_ref()
                     .unwrap()
                     .get_pointer(&client.queue.handle(), ());
-                client.open_window();
+                client.open_window(&mut display, &mut state);
                 client.pump(&mut display, &mut state);
                 clients.push(client);
             }
@@ -3212,10 +3318,10 @@ mod linux_nested {
         fn alt_q_requests_close_only_from_focus_and_waits_for_destroy() {
             let (mut display, mut state) = server();
             let mut first = TestClient::connect(&mut display, &mut state);
-            first.open_window();
+            first.open_window(&mut display, &mut state);
             first.pump(&mut display, &mut state);
             let mut second = TestClient::connect(&mut display, &mut state);
-            let window = second.open_window();
+            let window = second.open_window(&mut display, &mut state);
             second.pump(&mut display, &mut state);
             let focused = state.core.compositor.focus.window.unwrap();
 
@@ -3272,10 +3378,10 @@ mod linux_nested {
                 .unwrap()
                 .layout = LayoutMode::Fullscreen;
             let mut first = TestClient::connect(&mut display, &mut state);
-            first.open_window();
+            first.open_window(&mut display, &mut state);
             first.pump(&mut display, &mut state);
             let mut second = TestClient::connect(&mut display, &mut state);
-            second.open_window();
+            second.open_window(&mut display, &mut state);
             second.pump(&mut display, &mut state);
 
             // 全屏布局中第一个窗口已隐藏；两端都应看到扣除间距后的新尺寸。
@@ -3304,7 +3410,7 @@ mod linux_nested {
             let (mut display, mut state) = server();
             let mut first = TestClient::connect(&mut display, &mut state);
             let device = first.bind_data_device();
-            first.open_window();
+            first.open_window(&mut display, &mut state);
             first.pump(&mut display, &mut state);
             let source = first
                 .events
@@ -3319,7 +3425,7 @@ mod linux_nested {
             // 第二个连接取得键盘焦点后，用自己的 offer 和 fd 读取第一个连接写出的字节。
             let mut second = TestClient::connect(&mut display, &mut state);
             second.bind_data_device();
-            second.open_window();
+            second.open_window(&mut display, &mut state);
             second.pump(&mut display, &mut state);
             let offer = second
                 .events
