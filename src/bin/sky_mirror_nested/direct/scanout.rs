@@ -24,12 +24,12 @@ use smithay::{
                 dumbbuffer::DumbBuffer, framebuffer,
             },
         },
-        rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl},
+        rustix::fs::OFlags,
     },
     utils::{Physical, Size},
 };
 
-use super::{Batch, Result};
+use super::{Batch, Result, configure_device};
 
 /// ioctl 只借用 libseat 发出的描述符。不能自行 open、抢占 DRM master 或绕过 seat 权限。
 struct Card<'a>(BorrowedFd<'a>);
@@ -60,8 +60,8 @@ impl Lease {
             revoked: Cell::new(false),
         });
         let card = lease.card()?;
-        // libseat 不一定传递 open 的 flags。保证事件就绪与实际 read 之间的竞争不会挂起主循环。
-        fcntl_setfl(&card, fcntl_getfl(&card)? | OFlags::NONBLOCK)?;
+        // 配置失败由上方的租约 owner 归还原 fd，事件源的副本由 try_clone_to_owned 带 CLOEXEC。
+        configure_device(&card)?;
         if card.get_driver_capability(DriverCapability::DumbBuffer)? == 0 {
             return Err("当前 DRM 设备不支持 dumb buffer".into());
         }

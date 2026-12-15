@@ -1,10 +1,49 @@
-//! 只覆盖内存布局与提交次序，不打开 seat、设备或图形会话。
+//! 覆盖内存布局、提交次序和设备边界，不打开 seat、输入设备或图形会话。
 
+use super::super::{Batch, DirectEvent, configure_device};
 use super::{FLIP_TIMEOUT, FrameState, copy_rows};
+use smithay::reexports::{
+    calloop::{EventLoop, channel},
+    rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd},
+};
 use std::{
     io,
+    os::unix::net::UnixStream,
     time::{Duration, Instant},
 };
+
+#[test]
+fn device_flags_prevent_client_inheritance_even_when_open_flags_were_ignored() {
+    // 用匿名 socket 模拟未带 CLOEXEC 的受管 fd，仅调整本测试拥有的描述符。
+    let (fd, _peer) = UnixStream::pair().unwrap();
+    fcntl_setfd(&fd, FdFlags::empty()).unwrap();
+    configure_device(&fd).unwrap();
+    assert!(fcntl_getfd(&fd).unwrap().contains(FdFlags::CLOEXEC));
+}
+
+#[test]
+fn queued_pause_invalidates_the_same_batch_before_another_frame() {
+    // 复现 libseat 的两级投递。第一路就绪后才写入第二路，旧翻页与重绘不得交付。
+    let mut events = EventLoop::<Batch>::try_new().unwrap();
+    let (notify, source) = channel::channel();
+    let (disable, paused) = channel::channel();
+    events
+        .handle()
+        .insert_source(source, move |_, _, batch| {
+            batch.events.push(DirectEvent::Redraw);
+            batch.flipped = true;
+            disable.send(()).unwrap();
+        })
+        .unwrap();
+    events
+        .handle()
+        .insert_source(paused, |_, _, batch| batch.paused = true)
+        .unwrap();
+    notify.send(()).unwrap();
+    let batch = Batch::dispatch(&mut events, Duration::ZERO).unwrap();
+    assert!(batch.paused);
+    assert!(!batch.flipped && batch.events.is_empty());
+}
 
 #[test]
 fn row_copy_honors_both_strides_and_orientation() {

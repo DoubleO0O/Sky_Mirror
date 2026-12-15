@@ -16,6 +16,7 @@ pub(crate) use offscreen::Offscreen;
 use std::{
     error::Error,
     io,
+    os::fd::{AsFd, OwnedFd},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -29,7 +30,12 @@ use smithay::{
     },
     reexports::{
         calloop::{EventLoop, LoopHandle, RegistrationToken},
-        input::Libinput,
+        input::{Libinput, LibinputInterface},
+        rustix::{
+            self,
+            fs::{OFlags, fcntl_getfl, fcntl_setfl},
+            io::{FdFlags, fcntl_getfd, fcntl_setfd},
+        },
     },
     utils::{Physical, Size},
 };
@@ -65,6 +71,47 @@ struct Batch {
     removed: bool,
 }
 
+impl Batch {
+    fn dispatch(events: &mut EventLoop<'_, Self>, timeout: Duration) -> Result<Self> {
+        let mut batch = Self::default();
+        events.dispatch(timeout, &mut batch)?;
+        // libseat 的 fd 就绪只把通知写入独立 channel。再分发一次，不等下个输入或
+        // 翻页唤醒。即使首批只有 seat fd，也不能在下一次绘制时继续使用旧授权。
+        events.dispatch(Duration::ZERO, &mut batch)?;
+        if batch.paused || batch.removed {
+            batch.events.clear();
+            batch.flipped = false;
+        }
+        Ok(batch)
+    }
+}
+
+/// Smithay 的 libseat 后端忽略 open flags。设备交给事件循环或 libinput 之前，
+/// 必须在原 fd 上显式阻止 exec 继承。O_NONBLOCK 单独作用于打开文件的状态。
+fn configure_device(fd: &impl AsFd) -> rustix::io::Result<()> {
+    fcntl_setfd(fd, fcntl_getfd(fd)? | FdFlags::CLOEXEC)?;
+    fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)
+}
+
+/// 保留 Smithay 的 libseat 打开与归还路径，覆盖启动时和后续热插拔申请的每个设备。
+struct PrivateInput(LibinputSessionInterface<LibSeatSession>);
+
+impl LibinputInterface for PrivateInput {
+    fn open_restricted(&mut self, path: &Path, flags: i32) -> std::result::Result<OwnedFd, i32> {
+        let fd = self.0.open_restricted(path, flags)?;
+        if let Err(error) = configure_device(&fd) {
+            // 不能仅 drop fd，否则 libseat 内仍会保留已失效的设备登记。
+            self.0.close_restricted(fd);
+            return Err(error.raw_os_error());
+        }
+        Ok(fd)
+    }
+
+    fn close_restricted(&mut self, fd: OwnedFd) {
+        self.0.close_restricted(fd);
+    }
+}
+
 /// 只在 seat 可用时存在的一组输入和显示资源。
 struct ActiveSeat {
     output: Output,
@@ -82,7 +129,7 @@ impl ActiveSeat {
         size: Option<Size<i32, Physical>>,
     ) -> Result<Self> {
         let output = Output::open(handle.clone(), session, path, size)?;
-        let mut input = Libinput::new_with_udev(LibinputSessionInterface::from(session.clone()));
+        let mut input = Libinput::new_with_udev(PrivateInput(session.clone().into()));
         input
             .udev_assign_seat(&session.seat())
             .map_err(|()| io::Error::other("libinput 无法绑定当前登录会话的 seat"))?;
@@ -198,8 +245,7 @@ impl DirectBackend {
             .active
             .as_ref()
             .map_or(timeout, |seat| seat.output.wait_bound(timeout));
-        let mut batch = Batch::default();
-        self.events.dispatch(timeout, &mut batch)?;
+        let mut batch = Batch::dispatch(&mut self.events, timeout)?;
         if batch.removed {
             self.revoke();
             return Ok(vec![DirectEvent::Quit]);
