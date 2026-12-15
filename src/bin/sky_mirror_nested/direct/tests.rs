@@ -1,7 +1,7 @@
 //! 覆盖内存布局、提交次序和设备边界，不打开 seat、输入设备或图形会话。
 
 use super::super::{
-    Batch, DirectEvent, ExitKeyboards, PAUSE_GRACE, SeatStep, configure_device, retry_acquisition,
+    Batch, DirectEvent, PAUSE_GRACE, SeatAccess, SeatStep, configure_device, retry_acquisition,
     supports_exit, wait_readable,
 };
 use super::{FLIP_TIMEOUT, FrameState, OutputTarget, copy_rows, mode_millihz};
@@ -12,7 +12,7 @@ use smithay::reexports::{
     input::Libinput,
     rustix::{
         event::{PollFd, PollFlags},
-        io::{FdFlags, fcntl_getfd, fcntl_setfd},
+        io::{Errno, FdFlags, fcntl_getfd, fcntl_setfd},
     },
     wayland_server::Display,
 };
@@ -115,7 +115,7 @@ fn an_empty_libinput_queue_cannot_pass_the_first_modeset_gate() {
     // 然后必须以超时返回，不等待宿主的输入或真实时钟推进。
     let mut input = Libinput::new_from_path(LibinputSessionInterface::from(()));
     let mut events = EventLoop::try_new().unwrap();
-    let error = ExitKeyboards::wait(&mut input, &mut events, || true, Instant::now())
+    let error = SeatAccess::wait(&mut input, &mut events, || true, Instant::now())
         .err()
         .expect("no input device was added");
     assert_eq!(
@@ -138,7 +138,7 @@ fn a_second_pause_during_keyboard_enumeration_is_recoverable() {
             .insert_source(source, move |_, _, batch| batch.paused = paused)
             .unwrap();
         notify.send(()).unwrap();
-        let attempt = ExitKeyboards::wait(&mut input, &mut events, || active, Instant::now());
+        let attempt = SeatAccess::wait(&mut input, &mut events, || active, Instant::now());
         assert!(
             matches!(attempt, Ok(None)),
             "再次暂停应放弃候选设备并保留会话"
@@ -160,7 +160,7 @@ fn unplug_while_acquiring_is_fatal_even_if_a_pause_is_also_queued() {
         })
         .unwrap();
     notify.send(()).unwrap();
-    let error = ExitKeyboards::wait(&mut input, &mut events, || false, Instant::now())
+    let error = SeatAccess::wait(&mut input, &mut events, || false, Instant::now())
         .err()
         .expect("原 DRM 主节点已移除");
     assert_eq!(
@@ -185,6 +185,101 @@ fn repeated_activation_defers_reopen_without_extending_the_budget() {
 }
 
 #[test]
+fn drm_denied_before_input_loss_wakes_for_one_pause_and_never_claims_a_frame() {
+    // 模拟 present 返回权限错误。首轮必须立即醒来，即使还没有键盘移除或真实 Pause。
+    let now = Instant::now();
+    let mut access = SeatAccess::default();
+    assert_eq!(access.observe_drm(Ok(()), now).unwrap(), Some(()));
+    let denied = io::Error::from_raw_os_error(Errno::ACCESS.raw_os_error());
+    assert_eq!(access.observe_drm::<()>(Err(denied), now).unwrap(), None);
+    assert_eq!(access.pause_wait(now), Some(Duration::ZERO));
+    let mut batch = Batch {
+        events: vec![DirectEvent::Presented],
+        flipped: true,
+        ..Batch::default()
+    };
+    assert_eq!(
+        access.check(&mut batch, true, now).unwrap(),
+        SeatStep::AwaitPause
+    );
+    assert!(matches!(batch.events.as_slice(), [DirectEvent::Pause]));
+    assert!(!batch.flipped);
+    assert_eq!(access.pause_wait(now), Some(PAUSE_GRACE));
+    let mut confirmed = Batch {
+        paused: true,
+        ..Batch::default()
+    };
+    assert_eq!(
+        access
+            .check(&mut confirmed, true, now + PAUSE_GRACE)
+            .unwrap(),
+        SeatStep::Revoke
+    );
+    assert!(confirmed.events.is_empty());
+}
+
+#[test]
+fn immediate_confirmation_after_a_denied_submit_does_not_lose_the_pause() {
+    // 提交失败到下一轮之间可能已经完成整个 VT 往返，仍需先通知旧会话撤销焦点和回调。
+    let mut access = SeatAccess::default();
+    let now = Instant::now();
+    access
+        .observe_drm::<()>(Err(Errno::PERM.into()), now)
+        .unwrap();
+    let mut batch = Batch {
+        paused: true,
+        ..Batch::default()
+    };
+    assert_eq!(
+        access.check(&mut batch, true, now).unwrap(),
+        SeatStep::Revoke
+    );
+    assert!(matches!(batch.events.as_slice(), [DirectEvent::Pause]));
+}
+
+#[test]
+fn a_drm_denial_without_a_pause_preserves_the_original_errno() {
+    // 即使键盘也在同批消失，未获撤权确认时仍应返回最初的 DRM 权限错误。
+    for errno in [Errno::ACCESS, Errno::PERM] {
+        let now = Instant::now();
+        let mut keyboards = SeatAccess::default();
+        let mut batch = Batch {
+            output_error: Some(io::Error::from_raw_os_error(errno.raw_os_error())),
+            ..Batch::default()
+        };
+        assert_eq!(
+            keyboards.check(&mut batch, true, now).unwrap(),
+            SeatStep::AwaitPause
+        );
+        let error = keyboards
+            .check(&mut Batch::default(), true, now + PAUSE_GRACE)
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(errno.raw_os_error()));
+    }
+}
+
+#[test]
+fn ordinary_drm_errors_are_not_misclassified_as_vt_switches() {
+    // 不依赖错误文案或宽泛的 PermissionDenied 分类，真实故障不能延迟一秒才暴露。
+    for error in [
+        io::Error::from_raw_os_error(Errno::IO.raw_os_error()),
+        io::Error::from_raw_os_error(Errno::NODEV.raw_os_error()),
+        io::Error::from_raw_os_error(Errno::INVAL.raw_os_error()),
+        io::Error::new(io::ErrorKind::PermissionDenied, "no kernel errno"),
+    ] {
+        let expected = (error.kind(), error.raw_os_error());
+        let mut batch = Batch {
+            output_error: Some(error),
+            ..Batch::default()
+        };
+        let error = SeatAccess::default()
+            .check(&mut batch, true, Instant::now())
+            .unwrap_err();
+        assert_eq!((error.kind(), error.raw_os_error()), expected);
+    }
+}
+
+#[test]
 fn keyboard_loss_can_precede_a_later_libseat_pause_batch() {
     // 按实际 VT 切换的顺序分两次投递。首批最后一个输入设备已经消失，
     // 下一批 libseat 才确认暂停，不能在两者之间结束登录会话。
@@ -194,11 +289,10 @@ fn keyboard_loss_can_precede_a_later_libseat_pause_batch() {
         .handle()
         .insert_source(source, |_, _, batch| batch.paused = true)
         .unwrap();
-    let mut keyboards = ExitKeyboards::default();
+    let mut keyboards = SeatAccess::default();
     let mut first = Batch::dispatch(&mut events, Duration::ZERO).unwrap();
     first.events.push(DirectEvent::Redraw);
     first.flipped = true;
-    first.output_error = Some(io::Error::other("stale DRM fd"));
     assert!(!first.paused);
     let now = Instant::now();
     assert_eq!(
@@ -224,7 +318,7 @@ fn keyboard_loss_can_precede_a_later_libseat_pause_batch() {
 fn keyboard_unplug_without_seat_pause_exits_at_the_original_deadline() {
     // 仍有授权但无法退出，后续噪声既不能刷延期，也不能把旧输入或翻页交给上层。
     let now = Instant::now();
-    let mut keyboards = ExitKeyboards::default();
+    let mut keyboards = SeatAccess::default();
     let mut first = Batch::default();
     assert_eq!(
         keyboards.check(&mut first, true, now).unwrap(),
@@ -243,7 +337,7 @@ fn keyboard_unplug_without_seat_pause_exits_at_the_original_deadline() {
         SeatStep::AwaitPause
     );
     assert!(late.events.is_empty() && !late.flipped && !late.changed);
-    assert_eq!(keyboards.pause_deadline, Some(now + PAUSE_GRACE));
+    assert_eq!(keyboards.pause_wait(now), Some(PAUSE_GRACE));
     let error = keyboards
         .check(&mut late, true, now + PAUSE_GRACE)
         .unwrap_err();
@@ -254,7 +348,7 @@ fn keyboard_unplug_without_seat_pause_exits_at_the_original_deadline() {
 #[test]
 fn a_pause_followed_by_immediate_activation_still_revokes_the_old_lease() {
     // session.is_active 可能已被同批 Enable 改回 true，曾收到 Pause 就不能使用旧设备。
-    let mut keyboards = ExitKeyboards::default();
+    let mut keyboards = SeatAccess::default();
     let mut batch = Batch {
         events: vec![DirectEvent::Presented],
         paused: true,
@@ -267,7 +361,7 @@ fn a_pause_followed_by_immediate_activation_still_revokes_the_old_lease() {
     );
     assert!(matches!(batch.events.as_slice(), [DirectEvent::Pause]));
     assert!(!batch.flipped);
-    assert!(keyboards.pause_deadline.is_none());
+    assert!(keyboards.pending.is_none());
 }
 
 #[test]

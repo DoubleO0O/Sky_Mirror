@@ -164,7 +164,7 @@ fn supports_exit(has: impl Fn(u32) -> bool) -> bool {
     has(ESC) && ALT.into_iter().any(&has) && SHIFT.into_iter().any(has)
 }
 
-/// logind 可能先撤销 evdev，再通过 libseat 通知 VT 暂停。真实拔掉键盘不能无限等待。
+/// logind 可能先撤销 evdev 或 DRM，再通过 libseat 通知 VT 暂停。
 const PAUSE_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -177,14 +177,53 @@ enum SeatStep {
     Revoke,
 }
 
-/// 按当前 libinput context 的设备身份去重，不以热插拔后可能复用的路径计数。
-#[derive(Default)]
-struct ExitKeyboards {
-    devices: HashSet<Device>,
-    pause_deadline: Option<Instant>,
+/// 屏幕提交可在两轮 dispatch 之间失权，需要记录下一轮是否已向上层送出 Pause。
+struct PendingPause {
+    deadline: Instant,
+    notified: bool,
+    /// DRM 暂时拒绝操作时保留原始错误。只有键盘消失时该字段才为空。
+    denial: Option<io::Error>,
 }
 
-impl ExitKeyboards {
+/// 跟踪一个 seat 的退出键盘和待确认撤权。设备按 libinput 身份去重，不依赖路径。
+#[derive(Default)]
+struct SeatAccess {
+    devices: HashSet<Device>,
+    pending: Option<PendingPause>,
+}
+
+impl SeatAccess {
+    /// 仅内核返回的 EACCES 与 EPERM 会暂缓判错。None 明确表示这次 DRM 操作未成功，
+    /// 不能据此摘取帧回调、开始计时或重试向可能已经失权的旧输出提交。
+    fn observe_drm<T>(&mut self, result: io::Result<T>, now: Instant) -> io::Result<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(error)
+                if error.raw_os_error().is_some_and(|code| {
+                    code == Errno::ACCESS.raw_os_error() || code == Errno::PERM.raw_os_error()
+                }) =>
+            {
+                self.pending.get_or_insert(PendingPause {
+                    deadline: now + PAUSE_GRACE,
+                    notified: false,
+                    denial: Some(error),
+                });
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn pause_wait(&self, now: Instant) -> Option<Duration> {
+        self.pending.as_ref().map(|pending| {
+            if pending.notified {
+                pending.deadline.saturating_duration_since(now)
+            } else {
+                Duration::ZERO
+            }
+        })
+    }
+
     fn add(&mut self, device: &Device) {
         if device.has_capability(DeviceCapability::Keyboard)
             && device.config_send_events_mode() == SendEventsMode::ENABLED
@@ -241,7 +280,10 @@ impl ExitKeyboards {
     /// 也要先释放旧租约。等待期间不依赖旧设备的输入、翻页或热插拔恢复。
     fn check(&mut self, batch: &mut Batch, active: bool, now: Instant) -> io::Result<SeatStep> {
         let revoked = batch.paused || !active;
-        if !revoked && self.pause_deadline.is_none() {
+        if !revoked && let Some(error) = batch.output_error.take() {
+            self.observe_drm::<()>(Err(error), now)?;
+        }
+        if !revoked && self.pending.is_none() {
             for event in &batch.events {
                 match event {
                     DirectEvent::Input(InputEvent::DeviceAdded { device }) => self.add(device),
@@ -258,18 +300,29 @@ impl ExitKeyboards {
 
         // 首次冻结就通知上层清空按键与在途帧，后续真正收到 Pause 不再重复通知。
         batch.discard_device_work();
-        if self.pause_deadline.is_none() {
+        if self
+            .pending
+            .as_ref()
+            .is_none_or(|pending| !pending.notified)
+        {
             batch.events.push(DirectEvent::Pause);
         }
         if revoked {
             return Ok(SeatStep::Revoke);
         }
-        let deadline = self.pause_deadline.get_or_insert(now + PAUSE_GRACE);
-        if now >= *deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "最后一个可用的 Alt+Shift+Esc 键盘已移除，未收到 seat 暂停，结束直接会话",
-            ));
+        let pending = self.pending.get_or_insert(PendingPause {
+            deadline: now + PAUSE_GRACE,
+            notified: false,
+            denial: None,
+        });
+        pending.notified = true;
+        if now >= pending.deadline {
+            return Err(pending.denial.take().unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "最后一个可用的 Alt+Shift+Esc 键盘已移除，未收到 seat 暂停，结束直接会话",
+                )
+            }));
         }
         Ok(SeatStep::AwaitPause)
     }
@@ -314,7 +367,7 @@ fn retry_acquisition(
 /// 只在 seat 可用时存在的一组输入和显示资源。
 struct ActiveSeat {
     output: Output,
-    keyboards: ExitKeyboards,
+    access: SeatAccess,
     input: Libinput,
     input_token: Option<RegistrationToken>,
     handle: LoopHandle<'static, Batch>,
@@ -355,7 +408,7 @@ impl ActiveSeat {
             return Err(io::Error::other("libinput 无法绑定当前登录会话的 seat").into());
         }
         let Some(keyboards) =
-            ExitKeyboards::wait(&mut input, events, || session.is_active(), deadline)?
+            SeatAccess::wait(&mut input, events, || session.is_active(), deadline)?
         else {
             input.suspend();
             return Ok(None);
@@ -391,7 +444,7 @@ impl ActiveSeat {
             .map_err(|e| e.error)?;
         Ok(Some(Self {
             output,
-            keyboards,
+            access: keyboards,
             input,
             input_token: Some(input_token),
             handle,
@@ -405,6 +458,20 @@ impl ActiveSeat {
             self.handle.remove(token);
             self.input.suspend();
         }
+    }
+
+    /// 权限拒绝后的旧输出不能再执行 ioctl，即使等待最终超时也不可尝试还原 CRTC。
+    fn freeze(&mut self) {
+        if self.input_token.is_none() {
+            return;
+        }
+        if let Some(error) = self.access.pending.as_ref().and_then(|p| p.denial.as_ref()) {
+            self.output.revoke();
+            eprintln!("[Sky Mirror] DRM 操作被拒绝，冻结旧设备并等待 seat 暂停：{error}");
+        } else {
+            eprintln!("[Sky Mirror] 退出键盘已离线，冻结旧设备并等待 seat 暂停");
+        }
+        self.stop_events();
     }
 }
 
@@ -486,7 +553,7 @@ impl DirectBackend {
     /// 活动输出所选模式的标称 mHz。暂停、待确认撤权或没有可用时序时不提供推测值。
     pub(crate) fn refresh_millihz(&self) -> Option<u32> {
         let seat = self.active.as_ref()?;
-        if !self.session.is_active() || seat.keyboards.pause_deadline.is_some() {
+        if !self.session.is_active() || seat.access.pending.is_some() {
             return None;
         }
         seat.output.refresh_millihz()
@@ -508,16 +575,17 @@ impl DirectBackend {
     /// 当前没有在途翻页且仍获授权时，主循环才需要为此输出绘制下一帧。
     pub(crate) fn can_present(&self) -> bool {
         self.session.is_active()
-            && self.active.as_ref().is_some_and(|seat| {
-                seat.keyboards.pause_deadline.is_none() && seat.output.can_present()
-            })
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|seat| seat.access.pending.is_none() && seat.output.can_present())
     }
 
     fn wait_bound(&self, timeout: Duration) -> Duration {
         self.active.as_ref().map_or(timeout, |seat| {
             // 冻结时旧翻页可能永远不会完成，不能让它的超时取代撤权期限或造成忙等。
-            match seat.keyboards.pause_deadline {
-                Some(deadline) => timeout.min(deadline.saturating_duration_since(Instant::now())),
+            match seat.access.pause_wait(Instant::now()) {
+                Some(delay) => timeout.min(delay),
                 None => seat.output.wait_bound(timeout),
             }
         })
@@ -556,34 +624,37 @@ impl DirectBackend {
         }
         let active = self.session.is_active();
         if let Some(seat) = &mut self.active {
-            match seat.keyboards.check(&mut batch, active, Instant::now()) {
+            match seat.access.check(&mut batch, active, Instant::now()) {
                 Ok(SeatStep::Live) => {
-                    if let Some(error) = batch.output_error {
-                        return Err(error.into());
-                    }
                     if batch.changed {
-                        if !seat.output.connected()? {
-                            self.revoke();
-                            return Ok(vec![DirectEvent::Quit]);
+                        match seat
+                            .access
+                            .observe_drm(seat.output.connected(), Instant::now())?
+                        {
+                            Some(true) => batch.events.push(DirectEvent::Redraw),
+                            Some(false) => {
+                                self.revoke();
+                                return Ok(vec![DirectEvent::Quit]);
+                            }
+                            None => {
+                                seat.freeze();
+                                return Ok(Vec::new());
+                            }
                         }
-                        batch.events.push(DirectEvent::Redraw);
                     }
                     if seat.output.complete(batch.flipped)? {
                         batch.events.push(DirectEvent::Presented);
                     }
                 }
                 Ok(SeatStep::AwaitPause) => {
-                    if seat.input_token.is_some() {
-                        eprintln!("[Sky Mirror] 退出键盘已离线，冻结旧设备并等待 seat 暂停");
-                    }
-                    seat.stop_events();
+                    seat.freeze();
                 }
                 Ok(SeatStep::Revoke) => {
                     self.revoke();
                     eprintln!("[Sky Mirror] seat 已暂停，丢弃旧输入和扫描缓冲");
                 }
                 Err(error) => {
-                    // 超时且仍有授权，走正常 Drop 尝试恢复 CRTC，不能误标为撤权。
+                    // 只有仍持有有效租约的输出才允许在 Drop 时尝试恢复 CRTC。
                     self.active = None;
                     return Err(error.into());
                 }
@@ -614,14 +685,23 @@ impl DirectBackend {
         }
     }
 
-    /// 只拷贝本次输入的可见像素，stride 是源图每行字节数。翻页完成另由 dispatch 返回。
-    pub(crate) fn present(&mut self, pixels: &[u8], stride: usize, flip_y: bool) -> Result<()> {
+    /// true 仅表示 KMS 接受提交，翻页完成由 dispatch 返回。false 表示权限待确认、
+    /// 当前帧未提交，上层须保留帧回调并进入下一轮 dispatch，不得重试旧设备。
+    pub(crate) fn present(&mut self, pixels: &[u8], stride: usize, flip_y: bool) -> Result<bool> {
         let seat = self
             .active
             .as_mut()
-            .filter(|seat| self.session.is_active() && seat.keyboards.pause_deadline.is_none())
+            .filter(|seat| self.session.is_active() && seat.access.pending.is_none())
             .ok_or("seat 已暂停，拒绝向 DRM 提交")?;
-        seat.output.present(pixels, stride, flip_y)?;
-        Ok(())
+        let submitted = seat.output.present(pixels, stride, flip_y);
+        if seat
+            .access
+            .observe_drm(submitted, Instant::now())?
+            .is_none()
+        {
+            seat.freeze();
+            return Ok(false);
+        }
+        Ok(true)
     }
 }

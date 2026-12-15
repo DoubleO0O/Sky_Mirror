@@ -133,10 +133,13 @@ fn drive(
         if clock.prepare(state, backend.can_present())? {
             let pixels =
                 offscreen.draw(|renderer, target| state.paint_scene(renderer, target, size))?;
-            backend.present(pixels.pixels, pixels.stride, pixels.flip_y)?;
-            state.collect_frame_callbacks(&mut batch);
-            submitted = true;
-            state.needs_redraw = false;
+            // DRM 暂时拒绝访问时并未接收本帧。保留待绘制状态和回调，
+            // 下一轮由后端确认是否撤权，不能把拒绝提交当成已在途的翻页。
+            if backend.present(pixels.pixels, pixels.stride, pixels.flip_y)? {
+                state.collect_frame_callbacks(&mut batch);
+                submitted = true;
+                state.needs_redraw = false;
+            }
             // SHM buffer 在导入后就可复用。frame 回调仍须等本批提交的完成通知。
             state.display_handle.flush_clients()?;
         }

@@ -393,7 +393,8 @@ impl Output {
         );
         let token = handle
             .insert_source(source, move |ready, fd, batch| {
-                if !session.is_active() {
+                // 同批零等待 drain 不再次读取已失败的 fd，保留第一次内核错误的 errno。
+                if !session.is_active() || batch.output_error.is_some() {
                     return Ok(PostAction::Continue);
                 }
                 // 旧 fd 的错误也可能先于撤权通知到达。由主循环合并当前批次后裁决，
