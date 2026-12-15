@@ -63,7 +63,7 @@ mod linux_nested {
         input::{
             Seat, SeatHandler, SeatState,
             keyboard::{FilterResult, XkbConfig},
-            pointer::{AxisFrame, ButtonEvent, MotionEvent},
+            pointer::{AxisFrame, ButtonEvent, ClickGrab, MotionEvent},
         },
         output::{Mode, Output, PhysicalProperties, Subpixel},
         reexports::{
@@ -541,6 +541,8 @@ mod linux_nested {
         pointer_location: Point<f64, Logical>,
         modifiers: ModifierState,
         consumed_shortcuts: HashSet<u32>,
+        /// 仅追踪经由 seat 发送的按钮。取消隐式抓取后吞掉迟到的物理释放。
+        forwarded_buttons: HashSet<u32>,
         help_visible: bool,
         last_scroll_flip: Option<Instant>,
         socket_name: String,
@@ -622,6 +624,7 @@ mod linux_nested {
                 pointer_location: (0.0, 0.0).into(),
                 modifiers: ModifierState::default(),
                 consumed_shortcuts: HashSet::new(),
+                forwarded_buttons: HashSet::new(),
                 help_visible: false,
                 last_scroll_flip: None,
                 socket_name,
@@ -806,7 +809,57 @@ mod linux_nested {
             }
         }
 
+        /// 已经不可见的顶层不能继续用隐式按下抓取拦截移动或按钮。
+        /// 只释放此类抓取，弹窗和拖放仍由各自的 owner 负责。
+        fn cancel_hidden_click(&mut self) {
+            let Some(pointer) = self.seat.get_pointer() else {
+                return;
+            };
+            if pointer.with_grab(|_, grab| grab.is::<ClickGrab<Self>>()) != Some(true) {
+                return;
+            }
+            if self.host_focused {
+                let Some((owner, _)) = pointer.grab_start_data().and_then(|data| data.focus) else {
+                    return;
+                };
+                let Some(id) = self.surface_to_window.get(&owner.id()) else {
+                    return;
+                };
+                if self
+                    .current_placements()
+                    .iter()
+                    .any(|(_, window, _)| window == id)
+                {
+                    return;
+                }
+            }
+            let time = self.start_time.elapsed().as_millis() as u32;
+            pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location: self.pointer_location,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            for button in std::mem::take(&mut self.forwarded_buttons) {
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        button,
+                        state: ButtonState::Released,
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time,
+                    },
+                );
+            }
+            pointer.frame(self);
+        }
+
         fn sync_pointer_focus(&mut self) {
+            self.cancel_hidden_click();
             let location = self.pointer_location;
             let under = self
                 .host_focused
@@ -1370,7 +1423,10 @@ mod linux_nested {
                     if !divider_owned {
                         if let Some(pointer) = self.seat.get_pointer() {
                             if event.state() == ButtonState::Pressed {
+                                self.forwarded_buttons.insert(event.button_code());
                                 self.remember_press(serial, pointer.current_focus());
+                            } else if !self.forwarded_buttons.remove(&event.button_code()) {
+                                return;
                             }
                             pointer.button(
                                 self,
@@ -1565,7 +1621,7 @@ mod linux_nested {
         /// 只在提交成功的同步边界摘取回调。翻页事件到来后不能再读取最新 commit。
         fn collect_frame_callbacks(&mut self, batch: &mut FrameBatch) {
             self.collect_popup_frames(batch);
-            for managed in self.windows.values_mut() {
+            for managed in self.windows.values_mut().filter(|window| window.mapped) {
                 let id = managed.window_id;
                 batch
                     .0
@@ -2001,8 +2057,10 @@ mod linux_nested {
         toplevel.with_pending_state(|pending| {
             pending.decoration_mode = Some(DecorationMode::ServerSide)
         });
-        // set_mode / unset_mode 即使未改变有效模式，也要回复 xdg_surface.configure。
-        toplevel.send_configure();
+        // 初始空提交前只积累装饰状态。完成握手后即使有效模式不变也要答复每次请求。
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_configure();
+        }
     }
 
     impl XdgDecorationHandler for NestedCompositor {
@@ -2893,8 +2951,14 @@ mod linux_nested {
                 .as_ref()
                 .expect("装饰协议 global")
                 .get_toplevel_decoration(&window, &qh, ());
+            // 新装饰只能更新 pending，初始空 commit 之前不得抢发 configure。
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.configures, 0);
+            assert!(client.events.decoration_modes.is_empty());
             surface.commit();
             client.pump(&mut display, &mut state);
+            assert_eq!(client.events.configures, 1);
+            assert!(!client.events.activated);
             assert_eq!(
                 client.events.decoration_modes,
                 [wayland_client::WEnum::Value(Mode::ServerSide)]
@@ -3080,6 +3144,16 @@ mod linux_nested {
                 assert!(client.events.enter_serial.is_some());
                 state.move_pointer((100.0, 100.0).into(), 10);
                 assert!(state.seat.get_pointer().unwrap().current_focus().is_some());
+                let pointer = state.seat.get_pointer().unwrap();
+                let button = |state, time| ButtonEvent {
+                    button: 0x110,
+                    state,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                };
+                state.forwarded_buttons.insert(0x110);
+                pointer.button(&mut state, &button(ButtonState::Pressed, 11));
+                assert!(pointer.is_grabbed());
                 // 显式 null attach 只撤销映射，不结束仍存活的角色和连接。
                 surface.attach(None, 0, 0);
                 surface.commit();
@@ -3087,6 +3161,8 @@ mod linux_nested {
                 assert!(state.current_placements().is_empty());
                 assert!(client.events.enter_serial.is_none());
                 assert!(state.seat.get_pointer().unwrap().current_focus().is_none());
+                assert!(!pointer.is_grabbed());
+                assert!(state.forwarded_buttons.is_empty());
                 assert!(state.core.registry.is_alive(id));
                 let before = client.events.configures;
                 surface.commit();
@@ -3103,6 +3179,9 @@ mod linux_nested {
             let qh = client.queue.handle();
             let (surface, xdg) = client.xdg_surface();
             let _top = xdg.get_toplevel(&qh, ());
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            client.attach_buffer(&surface);
             surface.frame(&qh, 1);
             surface.commit();
             client.pump(&mut display, &mut state);
@@ -3129,6 +3208,9 @@ mod linux_nested {
             let qh = client.queue.handle();
             let (surface, xdg) = client.xdg_surface();
             let _top = xdg.get_toplevel(&qh, ());
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            client.attach_buffer(&surface);
             let mut batch = FrameBatch::default();
             for tag in 1..=2 {
                 surface.frame(&qh, tag);
