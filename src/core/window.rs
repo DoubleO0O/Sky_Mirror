@@ -62,7 +62,7 @@ impl ApplicationLabels {
 ///
 /// WindowRecord 当前不保存真实 surface，只保存 compositor 需要追踪的最小窗口信息。
 /// 这样后续把 WindowId 绑定到 Smithay surface 时，不需要重写 workspace、layout 或 focus。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WindowRecord {
     /// 稳定逻辑窗口 ID。
     pub id: WindowId,
@@ -84,6 +84,33 @@ pub struct WindowRecord {
     ///
     /// 关闭窗口时先标记为 false，workspace 则负责移除可见引用。
     pub alive: bool,
+}
+
+impl WindowRecord {
+    /// 调试快照和模拟渲染命令可能写入终端，不复制真实应用的显示文本。
+    pub(super) fn diagnostic_labels(&self) -> (String, Option<String>) {
+        if self.kind == WindowKind::Application {
+            (String::new(), None)
+        } else {
+            (self.title.clone(), self.app_id.clone())
+        }
+    }
+}
+
+impl std::fmt::Debug for WindowRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("WindowRecord");
+        debug.field("id", &self.id);
+        if self.kind != WindowKind::Application {
+            debug
+                .field("title", &self.title)
+                .field("app_id", &self.app_id);
+        }
+        debug
+            .field("kind", &self.kind)
+            .field("alive", &self.alive)
+            .finish()
+    }
 }
 
 /// 全局窗口注册表。

@@ -389,11 +389,7 @@ impl Inspector {
             .iter()
             .map(|record| {
                 let location = locations.get(&record.id);
-                let (title, app_id) = if record.kind == WindowKind::Application {
-                    (String::new(), None)
-                } else {
-                    (record.title.clone(), record.app_id.clone())
-                };
+                let (title, app_id) = record.diagnostic_labels();
 
                 WindowDebugInfo {
                     id: record.id,

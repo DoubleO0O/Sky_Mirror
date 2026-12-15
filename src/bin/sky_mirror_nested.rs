@@ -2150,6 +2150,22 @@ mod linux_nested {
                 managed.toplevel.reset_initial_configure_sent();
                 managed.last_configured_size = None;
                 managed.last_configured_activated = None;
+                // 空挂载终止当前映射周期。Smithay 按字段去重，若只清 Core，
+                // 新周期相同的标题不会再通知，单改 app_id 还会带回旧标题。
+                with_states(surface, |states| {
+                    if let Some(data) = states.data_map.get::<XdgToplevelSurfaceData>()
+                        && let Ok(mut role) = data.lock()
+                    {
+                        role.title = None;
+                        role.app_id = None;
+                    }
+                });
+                let event = BackendEvent::ApplicationLabelsChanged {
+                    window: win_id,
+                    labels: ApplicationLabels::new(None, None),
+                };
+                self.core
+                    .handle_command(BackendEventTranslator::translate(event));
             } else if !managed.mapped && !managed.toplevel.is_initial_configure_sent() {
                 managed.toplevel.with_pending_state(|state| {
                     state.size = None;
@@ -3492,6 +3508,43 @@ mod linux_nested {
         mod first_image;
 
         #[test]
+        fn xdg_labels_do_not_survive_unmap_or_revive_on_single_field_updates() {
+            let (mut display, mut state) = server();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let (surface, shell) = client.xdg_surface();
+            let top = shell.get_toplevel(&client.queue.handle(), ());
+            top.set_title("OldTitle".into());
+            top.set_app_id("org.example.Old".into());
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            client.attach_shm(&surface, 60, 50);
+            client.pump_accepted_image(&mut display, &mut state);
+            let id = state.core.compositor.focus.window.unwrap();
+            assert_eq!(state.core.registry.get(id).unwrap().title, "OldTitle");
+
+            // 空挂载后先不重设文本，再只改 app_id。不能从 Smithay 角色里读回旧标题。
+            surface.attach(None, 0, 0);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            client.attach_shm(&surface, 60, 50);
+            client.pump_accepted_image(&mut display, &mut state);
+            assert_eq!(state.core.compositor.focus.window, Some(id));
+            let record = state.core.registry.get(id).unwrap();
+            assert!(record.title.is_empty() && record.app_id.is_none());
+            top.set_app_id("org.example.New".into());
+            client.pump(&mut display, &mut state);
+            let record = state.core.registry.get(id).unwrap();
+            assert!(record.title.is_empty());
+            assert_eq!(record.app_id.as_deref(), Some("org.example.New"));
+            // 同样的标题在新的映射周期仍应触发通知。
+            top.set_title("OldTitle".into());
+            client.pump(&mut display, &mut state);
+            assert_eq!(state.core.registry.get(id).unwrap().title, "OldTitle");
+        }
+
+        #[test]
         fn xdg_labels_follow_their_live_role_without_stealing_focus_or_leaking_to_disk() {
             // 两个独立连接。第二个角色提交标题时还没有交给合成器任何可见内容。
             let (mut display, mut state) = server();
@@ -3533,7 +3586,9 @@ mod linux_nested {
             state.save_session_to_path(&path).unwrap();
             let session = std::fs::read_to_string(&path).unwrap();
             std::fs::remove_file(path).unwrap();
-            for text in [&diagnostic, &session] {
+            let registry = format!("{:?}", state.core.registry);
+            let rendering = format!("{:?}", state.core.current_render_frame_for_current_output());
+            for text in [&diagnostic, &session, &registry, &rendering] {
                 assert!(!text.contains("PrivateNote"));
                 assert!(!text.contains("org.example.Note"));
             }
