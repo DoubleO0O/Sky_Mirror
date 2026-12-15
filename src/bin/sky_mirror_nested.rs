@@ -23,18 +23,18 @@ fn main() {
 }
 
 #[cfg(feature = "smithay-linux")]
+#[path = "sky_mirror_nested/host.rs"]
+mod host;
+
+#[cfg(feature = "smithay-linux")]
 mod linux_nested {
     use std::{
         collections::{HashMap, HashSet},
         ffi::OsStr,
         io::ErrorKind,
-        os::unix::net::UnixListener,
         path::{Path, PathBuf},
         process::Command,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
+        sync::Arc,
         thread,
         time::{Duration, Instant},
     };
@@ -61,6 +61,7 @@ mod linux_nested {
         },
         output::{Mode, Output, PhysicalProperties, Subpixel},
         reexports::{
+            calloop::{EventLoop, Interest, Mode as PollMode, PostAction, generic::Generic},
             wayland_protocols::xdg::{
                 decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
                 shell::server::xdg_toplevel,
@@ -339,10 +340,6 @@ mod linux_nested {
             && pos.y >= rect.y as f64
             && pos.x < rect.x as f64 + rect.width as f64
             && pos.y < rect.y as f64 + rect.height as f64
-    }
-
-    fn render_error_requires_quit<T, E>(result: &Result<T, E>) -> bool {
-        result.is_err()
     }
 
     /// 通过稳定的 Wayland `ObjectId` 判断待导入 resource 是否就是 destroy callback
@@ -672,7 +669,17 @@ mod linux_nested {
             });
             self.output_size = size;
             // 先在 Core 中校准可见焦点。Activated、键盘、关闭请求和边框共用同一个窗口。
-            let placements = self.core.compositor.layout_with_visible_focus(size);
+            // 隐藏槽位可能刚被新窗口或快捷键选中。旧的键盘目标只作候选，
+            // 由 Core 用本次布局判断它是否仍可见。
+            let previous = self
+                .seat
+                .get_keyboard()
+                .and_then(|keyboard| keyboard.current_focus())
+                .and_then(|surface| self.surface_to_window.get(&surface.id()).copied());
+            let placements = self
+                .core
+                .compositor
+                .layout_with_visible_focus(size, previous);
             let focused_win = self.core.compositor.focus.window;
             let mut placed_sizes: Vec<(WindowId, (i32, i32))> =
                 Vec::with_capacity(placements.len());
@@ -728,6 +735,8 @@ mod linux_nested {
                 }
             }
             self.sync_keyboard_focus();
+            // 布局会在静止指针下移动或隐藏窗口，下一次点击不会自带 motion。
+            self.sync_pointer_focus();
             self.needs_redraw = true;
         }
 
@@ -900,6 +909,27 @@ mod linux_nested {
                 std::fs::create_dir_all(parent)?;
             }
             session.save_to_path(path)
+        }
+
+        /// 即使外层事件循环失败也要回收启动中的子进程，并尝试保存工作区。
+        /// 双重失败时保留原始运行错误，额外报告保存失败，避免清理掩盖主因。
+        fn finish_session(
+            &mut self,
+            path: &Path,
+            outcome: Result<(), Box<dyn std::error::Error>>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            self.cleanup_pending_spawn();
+            let saved = self.save_session_to_path(path);
+            if let Err(error) = saved {
+                let context = format!("保存会话 {} 失败: {error}", path.display());
+                if outcome.is_ok() {
+                    return Err(context.into());
+                }
+                eprintln!("[Session] {context}");
+            } else {
+                println!("[Session] 已保存会话到 {}", path.display());
+            }
+            outcome
         }
 
         /// 一键启动配置中的终端程序并连接到当前 Sky Mirror Wayland socket。
@@ -1206,14 +1236,12 @@ mod linux_nested {
             self.clear_input_state();
             self.host_focused = false;
             self.sync_layout_and_configure();
-            self.sync_pointer_focus();
         }
 
         /// 宿主窗口恢复焦点时恢复 Activated、keyboard focus 和 pointer focus。
         fn restore_host_focus(&mut self) {
             self.host_focused = true;
             self.sync_layout_and_configure();
-            self.sync_pointer_focus();
         }
 
         /// 将 Winit 输入事件分发到快捷键或聚焦的 Wayland 客户端。
@@ -1933,9 +1961,8 @@ mod linux_nested {
     smithay::delegate_data_device!(NestedCompositor);
     smithay::delegate_output!(NestedCompositor);
 
-    /// 确保 `XDG_RUNTIME_DIR` 存在，并返回绑定的 `ListeningSocket` 及其清理路径。
-    fn bind_wayland_socket()
-    -> Result<(ListeningSocket, String, Option<PathBuf>), Box<dyn std::error::Error>> {
+    /// 监听器独占 socket 和锁文件，释放时由 wayland-server 注销，不能再次按名字删除。
+    fn bind_wayland_socket() -> Result<(ListeningSocket, String), Box<dyn std::error::Error>> {
         if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
             let fallback = PathBuf::from("/tmp/sky-mirror-runtime");
             std::fs::create_dir_all(&fallback)?;
@@ -1955,9 +1982,28 @@ mod linux_nested {
             .and_then(|s| s.to_str())
             .ok_or("无法获取 Wayland socket 名称")?
             .to_owned();
-        let socket_path =
-            std::env::var_os("XDG_RUNTIME_DIR").map(|dir| PathBuf::from(dir).join(&socket_name));
-        Ok((socket, socket_name, socket_path))
+        Ok((socket, socket_name))
+    }
+
+    /// 直接使用非阻塞监听器接入客户端。单个客户端注册失败只拒绝该连接；
+    /// 监听器本身失效时返回错误，防止循环空转却不再接受客户端。
+    fn accept_clients(
+        listener: &ListeningSocket,
+        mut display: DisplayHandle,
+    ) -> std::io::Result<()> {
+        loop {
+            let stream = match listener.accept() {
+                Ok(Some(stream)) => stream,
+                Ok(None) => return Ok(()),
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            match display.insert_client(stream, Arc::new(NestedClientData::default())) {
+                Ok(_) if smoke_evidence_enabled() => println!("SKY_MIRROR_SMOKE_CLIENT_ACCEPTED"),
+                Ok(_) => {}
+                Err(error) => eprintln!("[Sky Mirror] 接入新客户端失败: {error}"),
+            }
+        }
     }
 
     /// 仅在受控 smoke harness 中输出可机器匹配的运行时证据标记。
@@ -2165,7 +2211,7 @@ mod linux_nested {
         let config = config_watcher.config().clone();
         let session_path = default_session_path();
 
-        let (mut backend, mut winit_loop) = winit::init::<GlesRenderer>()?;
+        let (mut backend, winit_loop) = winit::init::<GlesRenderer>()?;
         backend.window().set_title("Sky Mirror — X/Y/Z Card Stack");
 
         let phys = backend.window_size();
@@ -2174,22 +2220,49 @@ mod linux_nested {
             height: phys.h.max(1) as u32,
         };
 
-        let mut display: Display<NestedCompositor> = Display::new()?;
+        let display: Display<NestedCompositor> = Display::new()?;
         let display_handle = display.handle();
 
-        let (listening_socket, socket_name, socket_path) = bind_wayland_socket()?;
+        let (listening_socket, socket_name) = bind_wayland_socket()?;
         let mut state =
             NestedCompositor::new(display_handle, config, socket_name.clone(), initial_size)?;
         state.load_session_from_path(&session_path);
 
-        // 设为非阻塞 accept，便于单线程主循环同时响应 Winit、Wayland 与 60fps 动画。
-        let listener: UnixListener = unsafe {
-            use std::os::fd::{AsRawFd, FromRawFd};
-            let dup_fd = libc_dup(listening_socket.as_raw_fd())?;
-            let ul = UnixListener::from_raw_fd(dup_fd);
-            ul.set_nonblocking(true)?;
-            ul
-        };
+        // 把 Winit 和客户端的可读事件交给同一个 poll，不再让新输入等下一次固定休眠。
+        let mut events = EventLoop::<NestedCompositor>::try_new()?;
+        let handle = events.handle();
+        handle
+            .insert_source(
+                crate::host::HostEvents::new(winit_loop),
+                |event, _, state| match event {
+                    WinitEvent::Resized { size, .. } => state.resize_host(size),
+                    WinitEvent::Input(input) => state.handle_winit_input(input),
+                    WinitEvent::Redraw => state.needs_redraw = true,
+                    WinitEvent::CloseRequested => state.should_quit = true,
+                    WinitEvent::Focus(false) => state.clear_host_focus(),
+                    WinitEvent::Focus(true) => state.restore_host_focus(),
+                },
+            )
+            .map_err(|error| error.error)?;
+        handle
+            .insert_source(
+                Generic::new(listening_socket, Interest::READ, PollMode::Level),
+                |_, socket, state| {
+                    accept_clients(socket, state.display_handle.clone())?;
+                    Ok(PostAction::Continue)
+                },
+            )
+            .map_err(|error| error.error)?;
+        handle
+            .insert_source(
+                Generic::new(display, Interest::READ, PollMode::Level),
+                |_, display, state| {
+                    // SAFETY: 仅分发协议请求，不移动、替换或释放已向 calloop 注册的 Display。
+                    unsafe { display.get_mut() }.dispatch_clients(state)?;
+                    Ok(PostAction::Continue)
+                },
+            )
+            .map_err(|error| error.error)?;
 
         println!("============================================================");
         println!("  Sky Mirror (Nested) 已启动！");
@@ -2201,55 +2274,28 @@ mod linux_nested {
         println!("          Alt+1..4 切槽位 (加 Shift 移窗) | Alt+Q 关窗");
         println!("============================================================");
 
-        let running = Arc::new(AtomicBool::new(true));
-        let mut last_tick = Instant::now();
+        // 只有动画需要定时驱动。键盘、连接和协议回调各自唤醒，不随帧间隔休眠。
+        const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+        let mut last_frame: Option<Instant> = None;
         let mut last_config_poll = Instant::now();
-        let mut last_config_state: Option<ConfigFileState> = None;
-
-        while running.load(Ordering::Relaxed) && !state.should_quit {
-            // 1. 非阻塞接受新 Wayland 客户端连接。
-            while let Ok((stream, _addr)) = listener.accept() {
-                match display
-                    .handle()
-                    .insert_client(stream, Arc::new(NestedClientData::default()))
-                {
-                    Ok(_) => {
-                        if smoke_evidence_enabled() {
-                            println!("SKY_MIRROR_SMOKE_CLIENT_ACCEPTED");
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!("[Sky Mirror] 接入新客户端失败: {err}");
-                    }
-                }
+        let mut last_config_state = None;
+        let outcome: Result<(), Box<dyn std::error::Error>> = loop {
+            let mut timeout = CONFIG_POLL_INTERVAL.saturating_sub(last_config_poll.elapsed());
+            if let Some(spawn) = &state.pending_spawn {
+                timeout = timeout.min(PENDING_SPAWN_TTL.saturating_sub(spawn.created_at.elapsed()));
             }
-
-            // 2. 泵送宿主 Winit 窗口与输入事件。
-            let status = winit_loop.dispatch_new_events(|event| match event {
-                WinitEvent::Resized { size, .. } => state.resize_host(size),
-                WinitEvent::Input(input) => state.handle_winit_input(input),
-                WinitEvent::Redraw => state.needs_redraw = true,
-                WinitEvent::CloseRequested => state.should_quit = true,
-                WinitEvent::Focus(focused) => {
-                    if !focused {
-                        state.clear_host_focus();
-                    } else {
-                        state.restore_host_focus();
-                    }
-                }
-            });
-            if matches!(
-                status,
-                smithay::reexports::winit::platform::pump_events::PumpStatus::Exit(_)
-            ) {
-                break;
+            if let Some(frame) = last_frame {
+                timeout = timeout.min(FRAME_INTERVAL.saturating_sub(frame.elapsed()));
+            } else if state.needs_redraw {
+                timeout = Duration::ZERO;
             }
-
-            // 3. 分发 Wayland 协议请求并清理已断连窗口。
-            let _ = display.dispatch_clients(&mut state);
+            if let Err(error) = events.dispatch(timeout, &mut state) {
+                break Err(format!("分发宿主或 Wayland 事件失败: {error}").into());
+            }
+            if state.should_quit {
+                break Ok(());
+            }
             state.prune_disconnected_windows();
-
-            // 4. 低开销轮询配置文件热重载并推进卡片叠动画时钟。
             let now = Instant::now();
             if now.saturating_duration_since(last_config_poll) >= CONFIG_POLL_INTERVAL {
                 last_config_poll = now;
@@ -2259,57 +2305,38 @@ mod linux_nested {
                     state.apply_config(new_config);
                 }
             }
-            let dt = now.saturating_duration_since(last_tick).as_secs_f32();
-            last_tick = now;
+            // 先把输入与 configure 发给客户端，避免它们等软件渲染或交换缓冲区。
+            if let Err(error) = state.display_handle.flush_clients() {
+                break Err(format!("发送 Wayland 事件失败: {error}").into());
+            }
             if state.anim.is_animating() {
-                state.anim.tick(dt);
+                if let Some(previous) = last_frame {
+                    let elapsed = now.saturating_duration_since(previous);
+                    if elapsed < FRAME_INTERVAL {
+                        continue;
+                    }
+                    state.anim.tick(elapsed.as_secs_f32());
+                }
+                // 首帧不计入之前的空闲时间，结束时仍绘制收敛后的末帧。
                 state.needs_redraw = true;
             }
-
-            // 5. 需要时渲染并提交一帧。
+            last_frame = state.anim.is_animating().then_some(now);
             if state.needs_redraw {
-                let render_result = state.render_frame(&mut backend);
-                if render_error_requires_quit(&render_result) {
-                    if let Err(err) = render_result {
-                        eprintln!("[Sky Mirror] 帧渲染错误: {err}");
-                    }
-                    state.should_quit = true;
-                    break;
+                if let Err(error) = state.render_frame(&mut backend) {
+                    break Err(format!("帧渲染失败: {error}").into());
+                }
+                if let Err(error) = state.display_handle.flush_clients() {
+                    break Err(format!("发送帧回调失败: {error}").into());
                 }
             }
+        };
 
-            let _ = display.flush_clients();
-
-            // 动画期间保持 ~60fps 流畅帧率；静止时低 CPU 占用休眠。
-            let sleep_ms = if state.anim.is_animating() { 8 } else { 12 };
-            thread::sleep(Duration::from_millis(sleep_ms));
-        }
-
-        if let Err(err) = state.save_session_to_path(&session_path) {
-            eprintln!("[Session] 保存会话 {} 失败: {err}", session_path.display());
-        } else {
-            println!("[Session] 已保存会话到 {}", session_path.display());
-        }
-
-        state.cleanup_pending_spawn();
-
-        drop(listener);
-        drop(listening_socket);
-        if let Some(path) = socket_path {
-            let _ = std::fs::remove_file(&path);
-            let _ = std::fs::remove_file(format!("{}.lock", path.display()));
-        }
+        // 先解除 poll 注册并停止接受连接，再落盘和回收启动中的子进程。
+        drop(handle);
+        drop(events);
+        state.finish_session(&session_path, outcome)?;
         println!("[Sky Mirror] 已优雅退出。");
         Ok(())
-    }
-
-    /// 使用 Rust 标准 `OwnedFd::try_clone` 安全复制 listening socket fd（无需直接调用 libc）。
-    fn libc_dup(raw_fd: i32) -> std::io::Result<i32> {
-        use std::os::fd::{BorrowedFd, IntoRawFd};
-        // SAFETY: `listening_socket` 在调用期间存活，借用其 fd 并通过 `try_clone_to_owned` 复制。
-        let borrowed = unsafe { BorrowedFd::borrow_raw(raw_fd) };
-        let owned = borrowed.try_clone_to_owned()?;
-        Ok(owned.into_raw_fd())
     }
 
     #[cfg(test)]
@@ -2322,7 +2349,7 @@ mod linux_nested {
             backend::WaylandError,
             protocol::{
                 wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
-                wl_data_source, wl_keyboard, wl_registry, wl_seat, wl_surface,
+                wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface,
             },
         };
         use wayland_protocols::xdg::{
@@ -2342,6 +2369,7 @@ mod linux_nested {
             selection: Option<wl_data_offer::WlDataOffer>,
             enter_serial: Option<u32>,
             pressed: Vec<u32>,
+            pointer_presses: usize,
             activated: bool,
             sizes: Vec<(i32, i32)>,
             closes: usize,
@@ -2350,6 +2378,25 @@ mod linux_nested {
             popup_geometry: Vec<(i32, i32, i32, i32)>,
             repositioned: Vec<u32>,
             configures: usize,
+        }
+
+        impl Dispatch<wl_pointer::WlPointer, ()> for ClientEvents {
+            fn event(
+                state: &mut Self,
+                _: &wl_pointer::WlPointer,
+                event: wl_pointer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let wl_pointer::Event::Button {
+                    state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed),
+                    ..
+                } = event
+                {
+                    state.pointer_presses += 1;
+                }
+            }
         }
 
         impl Dispatch<wl_registry::WlRegistry, ()> for ClientEvents {
@@ -2726,6 +2773,19 @@ mod linux_nested {
             assert!(state.core.registry.get(1).is_none());
         }
 
+        #[test]
+        fn shutdown_preserves_dispatch_error_and_rejects_failed_save() {
+            // 可执行文件是普通文件，不可能在其下创建会话目录，无需修改真实用户配置。
+            let (_display, mut state) = server();
+            let invalid = std::env::current_exe().unwrap().join("session.json");
+            let saved = state.finish_session(&invalid, Ok(())).unwrap_err();
+            assert!(saved.to_string().contains("保存会话"));
+
+            // 渲染或协议出错后，随后的保存错误不能吞掉首个故障。资源由作用域回收。
+            let failed = state.finish_session(&invalid, Err("帧渲染失败".into()));
+            assert_eq!(failed.unwrap_err().to_string(), "帧渲染失败");
+        }
+
         /// 经 Nested 的快捷键入口执行完整按下与释放，避免修饰键污染下一次断言。
         fn alt(state: &mut NestedCompositor, key: u32) {
             state.handle_compositor_shortcut(XKB_KEY_ALT_L, KeyState::Pressed);
@@ -2826,6 +2886,81 @@ mod linux_nested {
             // 切回四宫格后按固定顺序选中第 3 格。其余角色和 socketpair 随作用域释放。
             alt(&mut state, XKB_KEY_G);
             assert_key_target(&mut display, &mut state, &mut clients, Some(2));
+        }
+
+        #[test]
+        fn split_hidden_requests_do_not_displace_the_visible_second_window() {
+            // 两格均有窗口时打开第三个窗口，再显式请求一个不可见槽位。
+            let (mut display, mut state) = server();
+            alt(&mut state, XKB_KEY_S);
+            let mut clients = Vec::new();
+            for i in 0..3 {
+                let mut client = TestClient::connect(&mut display, &mut state);
+                client
+                    .events
+                    .seat
+                    .as_ref()
+                    .unwrap()
+                    .get_keyboard(&client.queue.handle(), ());
+                client.open_window();
+                client.pump(&mut display, &mut state);
+                clients.push(client);
+                assert_key_target(&mut display, &mut state, &mut clients, Some(i.min(1)));
+            }
+            alt(&mut state, XKB_KEY_3);
+            assert_key_target(&mut display, &mut state, &mut clients, Some(1));
+            // 四宫格允许显式切入第 3 格，不能把可用的导航也拦住。
+            alt(&mut state, XKB_KEY_G);
+            alt(&mut state, XKB_KEY_3);
+            assert_key_target(&mut display, &mut state, &mut clients, Some(2));
+        }
+
+        #[test]
+        fn stationary_pointer_follows_layout_before_next_click() {
+            // 指针落在左下角。分屏后不移动，下一次按键不能投递到已隐藏的第 3 格。
+            let (mut display, mut state) = server();
+            alt(&mut state, XKB_KEY_G);
+            let mut clients = Vec::new();
+            for _ in 0..4 {
+                let mut client = TestClient::connect(&mut display, &mut state);
+                client
+                    .events
+                    .seat
+                    .as_ref()
+                    .unwrap()
+                    .get_pointer(&client.queue.handle(), ());
+                client.open_window();
+                client.pump(&mut display, &mut state);
+                clients.push(client);
+            }
+            state.pointer_location = (180.0, 450.0).into();
+            state.sync_pointer_focus();
+            let pointer = state.seat.get_pointer().unwrap();
+            assert_eq!(
+                pointer.current_focus().unwrap().client().unwrap().id(),
+                clients[2].server_id
+            );
+            alt(&mut state, XKB_KEY_S);
+            for button_state in [ButtonState::Pressed, ButtonState::Released] {
+                pointer.button(
+                    &mut state,
+                    &ButtonEvent {
+                        button: 0x110,
+                        state: button_state,
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time: 1,
+                    },
+                );
+                pointer.frame(&mut state);
+            }
+            let observed: Vec<_> = clients
+                .iter_mut()
+                .map(|c| {
+                    c.pump(&mut display, &mut state);
+                    c.events.pointer_presses
+                })
+                .collect();
+            assert_eq!(observed, [1, 0, 0, 0]);
         }
 
         #[test]
@@ -3209,14 +3344,6 @@ mod linux_nested {
             assert!(rect.loc.x + rect.size.w <= output.width as i32);
             assert!(rect.loc.y + rect.size.h <= output.height as i32);
             assert!(overlay_rectangle(OverlayRect::new(10.0, 10.0, 0.4, 0.4), output).is_none());
-        }
-
-        #[test]
-        fn render_error_marks_main_loop_for_quit() {
-            assert!(render_error_requires_quit(&Err::<(), _>(
-                "renderer failure"
-            )));
-            assert!(!render_error_requires_quit(&Ok::<(), &str>(())));
         }
 
         #[test]

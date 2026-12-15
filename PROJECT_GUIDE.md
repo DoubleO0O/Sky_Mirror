@@ -7,7 +7,7 @@
 
 ## 1. 项目定位
 
-Sky Mirror 是使用 Rust 与 Smithay 构建的 Linux Wayland 合成器／窗口管理器项目。它尝试用 X、Y、Z 三轴组织窗口：workspace 表达工作空间，固定 slot 表达平面位置，stack 表达同一位置中的深度。当前代码已经形成较完整的纯数据窗口状态机，并建立了一条受 feature 控制的 Linux nested runtime 证明路径，但还不是可见、可日常使用或可替代桌面会话的合成器。
+Sky Mirror 是使用 Rust 与 Smithay 构建的 Linux Wayland 合成器／窗口管理器项目。workspace 表达工作空间，固定 slot 表达平面位置，stack 表达同一位置中的深度。纯数据 Core 由多个入口复用。默认示例、有限批次的协议验证和可交互的 `sky_mirror_nested` 各有独立的运行边界。
 
 当前仓库只有一个 binary package，版本 0.1.0，使用 Rust 2024 edition。项目目前面向继续开发和验证，而非最终用户发布：没有稳定安装包、配置格式、桌面会话文件、用户手册或兼容性承诺。
 
@@ -26,6 +26,14 @@ Sky Mirror 是使用 Rust 与 Smithay 构建的 Linux Wayland 合成器／窗口
 MockRenderer、DummyRenderer、InputSimulator、source guard、回调计数、报告字段、编译通过、单元测试绿色和 CI 绿色都不能称为 production compositor 能力。
 
 ## 3. 当前真实能力
+
+### 交互式 Nested 入口
+
+在已运行的 Linux 图形会话中执行 `cargo run --locked --features smithay-linux --bin sky_mirror_nested`。按 [RUN_NESTED.md](RUN_NESTED.md) 将测试客户端连接到启动时打印的专用 Wayland socket。关闭宿主窗口会尝试保存布局，宿主断连、事件分发和保存失败会向调用方报告非零退出状态。
+
+WSLg 和 Arch 虚拟机的受控验证覆盖了多个独立终端、窗口高亮和键盘实际接收者。分屏只显示前两格。新焦点可见时使用它，否则保留仍可见的旧目标，再按布局顺序回退。没有可见窗口时撤销键盘焦点。切换布局也会重新命中静止指针。可用 `cargo test --locked --features smithay-linux --bin sky_mirror_nested linux_nested::protocol_tests` 复核协议分发。截图与真实客户端收键仍需在图形会话里同时确认。
+
+该入口使用 Winit 宿主窗口、GLES 和独立的 Wayland 监听器。输入、连接与客户端请求可以唤醒事件循环。动画以 60 Hz 为目标，帧回调在成功提交后发送。下文的 R2、有限批次驱动和默认 main 的限制各自适用于对应入口。上述证据属于 controlled proof，未覆盖物理显卡、屏幕实际呈现时刻或长时间桌面可靠性。
 
 ### 3.1 已成立的代码能力
 
@@ -52,11 +60,11 @@ MockRenderer、DummyRenderer、InputSimulator、source guard、回调计数、�
 ### 3.3 尚未实现
 
 - main 启动 production nested session。
-- 可持续运行且具有明确停止机制的 nested session 驱动、long-running loop（`long_running_loop_available` 仍为 false）、持续渲染与输入接入。
+- 有限批次 orchestrator 与默认 main 的持续渲染和输入接入（其 `long_running_loop_available` 仍为 false）。
 - production external XDG 的长时 create／map／unmap／destroy／disconnect 到 adapter、ledger、Core 的完整产品闭环（当前只有 bounded tracer 的 create/configure/admit/unmap 与独立真实 disconnect callback proof）。
 - 长时 owned WlBuffer 替换／release、surface-tree 合成、任意尺寸与变换、精确 per-surface damage tracking、持续帧调度及 production main 中的可见输出；当前 R2 只覆盖单个受控 SHM 首帧，成功 source buffer 保留到 output owner drop。
-- 真实 keyboard、pointer、touch 输入。
-- DRM／KMS、GBM、dmabuf、Vulkan／WGPU、libinput、udev、seat、login/session、多输出与 XWayland；EGL／GLES 仅用于 R2 nested Winit controlled target，未接入 DRM 或默认 main。
+- 触摸输入及跨设备的完整输入兼容性。
+- DRM／KMS、GBM、dmabuf、Vulkan／WGPU、libinput、udev、独立登录、多输出与 XWayland。R2 和交互式 Nested 使用 EGL／GLES。
 - 可承诺的 session schema、原子保存与崩溃恢复。
 - 最终用户配置、安装、启动、安全退出和故障排查体验。
 
@@ -148,7 +156,7 @@ CI 位于 .github/workflows/ci.yml，在 ubuntu-latest 安装 stable Rust 与 li
 
 ## 9. 当前阶段与风险
 
-最近完成能力阶段是 Phase 56Q 的 narrow production tracer；它建立在 Phase 56P 之上，但不等于 long-running compositor。当前状态以实时 Git、源码及与声明相匹配的新鲜验证为准。
+Phase 56Q 描述的是有限批次路径。交互式 Nested 的实际进展见第 3 节，当前状态以实时 Git、源码及与声明相匹配的新鲜验证为准。
 
 主要风险按优先级为：
 
