@@ -4,11 +4,9 @@ use crate::core::{
     window::WindowKind,
 };
 
-use super::{
-    surface_xdg_admission::{
-        AdapterSurfaceId, AdapterToplevelId, SurfaceAdmissionIntent, SurfaceXdgAdmissionError,
-        SurfaceXdgAdmissionLedger, SurfaceXdgAdmissionReport, XdgToplevelAdmissionIntent,
-    },
+use super::surface_xdg_admission::{
+    AdapterSurfaceId, AdapterToplevelId, SurfaceAdmissionIntent, SurfaceXdgAdmissionError,
+    SurfaceXdgAdmissionLedger, SurfaceXdgAdmissionReport, XdgToplevelAdmissionIntent,
 };
 
 /// Adapter-ledger admission ownership proof 的结构化 blocker。
