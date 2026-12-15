@@ -88,11 +88,12 @@ cmp "$out/SHA256SUMS" "$sandbox/repeat/SHA256SUMS"
   reject sha256sum --check --strict SHA256SUMS
 )
 # 在 Linux 上单独验证 Git 记录的执行位与归档结果，不能用生成后的 chmod 掩盖问题。
-chmod -x packaging/arch/build.sh
+# 使用明确的模式。省略 a 的 +/-x 受调用者的 umask 影响，可能残留组执行权限。
+chmod 0644 packaging/arch/build.sh
 git add packaging/arch/build.sh
 git -c user.name=Test -c user.email=test@example.invalid commit -qm bad-mode
 reject "${prepare[@]}" "$(git rev-parse HEAD)" "$sandbox/bad-mode"
-chmod +x packaging/arch/build.sh
+chmod 0755 packaging/arch/build.sh
 printf 'fn main() {}\r\n' >src/bin/sky_mirror_nested.rs
 git add packaging/arch/build.sh src
 git -c user.name=Test -c user.email=test@example.invalid commit -qm bad-newline
