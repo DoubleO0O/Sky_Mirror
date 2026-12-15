@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Sky Mirror
+Comment=Start the Sky Mirror Wayland session
+Comment[zh_CN]=启动 Sky Mirror Wayland 会话
+Exec=/usr/bin/sky-mirror --session
+TryExec=/usr/bin/sky-mirror
+Type=Application
+DesktopNames=SkyMirror;
