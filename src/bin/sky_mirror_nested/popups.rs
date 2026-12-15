@@ -41,8 +41,18 @@ impl NestedCompositor {
         self.popups.active.as_ref()?.1.current_grab()
     }
 
+    /// 打开或收起会话面板都使之前转发的输入序号失效。
+    #[cfg(feature = "smithay-session")]
+    pub(super) fn forget_popup_press(&mut self) {
+        self.popups.press = None;
+    }
+
     /// GTK 可在按钮释放后才发出 grab，请求中仍携带按下时的 serial。
     pub(super) fn remember_press(&mut self, serial: Serial, target: Option<WlSurface>) {
+        #[cfg(feature = "smithay-session")]
+        if self.desktop.is_some() && self.help_visible {
+            return;
+        }
         self.popups.press = target.and_then(|surface| {
             let id = self
                 .surface_to_window
@@ -316,6 +326,12 @@ impl NestedCompositor {
     /// Smithay 的树迭代器已累计嵌套偏移，并按子菜单在前的顺序返回。
     /// 绘制与命中共享同一原点，减去客户端阴影造成的 window_geometry 偏移。
     fn popup_surfaces(&self) -> Vec<(WlSurface, Origin)> {
+        // 非抓取弹窗可以与帮助共存。面板在前时统一暂停绘制、命中和帧回调，
+        // 收起后仅恢复仍然存活且父窗口可见的弹窗。
+        #[cfg(feature = "smithay-session")]
+        if self.desktop.is_some() && self.help_visible {
+            return Vec::new();
+        }
         if self.xdg_shell_state.popup_surfaces().is_empty() {
             return Vec::new();
         }

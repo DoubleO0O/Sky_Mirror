@@ -186,6 +186,8 @@ impl NestedCompositor {
         if let Some(desktop) = &mut self.desktop {
             desktop.cancel_press();
             self.help_visible = visible;
+            // 面板切换截断之前的点击授权，不能在收起后凭旧序号弹出菜单。
+            self.forget_popup_press();
             self.needs_redraw = true;
             self.sync_pointer_focus();
         }
@@ -256,7 +258,7 @@ impl NestedCompositor {
             || !self.forwarded_buttons.is_empty()
             || self.popup_owner().is_some()
             || self.seat.get_pointer().is_some_and(|p| p.is_grabbed())
-            || (!self.help_visible && self.popup_under(pos).is_some())
+            || self.popup_under(pos).is_some()
         {
             return None;
         }

@@ -2338,10 +2338,6 @@ mod linux_nested {
         }
 
         fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
-            #[cfg(feature = "smithay-session")]
-            if self.desktop.is_some() && self.help_visible {
-                self.set_direct_help(false);
-            }
             self.track_popup(surface, positioner);
         }
 

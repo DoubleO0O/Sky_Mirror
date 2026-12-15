@@ -2,6 +2,101 @@
 use super::*;
 use crate::direct::Offscreen;
 
+/// 真正绘制一张未抓取的弹窗，覆盖面板按钮。帮助期间不可命中或提前交付回调。
+#[test]
+fn direct_help_hides_ungrabbed_popups_until_the_panel_closes()
+-> Result<(), Box<dyn std::error::Error>> {
+    Offscreen::test_with_software_egl(|| {
+        let (mut display, mut state) = server();
+        state.desktop = Some(desktop::Desktop::default());
+        let size = (800, 600).into();
+        let mut output = Offscreen::new(size)?;
+        let mut client = TestClient::connect(&mut display, &mut state);
+        let qh = client.queue.handle();
+        let (root, parent) = client.xdg_surface();
+        let _top = parent.get_toplevel(&qh, ());
+        root.commit();
+        client.pump(&mut display, &mut state);
+        client.attach_shm(&root, 784, 540);
+        client.pump(&mut display, &mut state);
+        output.draw(|r, t| state.paint_scene(r, t, size))?;
+        let pos = client
+            .events
+            .shell
+            .as_ref()
+            .unwrap()
+            .create_positioner(&qh, ());
+        pos.set_size(80, 50);
+        pos.set_anchor_rect(210, 200, 20, 20);
+        pos.set_anchor(xdg_positioner::Anchor::BottomRight);
+        pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+        let (menu, shell) = client.xdg_surface();
+        let _popup = shell.get_popup(Some(&parent), &pos, &qh, ());
+        menu.commit();
+        client.pump(&mut display, &mut state);
+        menu.frame(&qh, 77);
+        client.attach_shm(&menu, 80, 50);
+        client.pump(&mut display, &mut state);
+        let point = (245., 287.).into();
+        assert!(state.popup_owner().is_none() && state.popup_under(point).is_some());
+        alt(&mut state, XKB_KEY_SLASH);
+        assert!(state.help_visible);
+        assert!(
+            state.popup_under(point).is_none(),
+            "帮助面板与未抓取弹窗重叠"
+        );
+        let mut batch = FrameBatch::default();
+        for shown in [false, true] {
+            if shown {
+                alt(&mut state, XKB_KEY_SLASH);
+            }
+            output.draw(|r, t| state.paint_scene(r, t, size))?;
+            state.collect_frame_callbacks(&mut batch);
+            batch.presented(state.start_time.elapsed());
+            client.pump(&mut display, &mut state);
+            assert_eq!(state.popup_under(point).is_some(), shown);
+            assert_eq!(client.events.frames.contains(&77), shown);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn direct_help_rejects_a_delayed_popup_grab_using_an_earlier_press() {
+    // 客户端先创建角色，用户打开帮助后才提交原始按键对应的 grab。
+    let (mut display, mut state) = server();
+    state.desktop = Some(desktop::Desktop::default());
+    let mut client = TestClient::connect(&mut display, &mut state);
+    let qh = client.queue.handle();
+    let (root, parent) = client.xdg_surface();
+    let _top = parent.get_toplevel(&qh, ());
+    root.commit();
+    client.pump(&mut display, &mut state);
+    client.attach_buffer(&root);
+    client.pump_accepted_image(&mut display, &mut state);
+    let keyboard = state.seat.get_keyboard().unwrap();
+    let serial = SERIAL_COUNTER.next_serial();
+    state.remember_press(serial, keyboard.current_focus());
+    let pos = client
+        .events
+        .shell
+        .as_ref()
+        .unwrap()
+        .create_positioner(&qh, ());
+    pos.set_size(70, 40);
+    pos.set_anchor_rect(2, 3, 12, 12);
+    let (_menu, shell) = client.xdg_surface();
+    let popup = shell.get_popup(Some(&parent), &pos, &qh, ());
+    client.pump(&mut display, &mut state);
+    alt(&mut state, XKB_KEY_SLASH);
+    popup.grab(client.events.seat.as_ref().unwrap(), serial.into());
+    client.pump(&mut display, &mut state);
+    assert_eq!(client.events.popup_done, 1);
+    assert!(state.help_visible && state.popup_owner().is_none());
+    assert!(!keyboard.is_grabbed());
+    assert!(!state.seat.get_pointer().unwrap().is_grabbed());
+}
+
 #[test]
 fn dragging_between_two_buttons_for_the_same_action_cannot_launch_a_client() {
     let (mut display, mut state) = server();
