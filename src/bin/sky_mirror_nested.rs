@@ -41,6 +41,7 @@ mod linux_nested {
     mod popups;
     #[cfg(feature = "smithay-session")]
     mod session;
+    mod view;
     use std::{
         collections::{HashMap, HashSet},
         ffi::OsStr,
@@ -492,6 +493,7 @@ mod linux_nested {
         launch_slot: Option<u8>,
         pending_buffer: Option<WlBuffer>,
         texture: Option<GlesTexture>,
+        view: Option<view::SurfaceView>,
         last_buffer_error: Option<String>,
         pending_callbacks: Vec<WlCallback>,
         last_configured_size: Option<(i32, i32)>,
@@ -894,20 +896,26 @@ mod linux_nested {
 
         fn sync_pointer_focus(&mut self) {
             self.cancel_hidden_click();
+            self.send_pointer_motion(0);
+        }
+
+        fn send_pointer_motion(&mut self, time: u32) {
             let location = self.pointer_location;
+            let offset = self.click_offset(location);
             let under = self
                 .host_focused
                 .then(|| self.surface_under(location))
-                .flatten();
+                .flatten()
+                .map(|(surface, origin)| (surface, origin + offset));
             if let Some(pointer) = self.seat.get_pointer() {
                 let serial = SERIAL_COUNTER.next_serial();
                 pointer.motion(
                     self,
                     under,
                     &MotionEvent {
-                        location,
+                        location: location + offset,
                         serial,
-                        time: 0,
+                        time,
                     },
                 );
                 pointer.frame(self);
@@ -1168,15 +1176,20 @@ mod linux_nested {
         fn discard_destroyed_pending_buffer(&mut self, destroyed: &WlBuffer) {
             let destroyed_id = destroyed.id();
             let mut discarded = false;
+            let mut moved = false;
             for managed in self.windows.values_mut() {
                 let pending_id = managed.pending_buffer.as_ref().map(|pending| pending.id());
                 if destroyed_buffer_matches_pending_id(pending_id.as_ref(), &destroyed_id) {
                     managed.pending_buffer = None;
+                    moved |= managed.update_view();
                     discarded = true;
                 }
             }
             if discarded {
                 self.needs_redraw = true;
+            }
+            if moved {
+                self.sync_pointer_focus();
             }
         }
 
@@ -1503,6 +1516,9 @@ mod linux_nested {
                             } else if !self.forwarded_buttons.remove(&event.button_code()) {
                                 return;
                             }
+                            let end_click = event.state() == ButtonState::Released
+                                && pointer.with_grab(|_, grab| grab.is::<ClickGrab<Self>>())
+                                    == Some(true);
                             pointer.button(
                                 self,
                                 &ButtonEvent {
@@ -1513,6 +1529,10 @@ mod linux_nested {
                                 },
                             );
                             pointer.frame(self);
+                            if end_click && !pointer.is_grabbed() {
+                                // 隐式抓取结束，恢复真实输出坐标和当前光标下的目标。
+                                self.send_pointer_motion(event.time_msec());
+                            }
                         }
                     }
                 }
@@ -1576,19 +1596,7 @@ mod linux_nested {
                 self.update_divider_drag();
                 return;
             }
-            if let Some(pointer) = self.seat.get_pointer() {
-                let under = self.surface_under(location);
-                pointer.motion(
-                    self,
-                    under,
-                    &MotionEvent {
-                        location,
-                        serial: SERIAL_COUNTER.next_serial(),
-                        time,
-                    },
-                );
-                pointer.frame(self);
-            }
+            self.send_pointer_motion(time);
         }
 
         /// 当前工作区是否处于 Split 布局。
@@ -1654,10 +1662,12 @@ mod linux_nested {
             }
             for (_slot, win_id, rect) in self.current_placements().into_iter().rev() {
                 if pointer_point_in_rect(pos, rect) {
-                    if let Some(managed) = self.windows.get(&win_id) {
+                    if let Some(managed) = self.windows.get(&win_id)
+                        && let Some(view) = managed.view
+                    {
                         return Some((
                             managed.toplevel.wl_surface().clone(),
-                            (rect.x as f64, rect.y as f64).into(),
+                            view.origin(pos, rect),
                         ));
                     }
                 }
@@ -1667,6 +1677,7 @@ mod linux_nested {
 
         /// 将所有待导入的 SHM buffer 导入为 GLES texture 并立即释放 `wl_buffer`。
         fn import_pending_buffers(&mut self, renderer: &mut GlesRenderer) {
+            let mut moved = false;
             for managed in self.windows.values_mut() {
                 let Some(buffer) = managed.pending_buffer.take() else {
                     continue;
@@ -1687,6 +1698,7 @@ mod linux_nested {
                     }
                     Err(err) => {
                         // 单个坏 buffer 只丢弃该帧并保留错误证据，不能终止 compositor。
+                        moved |= managed.update_view();
                         retain_buffer_import_error(
                             &mut managed.last_buffer_error,
                             managed.window_id,
@@ -1694,6 +1706,9 @@ mod linux_nested {
                         );
                     }
                 }
+            }
+            if moved {
+                self.sync_pointer_focus();
             }
         }
 
@@ -1780,7 +1795,8 @@ mod linux_nested {
 
                     for card in cards {
                         if let Some(managed) = self.windows.get(&card.window_id) {
-                            if let Some(tex) = managed.texture.clone() {
+                            if let (Some(tex), Some(view)) = (managed.texture.clone(), managed.view)
+                            {
                                 let scaled_w = (card.rect.width * card.scale).max(1.0);
                                 let scaled_h = (card.rect.height * card.scale).max(1.0);
                                 let draw_x = card.rect.x
@@ -1790,19 +1806,18 @@ mod linux_nested {
                                     + (card.rect.height - scaled_h) * 0.5
                                     + card.offset_y;
 
+                                let dst =
+                                    Size::from((scaled_w.round() as i32, scaled_h.round() as i32));
                                 let elem = TextureRenderElement::from_static_texture(
                                     Id::new(),
                                     renderer.context_id(),
                                     (draw_x as f64, draw_y as f64),
                                     tex,
-                                    1,
-                                    Transform::Normal,
+                                    view.scale,
+                                    view.transform,
                                     Some(card.opacity.clamp(0.0, 1.0)),
-                                    None,
-                                    Some(Size::from((
-                                        scaled_w.round() as i32,
-                                        scaled_h.round() as i32,
-                                    ))),
+                                    Some(view.element_src(dst)),
+                                    Some(dst),
                                     None,
                                     Kind::Unspecified,
                                 );
@@ -2046,6 +2061,7 @@ mod linux_nested {
                     .extend(current.frame_callbacks.drain(..));
             });
 
+            let view_changed = managed.update_view();
             if !was_mapped && managed.mapped {
                 let requested = managed.launch_slot.take();
                 self.map_window(win_id, requested);
@@ -2063,6 +2079,8 @@ mod linux_nested {
                     state.states.unset(xdg_toplevel::State::Activated);
                 });
                 managed.toplevel.send_configure();
+            } else if managed.mapped && view_changed {
+                self.sync_pointer_focus();
             }
             self.needs_redraw = true;
         }
@@ -2118,6 +2136,7 @@ mod linux_nested {
                     launch_slot: target_slot,
                     pending_buffer: None,
                     texture: None,
+                    view: None,
                     last_buffer_error: None,
                     pending_callbacks: Vec::new(),
                     last_configured_size: None,
@@ -2718,6 +2737,7 @@ mod linux_nested {
             enter_serial: Option<u32>,
             pressed: Vec<u32>,
             pointer_presses: usize,
+            pointer_position: Option<(f64, f64)>,
             activated: bool,
             sizes: Vec<(i32, i32)>,
             closes: usize,
@@ -2752,12 +2772,25 @@ mod linux_nested {
                 _: &Connection,
                 _: &QueueHandle<Self>,
             ) {
-                if let wl_pointer::Event::Button {
-                    state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed),
-                    ..
-                } = event
-                {
-                    state.pointer_presses += 1;
+                match event {
+                    wl_pointer::Event::Enter {
+                        surface_x,
+                        surface_y,
+                        ..
+                    }
+                    | wl_pointer::Event::Motion {
+                        surface_x,
+                        surface_y,
+                        ..
+                    } => {
+                        state.pointer_position = Some((surface_x, surface_y));
+                    }
+                    wl_pointer::Event::Leave { .. } => state.pointer_position = None,
+                    wl_pointer::Event::Button {
+                        state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed),
+                        ..
+                    } => state.pointer_presses += 1,
+                    _ => {}
                 }
             }
         }
@@ -2778,7 +2811,10 @@ mod linux_nested {
                 } = event
                 {
                     match interface.as_str() {
-                        "wl_compositor" => state.compositor = Some(registry.bind(name, 1, qh, ())),
+                        // wl_surface 的 transform 和 scale 请求分别从 v2 与 v3 起可用。
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(3), qh, ()))
+                        }
                         "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
                         "xdg_wm_base" => {
                             state.shell = Some(registry.bind(name, version.min(3), qh, ()))
@@ -3019,18 +3055,23 @@ mod linux_nested {
 
             /// 只在收到初始 configure 后提交真实的共享内存 buffer。匿名文件随连接回收。
             fn attach_buffer(&self, surface: &wl_surface::WlSurface) {
+                self.attach_shm(surface, 1, 1);
+            }
+
+            fn attach_shm(&self, surface: &wl_surface::WlSurface, w: i32, h: i32) {
                 use smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
                 let fd = memfd_create(c"sky-mirror-pixel", MemfdFlags::CLOEXEC).unwrap();
                 let file = std::fs::File::from(fd);
-                file.set_len(4).unwrap();
+                let bytes = w * h * 4;
+                file.set_len(bytes as u64).unwrap();
                 let qh = self.queue.handle();
-                let pool = self
-                    .events
-                    .shm
-                    .as_ref()
-                    .unwrap()
-                    .create_pool(file.as_fd(), 4, &qh, ());
-                let buffer = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Xrgb8888, &qh, ());
+                let pool =
+                    self.events
+                        .shm
+                        .as_ref()
+                        .unwrap()
+                        .create_pool(file.as_fd(), bytes, &qh, ());
+                let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Xrgb8888, &qh, ());
                 pool.destroy();
                 surface.attach(Some(&buffer), 0, 0);
                 surface.commit();
@@ -3559,6 +3600,65 @@ mod linux_nested {
             alt(&mut state, XKB_KEY_G);
             alt(&mut state, XKB_KEY_3);
             assert_key_target(&mut display, &mut state, &mut clients, Some(2));
+        }
+
+        #[test]
+        fn committed_window_geometry_maps_hover_drag_and_stationary_pointer() {
+            // 准备带阴影的真实 SHM 顶层，源与槽位不同大，暴露只平移、不缩放的错误。
+            let (mut display, mut state) = server();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            client.events.seat.as_ref().unwrap().get_pointer(&qh, ());
+            let (surface, xdg) = client.xdg_surface();
+            let _window = xdg.get_toplevel(&qh, ());
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            xdg.set_window_geometry(18, 16, 320, 200);
+            client.attach_shm(&surface, 356, 236);
+            client.pump(&mut display, &mut state);
+            let rect = state.current_placements()[0].2;
+            let point = |x: f64, y: f64| {
+                Point::from((
+                    rect.x as f64 + x * rect.width as f64,
+                    rect.y as f64 + y * rect.height as f64,
+                ))
+            };
+            let pointer = state.seat.get_pointer().unwrap();
+            let click = |state: &mut NestedCompositor, value| {
+                pointer.button(
+                    state,
+                    &ButtonEvent {
+                        button: BTN_LEFT,
+                        state: value,
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time: 1,
+                    },
+                );
+                pointer.frame(state);
+            };
+
+            // 客户端收到的是 surface 局部坐标。隐式抓取不得把缩放退回成 1:1。
+            state.move_pointer(point(0.25, 0.25), 1);
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.pointer_position, Some((98., 66.)));
+            click(&mut state, ButtonState::Pressed);
+            state.move_pointer(point(0.75, 0.75), 2);
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.pointer_position, Some((258., 166.)));
+            click(&mut state, ButtonState::Released);
+
+            // 指针不动，只提交窗口几何。新旧 origin 与 size 都必须参与下一次命中。
+            xdg.set_window_geometry(12, 10, 300, 180);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.pointer_position, Some((237., 145.)));
+            // scale 与 transform 在同一份提交生效，缺省取变换后完整逻辑边界与几何的交集。
+            surface.set_buffer_scale(2);
+            surface.set_buffer_transform(wayland_client::protocol::wl_output::Transform::_90);
+            xdg.set_window_geometry(8, 10, 108, 160);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.pointer_position, Some((89., 130.)));
         }
 
         #[test]

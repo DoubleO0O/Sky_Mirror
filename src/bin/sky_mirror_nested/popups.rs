@@ -14,10 +14,7 @@ use smithay::{
         utils::under_from_surface_tree,
     },
     input::pointer::{ClickGrab, Focus},
-    wayland::{
-        compositor::{TraversalAction, get_parent, with_surface_tree_downward},
-        shell::xdg::SurfaceCachedState,
-    },
+    wayland::compositor::{TraversalAction, get_parent, with_surface_tree_downward},
 };
 
 type Origin = Point<i32, Logical>;
@@ -76,7 +73,7 @@ impl NestedCompositor {
         else {
             return;
         };
-        let parent = window_origin(&root, rect) + get_popup_toplevel_coords(&kind);
+        let parent = window_origin(rect) + get_popup_toplevel_coords(&kind);
         let bounds = Rectangle::new(
             (-parent.x, -parent.y).into(),
             (
@@ -280,7 +277,7 @@ impl NestedCompositor {
                 continue;
             };
             let root = managed.toplevel.wl_surface();
-            let origin = window_origin(root, rect);
+            let origin = window_origin(rect);
             for (kind, offset) in PopupManager::popups_for_surface(root) {
                 visible.push((
                     kind.wl_surface().clone(),
@@ -379,13 +376,7 @@ impl NestedCompositor {
     }
 }
 
-fn window_origin(root: &WlSurface, rect: Rect) -> Origin {
-    with_states(root, |states| {
-        let geometry = states
-            .cached_state
-            .get::<SurfaceCachedState>()
-            .current()
-            .geometry;
-        Point::from((rect.x, rect.y)) + geometry.unwrap_or_default().loc
-    })
+/// 布局原点已经是裁去顶层阴影的客户区原点，弹窗不能再累加一次顶层偏移。
+fn window_origin(rect: Rect) -> Origin {
+    Point::from((rect.x, rect.y))
 }

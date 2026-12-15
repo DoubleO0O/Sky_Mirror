@@ -115,7 +115,9 @@ impl Desktop {
                 1,
                 Transform::Normal,
                 None,
-                None,
+                Some(Rectangle::from_size(
+                    (f64::from(Launcher::WIDTH), f64::from(Launcher::HEIGHT)).into(),
+                )),
                 Some((rect.size.w, rect.size.h).into()),
                 None,
                 Kind::Unspecified,
