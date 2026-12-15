@@ -2119,8 +2119,12 @@ mod linux_nested {
                 });
                 managed.toplevel.send_configure();
             }
-            self.sync_window_view(win_id, previous);
-            self.needs_redraw = true;
+            // 初始空提交只需发送 configure，主循环会在判断重绘前 flush。
+            // 已映射角色的帧回调与取消映射仍要唤醒绘制，不能清掉其它来源的请求。
+            if was_mapped || managed.mapped {
+                self.sync_window_view(win_id, previous);
+                self.needs_redraw = true;
+            }
         }
     }
 
@@ -3479,6 +3483,62 @@ mod linux_nested {
             surface.commit();
             client.pump(&mut display, &mut state);
             assert_eq!(state.core.compositor.focus.window, Some(id));
+        }
+
+        #[test]
+        fn empty_role_commits_configure_without_scheduling_a_frame() {
+            // 清掉启动时的首帧请求。未映射角色没有像素，仍须及时响应 XDG 握手。
+            let (mut display, mut state) = server();
+            let mut clock = SceneClock::new();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            let (surface, xdg) = client.xdg_surface();
+            let _role = xdg.get_toplevel(&qh, ());
+            state.needs_redraw = false;
+            surface.frame(&qh, 63);
+            for _ in 0..3 {
+                surface.commit();
+                client.pump(&mut display, &mut state);
+                assert_eq!(client.events.configures, 1);
+                assert!(
+                    !clock.prepare(&mut state, true).unwrap(),
+                    "无图角色重复要求整帧绘制"
+                );
+                assert!(client.events.frames.is_empty());
+            }
+
+            // 其它事件已经请求的帧不能被清除，首次提交像素仍要调度并保留等待中的回调。
+            state.needs_redraw = true;
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert!(state.needs_redraw);
+            state.needs_redraw = false;
+            client.attach_buffer(&surface);
+            client.pump_accepted_image(&mut display, &mut state);
+            assert!(clock.prepare(&mut state, true).unwrap());
+            let mut batch = FrameBatch::default();
+            state.collect_frame_callbacks(&mut batch);
+            batch.presented(state.start_time.elapsed());
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.frames, [63]);
+
+            // 已有图像的 frame-only 提交、取消映射都必须让显示后端工作。
+            state.needs_redraw = false;
+            surface.frame(&qh, 64);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert!(state.needs_redraw);
+            state.needs_redraw = false;
+            surface.attach(None, 0, 0);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert!(state.needs_redraw);
+            state.needs_redraw = false;
+            let count = client.events.configures;
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.configures, count + 1);
+            assert!(!state.needs_redraw);
         }
 
         #[test]
