@@ -11,10 +11,13 @@ use smithay::{
     desktop::{
         PopupGrab, PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab,
         PopupUngrabStrategy, WindowSurfaceType, find_popup_root_surface, get_popup_toplevel_coords,
-        utils::{send_frames_surface_tree, under_from_surface_tree},
+        utils::under_from_surface_tree,
     },
     input::pointer::{ClickGrab, Focus},
-    wayland::{compositor::get_parent, shell::xdg::SurfaceCachedState},
+    wayland::{
+        compositor::{TraversalAction, get_parent, with_surface_tree_downward},
+        shell::xdg::SurfaceCachedState,
+    },
 };
 
 type Origin = Point<i32, Logical>;
@@ -349,20 +352,27 @@ impl NestedCompositor {
         elements
     }
 
-    /// 只在这一帧实际提交后通知参加绘制的弹窗。
-    pub(super) fn send_popup_frames(&mut self) {
+    /// 弹窗和子表面只取参加本次合成的回调，与顶层窗口共用同一次提交与完成通知。
+    pub(super) fn collect_popup_frames(&mut self, batch: &mut FrameBatch) {
         for surface in self.popups.drawn.drain(..) {
-            send_frames_surface_tree(
+            with_surface_tree_downward(
                 &surface,
-                &self.output,
-                self.start_time.elapsed(),
-                None,
-                |s, _| {
-                    self.popups
-                        .visible
-                        .contains(&Id::from_wayland_resource(s))
-                        .then(|| self.output.clone())
+                (),
+                |_, _, _| TraversalAction::DoChildren(()),
+                |s, states, _| {
+                    if self.popups.visible.contains(&Id::from_wayland_resource(s)) {
+                        batch.0.extend(
+                            states
+                                .cached_state
+                                .get::<SurfaceAttributes>()
+                                .current()
+                                .frame_callbacks
+                                .drain(..)
+                                .map(|cb| (None, cb)),
+                        );
+                    }
                 },
+                |_, _, _| true,
             );
         }
         self.popups.visible.clear();

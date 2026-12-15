@@ -484,7 +484,28 @@ mod linux_nested {
         _client_id: Option<WlClientId>,
     }
 
-    /// Sky Mirror Nested 合成器运行时状态。
+    /// 一次或多次等待重新提交的帧回调。仅在显示后端确认成功后交付。
+    /// 回调持有 Wayland 资源身份，晚来的 commit 不会改变已捕获的批次。
+    #[derive(Default)]
+    struct FrameBatch(Vec<(Option<WindowId>, WlCallback)>);
+
+    impl FrameBatch {
+        fn presented(&mut self, time: Duration) {
+            for (window, callback) in self.0.drain(..) {
+                if !callback.is_alive() {
+                    continue;
+                }
+                callback.done(time.as_millis() as u32);
+                if let Some(id) = window
+                    && smoke_evidence_enabled()
+                {
+                    println!("SKY_MIRROR_SMOKE_FRAME_CALLBACK_DONE_QUEUED window={id}");
+                }
+            }
+        }
+    }
+
+    /// Sky Mirror 合成器运行时状态。平台资源由对应显示后端独立持有。
     struct NestedCompositor {
         compositor_state: CompositorState,
         shm_state: ShmState,
@@ -1513,20 +1534,14 @@ mod linux_nested {
             }
         }
 
-        /// 发送所有已排队的 frame done 回调，驱动客户端持续刷新。
-        fn send_frame_callbacks(&mut self) {
-            self.send_popup_frames();
-            let elapsed_ms = self.start_time.elapsed().as_millis() as u32;
+        /// 只在提交成功的同步边界摘取回调。翻页事件到来后不能再读取最新 commit。
+        fn collect_frame_callbacks(&mut self, batch: &mut FrameBatch) {
+            self.collect_popup_frames(batch);
             for managed in self.windows.values_mut() {
-                for cb in managed.pending_callbacks.drain(..) {
-                    cb.done(elapsed_ms);
-                    if smoke_evidence_enabled() {
-                        println!(
-                            "SKY_MIRROR_SMOKE_FRAME_CALLBACK_DONE_QUEUED window={}",
-                            managed.window_id
-                        );
-                    }
-                }
+                let id = managed.window_id;
+                batch
+                    .0
+                    .extend(managed.pending_callbacks.drain(..).map(|cb| (Some(id), cb)));
             }
         }
 
@@ -1541,7 +1556,9 @@ mod linux_nested {
                 self.paint_scene(renderer, &mut target, size)?;
             }
             backend.submit(Some(&[Rectangle::from_size(size)]))?;
-            self.send_frame_callbacks();
+            let mut batch = FrameBatch::default();
+            self.collect_frame_callbacks(&mut batch);
+            batch.presented(self.start_time.elapsed());
             self.needs_redraw = false;
             Ok(())
         }
@@ -2405,7 +2422,7 @@ mod linux_nested {
             Connection, Dispatch, EventQueue, QueueHandle,
             backend::WaylandError,
             protocol::{
-                wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+                wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
                 wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface,
             },
         };
@@ -2436,6 +2453,20 @@ mod linux_nested {
             popup_done: usize,
             repositioned: Vec<u32>,
             configures: usize,
+            frames: Vec<u32>,
+        }
+
+        impl Dispatch<wl_callback::WlCallback, u32> for ClientEvents {
+            fn event(
+                state: &mut Self,
+                _: &wl_callback::WlCallback,
+                _: wl_callback::Event,
+                tag: &u32,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                state.frames.push(*tag);
+            }
         }
 
         impl Dispatch<wl_pointer::WlPointer, ()> for ClientEvents {
@@ -2912,6 +2943,71 @@ mod linux_nested {
                 [(12, 13, 20, 10), (8, 18, 30, 15)]
             );
             assert_eq!(client.events.configures, before + 2);
+        }
+
+        #[test]
+        fn presentation_completes_only_the_callbacks_captured_at_submission() {
+            // 在第一次提交到显示设备之后、翻页完成之前，客户端又提交了下一批回调。
+            let (mut display, mut state) = server();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            let (surface, xdg) = client.xdg_surface();
+            let _top = xdg.get_toplevel(&qh, ());
+            surface.frame(&qh, 1);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert!(client.events.frames.is_empty());
+            let mut batch = FrameBatch::default();
+            state.collect_frame_callbacks(&mut batch);
+            surface.frame(&qh, 2);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            batch.presented(state.start_time.elapsed());
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.frames, [1]);
+            state.collect_frame_callbacks(&mut batch);
+            batch.presented(state.start_time.elapsed());
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.frames, [1, 2]);
+        }
+
+        #[test]
+        fn paused_frames_wait_for_a_fresh_presentation_and_ignore_a_disconnected_client() {
+            // 暂停时不能假报已经翻页。保留待发批次，在恢复成功后合并交付。
+            let (mut display, mut state) = server();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            let (surface, xdg) = client.xdg_surface();
+            let _top = xdg.get_toplevel(&qh, ());
+            let mut batch = FrameBatch::default();
+            for tag in 1..=2 {
+                surface.frame(&qh, tag);
+                surface.commit();
+                client.pump(&mut display, &mut state);
+                state.collect_frame_callbacks(&mut batch);
+                assert!(client.events.frames.is_empty());
+            }
+            batch.presented(state.start_time.elapsed());
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.frames, [1, 2]);
+            surface.frame(&qh, 3);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            state.collect_frame_callbacks(&mut batch);
+            assert_eq!(batch.0.len(), 1);
+            // 主动断开 socket 后销毁客户端的全部协议资源，批次仍应可安全清空。
+            client
+                .conn
+                .as_fd()
+                .try_clone_to_owned()
+                .map(UnixStream::from)
+                .unwrap()
+                .shutdown(std::net::Shutdown::Both)
+                .unwrap();
+            display.dispatch_clients(&mut state).unwrap();
+            assert!(!batch.0[0].1.is_alive());
+            batch.presented(state.start_time.elapsed());
+            assert!(batch.0.is_empty());
         }
 
         #[test]
