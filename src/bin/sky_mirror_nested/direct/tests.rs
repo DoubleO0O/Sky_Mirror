@@ -4,10 +4,11 @@ use super::super::{
     Batch, DirectEvent, ExitKeyboards, PAUSE_GRACE, SeatStep, configure_device, retry_acquisition,
     supports_exit, wait_readable,
 };
-use super::{FLIP_TIMEOUT, FrameState, OutputTarget, copy_rows};
+use super::{FLIP_TIMEOUT, FrameState, OutputTarget, copy_rows, mode_millihz};
 use smithay::backend::libinput::LibinputSessionInterface;
 use smithay::reexports::{
     calloop::{EventLoop, channel},
+    drm::control::ModeFlags,
     input::Libinput,
     rustix::{
         event::{PollFd, PollFlags},
@@ -22,6 +23,36 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+
+#[test]
+fn kms_clock_keeps_fractional_refresh_and_scan_modifiers() {
+    // 1080p 时序基线分别为 60Hz 和约 59.94Hz，整数 Hz 字段不能区分两者。
+    let hz = |clock, flags, vscan| mode_millihz(clock, 2200, 1125, flags, vscan);
+    assert_eq!(hz(148_500, ModeFlags::empty(), 0), Some(60_000));
+    assert_eq!(hz(148_352, ModeFlags::empty(), 1), Some(59_940));
+    assert_eq!(hz(74_176, ModeFlags::INTERLACE, 1), Some(59_940));
+    assert_eq!(hz(148_500, ModeFlags::DBLSCAN, 1), Some(30_000));
+    assert_eq!(
+        hz(148_500, ModeFlags::INTERLACE | ModeFlags::DBLSCAN, 3),
+        Some(20_000)
+    );
+}
+
+#[test]
+fn missing_or_unrepresentable_kms_timings_are_unknown() {
+    // 缺失时序、零速率和不可表示的异常模式都不能伪造一个默认刷新率。
+    for (clock, htotal, vtotal) in [
+        (0, 2200, 1125),
+        (148_500, 0, 1125),
+        (148_500, 2200, 0),
+        (u32::MAX, 1, 1),
+    ] {
+        assert_eq!(
+            mode_millihz(clock, htotal, vtotal, ModeFlags::empty(), 1),
+            None
+        );
+    }
+}
 
 #[test]
 fn polling_leaves_seat_and_wayland_work_for_their_respective_owners() {

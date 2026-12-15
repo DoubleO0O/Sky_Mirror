@@ -467,24 +467,42 @@ impl DirectBackend {
         let active = ActiveSeat::open(&mut events, &session, &device, None)?
             .ok_or("首次接管前未获得稳定的登录 seat 授权")?;
         let target = active.output.target();
-        eprintln!(
-            "[Sky Mirror] seat={seat} DRM={} {}x{} XRGB8888",
-            device.display(),
-            target.size.w,
-            target.size.h
-        );
-        Ok(Self {
+        let backend = Self {
             active: Some(active),
             session,
             events,
             device,
             target,
-        })
+        };
+        backend.report_mode("初次申请");
+        Ok(backend)
     }
 
     /// 当前单输出的物理像素尺寸。恢复时要求原连接器仍支持该分辨率。
     pub(crate) fn size(&self) -> Size<i32, Physical> {
         self.target.size
+    }
+
+    /// 活动输出所选模式的标称 mHz。暂停、待确认撤权或没有可用时序时不提供推测值。
+    pub(crate) fn refresh_millihz(&self) -> Option<u32> {
+        let seat = self.active.as_ref()?;
+        if !self.session.is_active() || seat.keyboards.pause_deadline.is_some() {
+            return None;
+        }
+        seat.output.refresh_millihz()
+    }
+
+    fn report_mode(&self, state: &str) {
+        let refresh = self
+            .refresh_millihz()
+            .map_or_else(|| "unknown".to_owned(), |rate| rate.to_string());
+        eprintln!(
+            "[Sky Mirror] seat={} DRM={} {}x{} XRGB8888 refresh_mHz={refresh} ({state})",
+            self.session.seat(),
+            self.device.display(),
+            self.target.size.w,
+            self.target.size.h
+        );
     }
 
     /// 当前没有在途翻页且仍获授权时，主循环才需要为此输出绘制下一帧。
@@ -581,7 +599,7 @@ impl DirectBackend {
             )?
         {
             self.active = Some(seat);
-            eprintln!("[Sky Mirror] seat 已恢复，已重建输入与原连接器的扫描缓冲");
+            self.report_mode("seat 已恢复，已重建输入与原连接器的扫描缓冲");
             batch
                 .events
                 .extend([DirectEvent::Resume, DirectEvent::Redraw]);

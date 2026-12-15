@@ -20,7 +20,7 @@ use smithay::{
             self, Device as _, DriverCapability,
             buffer::{Buffer, DrmFourcc},
             control::{
-                Device as _, Event, Mode, ModeTypeFlags, PageFlipFlags, connector, crtc,
+                Device as _, Event, Mode, ModeFlags, ModeTypeFlags, PageFlipFlags, connector, crtc,
                 dumbbuffer::DumbBuffer, framebuffer,
             },
         },
@@ -189,6 +189,28 @@ impl Route {
 fn mode_size(mode: Mode) -> Size<i32, Physical> {
     let (w, h) = mode.size();
     (i32::from(w), i32::from(h)).into()
+}
+
+/// 像素时钟单位为 kHz，扫描总量包含消隐区。沿用 Smithay 的隔行、双扫与 vscan
+/// 语义，保留完整分数至最后一步再舍入至 mHz，不用取整后的 vrefresh 猜测。
+fn mode_millihz(
+    clock_khz: u32,
+    htotal: u16,
+    vtotal: u16,
+    flags: ModeFlags,
+    vscan: u16,
+) -> Option<u32> {
+    // u32 像素时钟和三个 u16 扫描量分别提升到 u64 后，相乘及最终舍入均不会溢出。
+    let mut clock = u64::from(clock_khz) * 1_000_000;
+    let mut pixels = u64::from(htotal) * u64::from(vtotal) * u64::from(vscan.max(1));
+    if flags.contains(ModeFlags::INTERLACE) {
+        clock *= 2;
+    }
+    if flags.contains(ModeFlags::DBLSCAN) {
+        pixels *= 2;
+    }
+    let refresh = (clock + pixels / 2).checked_div(pixels)?;
+    u32::try_from(refresh).ok().filter(|rate| *rate != 0)
 }
 
 /// 每块扫描缓冲只拥有一个 framebuffer。映射仅在复制期间存在，解除映射后才允许提交。
@@ -413,6 +435,18 @@ impl Output {
             connector: self.route.connector,
             size: mode_size(self.route.mode),
         }
+    }
+
+    /// 当前选择的 KMS 模式标称刷新率，不代表实际完成翻页或客户端绘制的速率。
+    pub(super) fn refresh_millihz(&self) -> Option<u32> {
+        let mode = self.route.mode;
+        mode_millihz(
+            mode.clock(),
+            mode.hsync().2,
+            mode.vsync().2,
+            mode.flags(),
+            mode.vscan(),
+        )
     }
 
     /// 热插拔后只复核原有输出，不能悄悄接管新设备。
