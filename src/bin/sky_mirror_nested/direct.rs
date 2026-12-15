@@ -3,11 +3,14 @@
 //! 此模块只持有 Linux 资源，将输入和提交结果返回共用的 Wayland 运行循环。
 //! KMS 只接收 XRGB8888 图像，不依赖客户缓冲区、EGL 或物理 GPU 加速。
 
+#[path = "direct/launcher.rs"]
+mod launcher;
 #[path = "direct/offscreen.rs"]
 mod offscreen;
 #[path = "direct/scanout.rs"]
 mod scanout;
 
+pub(crate) use launcher::{LaunchAction, Launcher};
 pub(crate) use offscreen::Offscreen;
 
 use std::{
