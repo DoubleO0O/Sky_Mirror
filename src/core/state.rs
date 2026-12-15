@@ -172,13 +172,23 @@ impl CompositorState {
     /// 在向客户端同步布局前，以本次实际显示的窗口校准焦点。
     ///
     /// 普通槽位导航只关心是否有窗口，分屏却可能隐藏整个非空槽位。
-    /// 优先保留可见的焦点窗口，否则按布局顺序选第一个。没有可见窗口
+    /// 优先采用可见的请求目标。请求落在隐藏槽位时保留仍可见的旧目标，
+    /// 两者都不可见时按布局顺序选第一个。没有可见窗口
     /// 时清空键盘目标，不能再走会选中隐藏窗口的 `refresh_focus`。
-    pub(crate) fn layout_with_visible_focus(&mut self, output: OutputSize) -> Vec<WindowPlacement> {
+    pub(crate) fn layout_with_visible_focus(
+        &mut self,
+        output: OutputSize,
+        previous: Option<WindowId>,
+    ) -> Vec<WindowPlacement> {
         let placements = self.current_layout(output);
         let target = placements
             .iter()
             .find(|placement| Some(placement.window) == self.focus.window)
+            .or_else(|| {
+                placements
+                    .iter()
+                    .find(|placement| Some(placement.window) == previous)
+            })
             .or_else(|| placements.first());
         self.focus = FocusState {
             workspace: self.current_workspace,

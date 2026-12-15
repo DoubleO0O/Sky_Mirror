@@ -669,7 +669,17 @@ mod linux_nested {
             });
             self.output_size = size;
             // 先在 Core 中校准可见焦点。Activated、键盘、关闭请求和边框共用同一个窗口。
-            let placements = self.core.compositor.layout_with_visible_focus(size);
+            // 隐藏槽位可能刚被新窗口或快捷键选中。旧的键盘目标只作候选，
+            // 由 Core 用本次布局判断它是否仍可见。
+            let previous = self
+                .seat
+                .get_keyboard()
+                .and_then(|keyboard| keyboard.current_focus())
+                .and_then(|surface| self.surface_to_window.get(&surface.id()).copied());
+            let placements = self
+                .core
+                .compositor
+                .layout_with_visible_focus(size, previous);
             let focused_win = self.core.compositor.focus.window;
             let mut placed_sizes: Vec<(WindowId, (i32, i32))> =
                 Vec::with_capacity(placements.len());
@@ -725,6 +735,8 @@ mod linux_nested {
                 }
             }
             self.sync_keyboard_focus();
+            // 布局会在静止指针下移动或隐藏窗口，下一次点击不会自带 motion。
+            self.sync_pointer_focus();
             self.needs_redraw = true;
         }
 
@@ -1224,14 +1236,12 @@ mod linux_nested {
             self.clear_input_state();
             self.host_focused = false;
             self.sync_layout_and_configure();
-            self.sync_pointer_focus();
         }
 
         /// 宿主窗口恢复焦点时恢复 Activated、keyboard focus 和 pointer focus。
         fn restore_host_focus(&mut self) {
             self.host_focused = true;
             self.sync_layout_and_configure();
-            self.sync_pointer_focus();
         }
 
         /// 将 Winit 输入事件分发到快捷键或聚焦的 Wayland 客户端。
@@ -2339,7 +2349,7 @@ mod linux_nested {
             backend::WaylandError,
             protocol::{
                 wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
-                wl_data_source, wl_keyboard, wl_registry, wl_seat, wl_surface,
+                wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface,
             },
         };
         use wayland_protocols::xdg::{
@@ -2359,6 +2369,7 @@ mod linux_nested {
             selection: Option<wl_data_offer::WlDataOffer>,
             enter_serial: Option<u32>,
             pressed: Vec<u32>,
+            pointer_presses: usize,
             activated: bool,
             sizes: Vec<(i32, i32)>,
             closes: usize,
@@ -2367,6 +2378,25 @@ mod linux_nested {
             popup_geometry: Vec<(i32, i32, i32, i32)>,
             repositioned: Vec<u32>,
             configures: usize,
+        }
+
+        impl Dispatch<wl_pointer::WlPointer, ()> for ClientEvents {
+            fn event(
+                state: &mut Self,
+                _: &wl_pointer::WlPointer,
+                event: wl_pointer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let wl_pointer::Event::Button {
+                    state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed),
+                    ..
+                } = event
+                {
+                    state.pointer_presses += 1;
+                }
+            }
         }
 
         impl Dispatch<wl_registry::WlRegistry, ()> for ClientEvents {
@@ -2856,6 +2886,81 @@ mod linux_nested {
             // 切回四宫格后按固定顺序选中第 3 格。其余角色和 socketpair 随作用域释放。
             alt(&mut state, XKB_KEY_G);
             assert_key_target(&mut display, &mut state, &mut clients, Some(2));
+        }
+
+        #[test]
+        fn split_hidden_requests_do_not_displace_the_visible_second_window() {
+            // 两格均有窗口时打开第三个窗口，再显式请求一个不可见槽位。
+            let (mut display, mut state) = server();
+            alt(&mut state, XKB_KEY_S);
+            let mut clients = Vec::new();
+            for i in 0..3 {
+                let mut client = TestClient::connect(&mut display, &mut state);
+                client
+                    .events
+                    .seat
+                    .as_ref()
+                    .unwrap()
+                    .get_keyboard(&client.queue.handle(), ());
+                client.open_window();
+                client.pump(&mut display, &mut state);
+                clients.push(client);
+                assert_key_target(&mut display, &mut state, &mut clients, Some(i.min(1)));
+            }
+            alt(&mut state, XKB_KEY_3);
+            assert_key_target(&mut display, &mut state, &mut clients, Some(1));
+            // 四宫格允许显式切入第 3 格，不能把可用的导航也拦住。
+            alt(&mut state, XKB_KEY_G);
+            alt(&mut state, XKB_KEY_3);
+            assert_key_target(&mut display, &mut state, &mut clients, Some(2));
+        }
+
+        #[test]
+        fn stationary_pointer_follows_layout_before_next_click() {
+            // 指针落在左下角。分屏后不移动，下一次按键不能投递到已隐藏的第 3 格。
+            let (mut display, mut state) = server();
+            alt(&mut state, XKB_KEY_G);
+            let mut clients = Vec::new();
+            for _ in 0..4 {
+                let mut client = TestClient::connect(&mut display, &mut state);
+                client
+                    .events
+                    .seat
+                    .as_ref()
+                    .unwrap()
+                    .get_pointer(&client.queue.handle(), ());
+                client.open_window();
+                client.pump(&mut display, &mut state);
+                clients.push(client);
+            }
+            state.pointer_location = (180.0, 450.0).into();
+            state.sync_pointer_focus();
+            let pointer = state.seat.get_pointer().unwrap();
+            assert_eq!(
+                pointer.current_focus().unwrap().client().unwrap().id(),
+                clients[2].server_id
+            );
+            alt(&mut state, XKB_KEY_S);
+            for button_state in [ButtonState::Pressed, ButtonState::Released] {
+                pointer.button(
+                    &mut state,
+                    &ButtonEvent {
+                        button: 0x110,
+                        state: button_state,
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time: 1,
+                    },
+                );
+                pointer.frame(&mut state);
+            }
+            let observed: Vec<_> = clients
+                .iter_mut()
+                .map(|c| {
+                    c.pump(&mut display, &mut state);
+                    c.events.pointer_presses
+                })
+                .collect();
+            assert_eq!(observed, [1, 0, 0, 0]);
         }
 
         #[test]
