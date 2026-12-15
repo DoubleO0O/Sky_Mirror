@@ -55,7 +55,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub(crate) enum DirectEvent {
     /// 已由 Smithay 归一化的输入，键码已经包含 XKB 偏移量。
     Input(InputEvent<LibinputInputBackend>),
-    /// 当前会话失去设备权限，调用者必须同步撤销下游焦点。
+    /// 当前设备已撤权或正在等待撤权确认，调用者必须同步撤销下游焦点。
     Pause,
     /// 已经重新申请设备，旧帧和输入状态均已失效。
     Resume,
@@ -74,11 +74,19 @@ struct Batch {
     events: Vec<DirectEvent>,
     paused: bool,
     flipped: bool,
+    output_error: Option<io::Error>,
     changed: bool,
     removed: bool,
 }
 
 impl Batch {
+    fn discard_device_work(&mut self) {
+        self.events.clear();
+        self.flipped = false;
+        self.changed = false;
+        self.output_error = None;
+    }
+
     fn dispatch(events: &mut EventLoop<'_, Self>, timeout: Duration) -> Result<Self> {
         let mut batch = Self::default();
         events.dispatch(timeout, &mut batch)?;
@@ -86,8 +94,7 @@ impl Batch {
         // 翻页唤醒。即使首批只有 seat fd，也不能在下一次绘制时继续使用旧授权。
         events.dispatch(Duration::ZERO, &mut batch)?;
         if batch.paused || batch.removed {
-            batch.events.clear();
-            batch.flipped = false;
+            batch.discard_device_work();
         }
         Ok(batch)
     }
@@ -146,9 +153,25 @@ fn supports_exit(has: impl Fn(u32) -> bool) -> bool {
     has(ESC) && ALT.into_iter().any(&has) && SHIFT.into_iter().any(has)
 }
 
+/// logind 可能先撤销 evdev，再通过 libseat 通知 VT 暂停。真实拔掉键盘不能无限等待。
+const PAUSE_GRACE: Duration = Duration::from_secs(1);
+
+#[derive(Debug, PartialEq, Eq)]
+enum SeatStep {
+    /// 当前设备仍可用于输入和呈现。
+    Live,
+    /// 立即冻结旧设备，保留输出租约等待撤权或有权还原的正常退出。
+    AwaitPause,
+    /// 已确认撤权，释放旧设备，禁止用旧租约还原 CRTC。
+    Revoke,
+}
+
 /// 按当前 libinput context 的设备身份去重，不以热插拔后可能复用的路径计数。
 #[derive(Default)]
-struct ExitKeyboards(HashSet<Device>);
+struct ExitKeyboards {
+    devices: HashSet<Device>,
+    pause_deadline: Option<Instant>,
+}
 
 impl ExitKeyboards {
     fn add(&mut self, device: &Device) {
@@ -156,7 +179,7 @@ impl ExitKeyboards {
             && device.config_send_events_mode() == SendEventsMode::ENABLED
             && supports_exit(|key| device.keyboard_has_key(key) == Ok(true))
         {
-            self.0.insert(device.clone());
+            self.devices.insert(device.clone());
         }
     }
 
@@ -175,7 +198,7 @@ impl ExitKeyboards {
                 match event {
                     RawEvent::Device(DeviceEvent::Added(event)) => keyboards.add(&event.device()),
                     RawEvent::Device(DeviceEvent::Removed(event)) => {
-                        keyboards.0.remove(&event.device());
+                        keyboards.devices.remove(&event.device());
                     }
                     _ => {}
                 }
@@ -184,7 +207,7 @@ impl ExitKeyboards {
             if batch.removed || batch.paused || !is_active() {
                 return Err("确认键盘期间失去登录 seat 或原 DRM 设备".into());
             }
-            if !keyboards.0.is_empty() {
+            if !keyboards.devices.is_empty() {
                 return Ok(keyboards);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -202,24 +225,41 @@ impl ExitKeyboards {
         }
     }
 
-    /// 先合并同批热插拔，再决定是否仍有退出手段。暂停不会走此分支，恢复时重建集合。
-    fn check(&mut self, events: &[DirectEvent]) -> io::Result<()> {
-        for event in events {
-            match event {
-                DirectEvent::Input(InputEvent::DeviceAdded { device }) => self.add(device),
-                DirectEvent::Input(InputEvent::DeviceRemoved { device }) => {
-                    self.0.remove(device);
+    /// 只在 dispatch 后判断授权。撤权确认优先于到期，即使同批再次激活，
+    /// 也要先释放旧租约。等待期间不依赖旧设备的输入、翻页或热插拔恢复。
+    fn check(&mut self, batch: &mut Batch, active: bool, now: Instant) -> io::Result<SeatStep> {
+        let revoked = batch.paused || !active;
+        if !revoked && self.pause_deadline.is_none() {
+            for event in &batch.events {
+                match event {
+                    DirectEvent::Input(InputEvent::DeviceAdded { device }) => self.add(device),
+                    DirectEvent::Input(InputEvent::DeviceRemoved { device }) => {
+                        self.devices.remove(device);
+                    }
+                    _ => {}
                 }
-                _ => {}
+            }
+            if !self.devices.is_empty() {
+                return Ok(SeatStep::Live);
             }
         }
-        if self.0.is_empty() {
+
+        // 首次冻结就通知上层清空按键与在途帧，后续真正收到 Pause 不再重复通知。
+        batch.discard_device_work();
+        if self.pause_deadline.is_none() {
+            batch.events.push(DirectEvent::Pause);
+        }
+        if revoked {
+            return Ok(SeatStep::Revoke);
+        }
+        let deadline = self.pause_deadline.get_or_insert(now + PAUSE_GRACE);
+        if now >= *deadline {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
-                "最后一个可用的 Alt+Shift+Esc 键盘已移除，结束直接会话",
+                "最后一个可用的 Alt+Shift+Esc 键盘已移除，未收到 seat 暂停，结束直接会话",
             ));
         }
-        Ok(())
+        Ok(SeatStep::AwaitPause)
     }
 }
 
@@ -228,7 +268,7 @@ struct ActiveSeat {
     output: Output,
     keyboards: ExitKeyboards,
     input: Libinput,
-    input_token: RegistrationToken,
+    input_token: Option<RegistrationToken>,
     handle: LoopHandle<'static, Batch>,
 }
 
@@ -264,17 +304,24 @@ impl ActiveSeat {
             output,
             keyboards,
             input,
-            input_token,
+            input_token: Some(input_token),
             handle,
         })
+    }
+
+    /// 先注销两个事件源，再挂起输入。冻结与最终 Drop 共用这条幂等路径。
+    fn stop_events(&mut self) {
+        self.output.stop_events();
+        if let Some(token) = self.input_token.take() {
+            self.handle.remove(token);
+            self.input.suspend();
+        }
     }
 }
 
 impl Drop for ActiveSeat {
     fn drop(&mut self) {
-        // 先撤销回调，再经 LibinputSessionInterface 把设备交还给仍然存活的 libseat。
-        self.handle.remove(self.input_token);
-        self.input.suspend();
+        self.stop_events();
     }
 }
 
@@ -353,16 +400,19 @@ impl DirectBackend {
     /// 当前没有在途翻页且仍获授权时，主循环才需要为此输出绘制下一帧。
     pub(crate) fn can_present(&self) -> bool {
         self.session.is_active()
-            && self
-                .active
-                .as_ref()
-                .is_some_and(|seat| seat.output.can_present())
+            && self.active.as_ref().is_some_and(|seat| {
+                seat.keyboards.pause_deadline.is_none() && seat.output.can_present()
+            })
     }
 
     fn wait_bound(&self, timeout: Duration) -> Duration {
-        self.active
-            .as_ref()
-            .map_or(timeout, |seat| seat.output.wait_bound(timeout))
+        self.active.as_ref().map_or(timeout, |seat| {
+            // 冻结时旧翻页可能永远不会完成，不能让它的超时取代撤权期限或造成忙等。
+            match seat.keyboards.pause_deadline {
+                Some(deadline) => timeout.min(deadline.saturating_duration_since(Instant::now())),
+                None => seat.output.wait_bound(timeout),
+            }
+        })
     }
 
     /// 同时等待底层设备、已连接客户端和新连接。只在本次调用中借用 fd，
@@ -396,39 +446,49 @@ impl DirectBackend {
             self.revoke();
             return Ok(vec![DirectEvent::Quit]);
         }
-        if batch.paused || !self.session.is_active() {
-            batch.events.clear();
-            if self.active.is_some() {
-                self.revoke();
-                batch.events.push(DirectEvent::Pause);
-            }
-            if !self.session.is_active() {
-                return Ok(batch.events);
+        let active = self.session.is_active();
+        if let Some(seat) = &mut self.active {
+            match seat.keyboards.check(&mut batch, active, Instant::now()) {
+                Ok(SeatStep::Live) => {
+                    if let Some(error) = batch.output_error {
+                        return Err(error.into());
+                    }
+                    if batch.changed {
+                        if !seat.output.connected()? {
+                            self.revoke();
+                            return Ok(vec![DirectEvent::Quit]);
+                        }
+                        batch.events.push(DirectEvent::Redraw);
+                    }
+                    if seat.output.complete(batch.flipped)? {
+                        batch.events.push(DirectEvent::Presented);
+                    }
+                }
+                Ok(SeatStep::AwaitPause) => {
+                    if seat.input_token.is_some() {
+                        eprintln!("[Sky Mirror] 退出键盘已离线，冻结旧设备并等待 seat 暂停");
+                    }
+                    seat.stop_events();
+                }
+                Ok(SeatStep::Revoke) => {
+                    self.revoke();
+                    eprintln!("[Sky Mirror] seat 已暂停，丢弃旧输入和扫描缓冲");
+                }
+                Err(error) => {
+                    // 超时且仍有授权，走正常 Drop 尝试恢复 CRTC，不能误标为撤权。
+                    self.active = None;
+                    return Err(error.into());
+                }
             }
         }
-        if let Some(seat) = &mut self.active {
-            if let Err(error) = seat.keyboards.check(&batch.events) {
-                // 此时 seat 仍有授权，走正常 Drop 尝试恢复 CRTC，不能误标为撤权。
-                self.active = None;
-                return Err(error.into());
-            }
-            if batch.changed {
-                if !seat.output.connected()? {
-                    self.revoke();
-                    return Ok(vec![DirectEvent::Quit]);
-                }
-                batch.events.push(DirectEvent::Redraw);
-            }
-            if seat.output.complete(batch.flipped)? {
-                batch.events.push(DirectEvent::Presented);
-            }
-        } else {
+        if self.active.is_none() && active {
             self.active = Some(ActiveSeat::open(
                 &mut self.events,
                 &self.session,
                 &self.device,
                 Some(self.target),
             )?);
+            eprintln!("[Sky Mirror] seat 已恢复，已重建输入与原连接器的扫描缓冲");
             batch
                 .events
                 .extend([DirectEvent::Resume, DirectEvent::Redraw]);
@@ -445,7 +505,11 @@ impl DirectBackend {
 
     /// 只拷贝本次输入的可见像素，stride 是源图每行字节数。翻页完成另由 dispatch 返回。
     pub(crate) fn present(&mut self, pixels: &[u8], stride: usize, flip_y: bool) -> Result<()> {
-        let seat = self.active.as_mut().ok_or("seat 已暂停，拒绝向 DRM 提交")?;
+        let seat = self
+            .active
+            .as_mut()
+            .filter(|seat| self.session.is_active() && seat.keyboards.pause_deadline.is_none())
+            .ok_or("seat 已暂停，拒绝向 DRM 提交")?;
         seat.output.present(pixels, stride, flip_y)?;
         Ok(())
     }

@@ -1,7 +1,8 @@
 //! 覆盖内存布局、提交次序和设备边界，不打开 seat、输入设备或图形会话。
 
 use super::super::{
-    Batch, DirectEvent, ExitKeyboards, configure_device, supports_exit, wait_readable,
+    Batch, DirectEvent, ExitKeyboards, PAUSE_GRACE, SeatStep, configure_device, supports_exit,
+    wait_readable,
 };
 use super::{FLIP_TIMEOUT, FrameState, OutputTarget, copy_rows};
 use smithay::backend::libinput::LibinputSessionInterface;
@@ -94,13 +95,89 @@ fn an_empty_libinput_queue_cannot_pass_the_first_modeset_gate() {
 }
 
 #[test]
-fn a_seat_without_an_exit_keyboard_must_not_deliver_a_redraw() {
-    // 模拟同批移除结束后的空集合，不访问真实键盘。输出仍有权限，应走正常退出。
-    let error = ExitKeyboards::default()
-        .check(&[DirectEvent::Redraw])
+fn keyboard_loss_can_precede_a_later_libseat_pause_batch() {
+    // 按实际 VT 切换的顺序分两次投递。首批最后一个输入设备已经消失，
+    // 下一批 libseat 才确认暂停，不能在两者之间结束登录会话。
+    let mut events = EventLoop::<Batch>::try_new().unwrap();
+    let (notify, source) = channel::channel();
+    events
+        .handle()
+        .insert_source(source, |_, _, batch| batch.paused = true)
+        .unwrap();
+    let mut keyboards = ExitKeyboards::default();
+    let mut first = Batch::dispatch(&mut events, Duration::ZERO).unwrap();
+    first.events.push(DirectEvent::Redraw);
+    first.flipped = true;
+    first.output_error = Some(io::Error::other("stale DRM fd"));
+    assert!(!first.paused);
+    let now = Instant::now();
+    assert_eq!(
+        keyboards.check(&mut first, true, now).unwrap(),
+        SeatStep::AwaitPause
+    );
+    assert!(matches!(first.events.as_slice(), [DirectEvent::Pause]));
+    assert!(!first.flipped && first.output_error.is_none());
+    notify.send(()).unwrap();
+    let mut next = Batch::dispatch(&mut events, Duration::ZERO).unwrap();
+    assert!(next.paused);
+    // 计时器和确认同时就绪时，真实撤权优先，不重复发 Pause，也不尝试正常退出还原。
+    assert_eq!(
+        keyboards
+            .check(&mut next, false, now + PAUSE_GRACE)
+            .unwrap(),
+        SeatStep::Revoke
+    );
+    assert!(next.events.is_empty());
+}
+
+#[test]
+fn keyboard_unplug_without_seat_pause_exits_at_the_original_deadline() {
+    // 仍有授权但无法退出，后续噪声既不能刷延期，也不能把旧输入或翻页交给上层。
+    let now = Instant::now();
+    let mut keyboards = ExitKeyboards::default();
+    let mut first = Batch::default();
+    assert_eq!(
+        keyboards.check(&mut first, true, now).unwrap(),
+        SeatStep::AwaitPause
+    );
+    let mut late = Batch {
+        events: vec![DirectEvent::Presented, DirectEvent::Redraw],
+        flipped: true,
+        changed: true,
+        ..Batch::default()
+    };
+    assert_eq!(
+        keyboards
+            .check(&mut late, true, now + PAUSE_GRACE / 2)
+            .unwrap(),
+        SeatStep::AwaitPause
+    );
+    assert!(late.events.is_empty() && !late.flipped && !late.changed);
+    assert_eq!(keyboards.pause_deadline, Some(now + PAUSE_GRACE));
+    let error = keyboards
+        .check(&mut late, true, now + PAUSE_GRACE)
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotConnected);
     assert!(error.to_string().contains("Alt+Shift+Esc"));
+}
+
+#[test]
+fn a_pause_followed_by_immediate_activation_still_revokes_the_old_lease() {
+    // session.is_active 可能已被同批 Enable 改回 true，曾收到 Pause 就不能使用旧设备。
+    let mut keyboards = ExitKeyboards::default();
+    let mut batch = Batch {
+        events: vec![DirectEvent::Presented],
+        paused: true,
+        flipped: true,
+        ..Batch::default()
+    };
+    assert_eq!(
+        keyboards.check(&mut batch, true, Instant::now()).unwrap(),
+        SeatStep::Revoke
+    );
+    assert!(matches!(batch.events.as_slice(), [DirectEvent::Pause]));
+    assert!(!batch.flipped);
+    assert!(keyboards.pause_deadline.is_none());
 }
 
 #[test]

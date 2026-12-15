@@ -343,7 +343,7 @@ pub(super) struct Output {
     route: Route,
     buffers: [ScanBuffer; 2],
     frame: FrameState,
-    token: RegistrationToken,
+    token: Option<RegistrationToken>,
     handle: LoopHandle<'static, Batch>,
 }
 
@@ -374,8 +374,11 @@ impl Output {
                 if !session.is_active() {
                     return Ok(PostAction::Continue);
                 }
+                // 旧 fd 的错误也可能先于撤权通知到达。由主循环合并当前批次后裁决，
+                // 仍有授权且未冻结的真实读错误照常返回，不能使旧 fd 的错误越过 Pause。
                 if ready.error {
-                    return Err(io::Error::other("DRM 事件源已失效"));
+                    batch.output_error = Some(io::Error::other("DRM 事件源已失效"));
+                    return Ok(PostAction::Continue);
                 }
                 let device = Card(fd.as_fd());
                 match device.receive_events() {
@@ -389,7 +392,7 @@ impl Output {
                             e.kind(),
                             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                         ) => {}
-                    Err(e) => return Err(e),
+                    Err(e) => batch.output_error = Some(e),
                 }
                 Ok(PostAction::Continue)
             })
@@ -399,7 +402,7 @@ impl Output {
             route,
             buffers,
             frame: FrameState::Cold,
-            token,
+            token: Some(token),
             handle,
         })
     }
@@ -441,6 +444,13 @@ impl Output {
         self.lease.revoked.set(true);
     }
 
+    /// 事件源持有 dup fd。冻结期间先停止接收旧翻页，最终是否还原由租约授权决定。
+    pub(super) fn stop_events(&mut self) {
+        if let Some(token) = self.token.take() {
+            self.handle.remove(token);
+        }
+    }
+
     /// 写入未在扫描的缓冲。只有 KMS 接受操作后才改变提交状态。
     pub(super) fn present(&mut self, src: &[u8], stride: usize, flip_y: bool) -> io::Result<()> {
         let index = self
@@ -474,7 +484,7 @@ impl Output {
 impl Drop for Output {
     fn drop(&mut self) {
         // 事件源持有 dup fd。先注销它，再还原本会话接手的 CRTC，最后释放缓冲与原 fd。
-        self.handle.remove(self.token);
+        self.stop_events();
         if matches!(self.frame, FrameState::Cold) {
             return;
         }
