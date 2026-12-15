@@ -8,7 +8,6 @@ fn late_first_image_and_remap_follow_the_live_work_area() -> Result<(), Box<dyn 
 {
     Offscreen::test_with_software_egl(|| {
         let (mut display, mut state) = server();
-        state.desktop = Some(desktop::Desktop::default());
         let mut client = TestClient::connect(&mut display, &mut state);
         let qh = client.queue.handle();
         client.events.seat.as_ref().unwrap().get_keyboard(&qh, ());
@@ -18,10 +17,14 @@ fn late_first_image_and_remap_follow_the_live_work_area() -> Result<(), Box<dyn 
         let bar = crate::direct::StatusBar::HEIGHT;
 
         for (from, to, mode) in [
-            ((640, 360), (638, 358), LayoutMode::Split),
-            ((638, 358), (640, 360), LayoutMode::Grid),
+            ((640, 360), (639, 360), LayoutMode::Split),
+            ((639, 360), (640, 360), LayoutMode::Grid),
+            ((640, 360), (640, 359), LayoutMode::Fullscreen),
+            ((640, 359), (640, 360), LayoutMode::Fullscreen),
             ((640, 360), (640, 360), LayoutMode::Fullscreen),
         ] {
+            // 每轮使用独立的 EGL 上下文。只重建持有纹理缓存的桌面，保留同一客户端和角色。
+            state.desktop = Some(desktop::Desktop::default());
             state
                 .core
                 .compositor
@@ -32,7 +35,13 @@ fn late_first_image_and_remap_follow_the_live_work_area() -> Result<(), Box<dyn 
             let before = client.events.sizes.len();
             root.commit();
             client.pump(&mut display, &mut state);
-            let height = from.1 - gap - if from.0 == 640 { bar } else { 0 };
+            let height = from.1
+                - gap
+                - if from.0 >= 640 && from.1 >= 360 {
+                    bar
+                } else {
+                    0
+                };
             let hint = (from.0 - gap, height);
             assert_eq!(&client.events.sizes[before..], &[hint]);
             assert!(!client.events.activated && client.events.enter_serial.is_none());
@@ -60,7 +69,9 @@ fn late_first_image_and_remap_follow_the_live_work_area() -> Result<(), Box<dyn 
             };
             let actual = (rect.width as i32, rect.height as i32);
             assert_eq!(&client.events.sizes[before..], &[hint, actual]);
-            assert_eq!(actual == hint, mode == LayoutMode::Fullscreen);
+            let top = if to.0 >= 640 && to.1 >= 360 { bar } else { 0 };
+            assert_eq!(rect.y, top + gap / 2);
+            assert_eq!(actual == hint, mode == LayoutMode::Fullscreen && from == to);
             assert!(client.events.activated && client.events.enter_serial.is_some());
 
             // 取消映射释放用户可见状态，下一轮仍使用同一角色并重新协商尺寸。
@@ -69,6 +80,8 @@ fn late_first_image_and_remap_follow_the_live_work_area() -> Result<(), Box<dyn 
             client.pump(&mut display, &mut state);
             assert!(state.current_placements().is_empty() && client.events.enter_serial.is_none());
             image.destroy();
+            // 先释放本轮光标纹理，再让离屏输出和它的上下文离开作用域。
+            state.desktop = None;
         }
         Ok(())
     })
