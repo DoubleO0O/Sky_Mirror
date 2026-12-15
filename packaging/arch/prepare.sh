@@ -19,12 +19,14 @@ status=$(git status --porcelain=v1 --untracked-files=all)
 
 # 当前编译期资源仅有 Rust 源码及 Cargo.toml。新增资源必须先审查，再扩大名单。
 files=(Cargo.toml Cargo.lock src packaging/arch/sky-mirror.desktop)
-tree=$(git ls-tree -r "$commit" -- "${files[@]}" packaging/arch/{PKGBUILD,build.sh})
+tree=$(git ls-tree -r "$commit" -- "${files[@]}" packaging/arch/{PKGBUILD,build.sh,prepare.sh})
 while IFS=$'\t' read -r meta path; do
   [[ $meta == '100644 blob '* || $meta == '100755 blob '* ]] ||
     fail "拒绝链接、子模块或非普通文件 $path"
   case "$path" in
-    Cargo.toml|Cargo.lock|packaging/arch/PKGBUILD|packaging/arch/build.sh|packaging/arch/sky-mirror.desktop) ;;
+    packaging/arch/build.sh|packaging/arch/prepare.sh)
+      [[ $meta == '100755 blob '* ]] || fail "提交中的脚本缺少执行位 $path" ;;
+    Cargo.toml|Cargo.lock|packaging/arch/PKGBUILD|packaging/arch/sky-mirror.desktop) ;;
     *) [[ $path =~ ^src/([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.rs$ ]] ||
         fail "未审查的构建资源 $path" ;;
   esac
@@ -49,6 +51,10 @@ for input in PKGBUILD build.sh; do
         -e "s/@VERSION@/$version/g" -e "s/@SHA256@/${digest%% *}/g" >"$dest/$input"
 done
 cd "$dest"
+# 检查实际交付字节。归档过滤器可能更改行尾，遇到这种情况只拒绝，不改 Git 策略。
+check_lf() { awk 'index($0, "\r") { bad=1 } END { exit bad }' "$@"; }
+tar -xOf "$archive" | check_lf || fail '源归档读取失败或含 CR，请从 Linux Git 工作树导出'
+check_lf PKGBUILD build.sh || fail '生成的打包文件未使用 LF'
 sha256sum -- "$archive" PKGBUILD build.sh >SHA256SUMS
 chmod 0444 -- "$archive" PKGBUILD SHA256SUMS
 chmod 0555 build.sh

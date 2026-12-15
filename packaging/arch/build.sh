@@ -16,6 +16,9 @@ export CARGO_HOME=${SKY_MIRROR_CARGO_HOME:-"${XDG_CACHE_HOME:-$HOME/.cache}/sky-
 [[ $CARGO_HOME == /* && $CARGO_HOME != *[[:space:]]* ]] ||
   fail '请使用不含空白字符的绝对缓存路径'
 mkdir -p -- "$CARGO_HOME"
+# 使用规范路径，确保 rustc 的路径重映射与 Cargo 实际使用的位置一致。
+CARGO_HOME=$(cd -- "$CARGO_HOME" && pwd -P)
+[[ $CARGO_HOME != *[[:space:]]* ]] || fail '缓存的真实路径含空白字符'
 
 if [[ $1 == fetch ]]; then
   fetchdir=$(mktemp -d "$bundle/fetch.XXXXXXXX")
@@ -41,5 +44,12 @@ package=$(makepkg --config /etc/makepkg.conf --packagelist)
 payload=$(bsdtar -tf "$package" | sed -E 's|^\./||; /\/$/d; /^\.(PKGINFO|BUILDINFO|MTREE)$/d' | LC_ALL=C sort)
 [[ $payload == $'usr/bin/sky-mirror\nusr/share/wayland-sessions/sky-mirror.desktop' ]] ||
   fail '成品含额外文件或缺少指定入口'
+# makepkg 会写入打包者及构建目录。不能只检查二进制而遗漏归档元数据。
+metadata=$(bsdtar -xOf "$package" .PKGINFO .BUILDINFO)
+packagers=$(awk '/^packager = /' <<<"$metadata" | LC_ALL=C sort -u)
+[[ $packagers == 'packager = Sky Mirror local build' &&
+   $metadata != *"$HOME/"* && $metadata != *"$CARGO_HOME/"* &&
+   $metadata != *"$bundle/"* && $metadata != *'/home/'* ]] ||
+  fail '成品元数据出现个人路径或未使用本地打包身份'
 printf '%s\n' "$payload"
 sha256sum -- "$package"

@@ -6,8 +6,9 @@ pkgrel=1
 pkgdesc='Sky Mirror Wayland session and nested compositor (local candidate)'
 arch=('x86_64')
 # 上游未声明许可，不能据此分发本地包。
-depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'libinput' 'libdrm'
-         'systemd-libs' 'seatd' 'libglvnd' 'mesa' 'foot' 'thunar')
+# xkeyboard-config 提供默认键盘映射，启动器直接调用 Cairo 并选择 DejaVu Sans。
+depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'xkeyboard-config' 'libinput' 'libdrm'
+         'systemd-libs' 'seatd' 'libglvnd' 'mesa' 'cairo' 'ttf-dejavu' 'foot' 'thunar')
 makedepends=('rust' 'pkgconf')
 options=('!debug')
 source=("$pkgname-$_commit.tar")
@@ -24,9 +25,14 @@ build() {
 package() {
   local binary="$srcdir/target/release/sky_mirror_nested"
   # 不能让 panic 位置或编译期路径把用户目录、Cargo 缓存位置带进包。
-  if LC_ALL=C grep -aFq -e "$HOME/" -e "$CARGO_HOME/" -e "$srcdir/" -- "$binary"; then
+  # 除当前用户外，还要拒绝依赖或旧缓存中残留的其他用户目录。
+  if LC_ALL=C grep -aFq -e "$HOME/" -e "$CARGO_HOME/" -e "$srcdir/" \
+      -e '/home/' -e '/Users/' -e '\Users\' -- "$binary"; then
     printf '拒绝含本机构建路径的可执行文件\n' >&2
     return 1
+  else
+    # grep 仅返回 1 时表示无匹配。读取错误也必须中止打包。
+    [[ $? == 1 ]] || return 1
   fi
   install -Dm755 "$binary" "$pkgdir/usr/bin/sky-mirror"
   install -Dm644 "$srcdir/$pkgname-$_commit/packaging/arch/sky-mirror.desktop" \
