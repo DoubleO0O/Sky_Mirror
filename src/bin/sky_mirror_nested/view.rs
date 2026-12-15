@@ -15,9 +15,38 @@ pub(super) struct SurfaceView {
     src: Rectangle<i32, Logical>,
 }
 
+/// 当前提交与最后一次导入成功的纹理可能属于不同的几何。失去缓冲区后，
+/// 在下一次 attach 前，不能把后续空提交的几何套到保留下来的旧像素上。
+#[derive(Default)]
+pub(super) struct Views {
+    pub(super) current: Option<SurfaceView>,
+    imported: Option<SurfaceView>,
+    lost: bool,
+}
+
+impl Views {
+    pub(super) fn imported(&mut self) {
+        self.imported = self.current;
+    }
+
+    pub(super) fn lost(&mut self) {
+        self.lost = true;
+        self.current = self.imported;
+    }
+}
+
 impl ManagedWindow {
-    /// 只读已提交状态。先于 GLES 导入即可命中；失败或提前销毁时重新使用实际保留的纹理。
-    pub(super) fn update_view(&mut self) -> bool {
+    /// 先于 GLES 导入即可按本次提交命中。只更新几何时，当前纹理与几何一起生效。
+    pub(super) fn update_view(&mut self) {
+        if !self.mapped {
+            self.views = Views::default();
+            return;
+        }
+        if self.pending_buffer.is_some() {
+            self.views.lost = false;
+        } else if self.views.lost {
+            return;
+        }
         let size = self
             .pending_buffer
             .as_ref()
@@ -40,9 +69,10 @@ impl ManagedWindow {
                 )
             })
         });
-        let changed = self.view != next;
-        self.view = next;
-        changed
+        self.views.current = next;
+        if self.pending_buffer.is_none() {
+            self.views.imported();
+        }
     }
 }
 
@@ -120,7 +150,7 @@ impl NestedCompositor {
             }
             let (owner, origin) = pointer.grab_start_data()?.focus?;
             let id = self.surface_to_window.get(&owner.id())?;
-            let view = self.windows.get(id)?.view?;
+            let view = self.windows.get(id)?.views.current?;
             let (_, _, rect) = self
                 .current_placements()
                 .into_iter()
@@ -134,6 +164,19 @@ impl NestedCompositor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_import_retains_the_last_uploaded_transform_and_geometry() {
+        let mut views = Views::default();
+        let old = SurfaceView::new((480, 360).into(), 2, Transform::Normal, None);
+        views.current = old;
+        views.imported();
+        views.current = SurfaceView::new((360, 480).into(), 1, Transform::_90, None);
+        views.lost();
+        assert_eq!(views.current, old);
+        views.lost();
+        assert_eq!(views.current, old);
+    }
 
     #[test]
     fn surface_view_clips_geometry_before_sampling_even_at_integer_limits() {

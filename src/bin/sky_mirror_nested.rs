@@ -487,13 +487,13 @@ mod linux_nested {
         window_id: WindowId,
         toplevel: ToplevelSurface,
         surface_id: ObjectId,
-        /// 角色与映射的生命周期分开。仅非空 attach 提交后才占用槽位。
+        /// 表示协议上仍有非空 attach。实际能否占用槽位还取决于是否存在可用视图。
         mapped: bool,
         /// 客户端首次映射时消费一次，重新映射不重复执行启动请求。
         launch_slot: Option<u8>,
         pending_buffer: Option<WlBuffer>,
         texture: Option<GlesTexture>,
-        view: Option<view::SurfaceView>,
+        views: view::Views,
         last_buffer_error: Option<String>,
         pending_callbacks: Vec<WlCallback>,
         last_configured_size: Option<(i32, i32)>,
@@ -1168,6 +1168,28 @@ mod linux_nested {
             }
         }
 
+        /// 没有可绘制区域的角色不能占有槽位、抓取或焦点。仅 null attach 重置
+        /// 协议握手，丢帧时角色与注册身份仍然有效，可以靠下一次提交恢复。
+        fn sync_window_view(&mut self, id: WindowId, previous: Option<view::SurfaceView>) {
+            let Some(window) = self.windows.get_mut(&id) else {
+                return;
+            };
+            let current = window.views.current;
+            match (previous, current) {
+                (None, Some(_)) => {
+                    let requested = window.launch_slot.take();
+                    self.map_window(id, requested);
+                    self.sync_layout_and_configure();
+                }
+                (Some(_), None) => {
+                    self.core.compositor.remove_window(id);
+                    self.sync_layout_and_configure();
+                }
+                _ if previous != current => self.sync_pointer_focus(),
+                _ => {}
+            }
+        }
+
         /// 丢弃已经收到 destroy callback 的待导入 buffer。
         ///
         /// `wl_buffer` 可能在 commit 与下一次渲染之间被 client 销毁。Wayland
@@ -1175,21 +1197,18 @@ mod linux_nested {
         /// `pending_buffer` 继续把失效 resource 带入 renderer。
         fn discard_destroyed_pending_buffer(&mut self, destroyed: &WlBuffer) {
             let destroyed_id = destroyed.id();
-            let mut discarded = false;
-            let mut moved = false;
+            let mut discarded = Vec::new();
             for managed in self.windows.values_mut() {
                 let pending_id = managed.pending_buffer.as_ref().map(|pending| pending.id());
                 if destroyed_buffer_matches_pending_id(pending_id.as_ref(), &destroyed_id) {
                     managed.pending_buffer = None;
-                    moved |= managed.update_view();
-                    discarded = true;
+                    discarded.push((managed.window_id, managed.views.current));
+                    managed.views.lost();
                 }
             }
-            if discarded {
+            for (id, previous) in discarded {
+                self.sync_window_view(id, previous);
                 self.needs_redraw = true;
-            }
-            if moved {
-                self.sync_pointer_focus();
             }
         }
 
@@ -1663,7 +1682,7 @@ mod linux_nested {
             for (_slot, win_id, rect) in self.current_placements().into_iter().rev() {
                 if pointer_point_in_rect(pos, rect) {
                     if let Some(managed) = self.windows.get(&win_id)
-                        && let Some(view) = managed.view
+                        && let Some(view) = managed.views.current
                     {
                         return Some((
                             managed.toplevel.wl_surface().clone(),
@@ -1677,7 +1696,7 @@ mod linux_nested {
 
         /// 将所有待导入的 SHM buffer 导入为 GLES texture 并立即释放 `wl_buffer`。
         fn import_pending_buffers(&mut self, renderer: &mut GlesRenderer) {
-            let mut moved = false;
+            let mut discarded = Vec::new();
             for managed in self.windows.values_mut() {
                 let Some(buffer) = managed.pending_buffer.take() else {
                     continue;
@@ -1693,12 +1712,14 @@ mod linux_nested {
                             );
                         }
                         managed.texture = Some(texture);
+                        managed.views.imported();
                         managed.last_buffer_error = None;
                         self.needs_redraw = true;
                     }
                     Err(err) => {
                         // 单个坏 buffer 只丢弃该帧并保留错误证据，不能终止 compositor。
-                        moved |= managed.update_view();
+                        discarded.push((managed.window_id, managed.views.current));
+                        managed.views.lost();
                         retain_buffer_import_error(
                             &mut managed.last_buffer_error,
                             managed.window_id,
@@ -1707,8 +1728,8 @@ mod linux_nested {
                     }
                 }
             }
-            if moved {
-                self.sync_pointer_focus();
+            for (id, previous) in discarded {
+                self.sync_window_view(id, previous);
             }
         }
 
@@ -1749,11 +1770,12 @@ mod linux_nested {
             output_phys: Size<i32, Physical>,
         ) -> Result<(), Box<dyn std::error::Error>> {
             let output_damage = Rectangle::from_size(output_phys);
+            // 首次导入失败可能撤销槽位，必须在读取布局和焦点前完成这一批导入。
+            self.import_pending_buffers(renderer);
             let placements = self.current_placements();
             let summaries = self.core.slot_stack_summaries();
 
             {
-                self.import_pending_buffers(renderer);
                 let menus = self.popup_elements(renderer);
                 #[cfg(feature = "smithay-session")]
                 let overlay = self
@@ -1795,7 +1817,8 @@ mod linux_nested {
 
                     for card in cards {
                         if let Some(managed) = self.windows.get(&card.window_id) {
-                            if let (Some(tex), Some(view)) = (managed.texture.clone(), managed.view)
+                            if let (Some(tex), Some(view)) =
+                                (managed.texture.clone(), managed.views.current)
                             {
                                 let scaled_w = (card.rect.width * card.scale).max(1.0);
                                 let scaled_h = (card.rect.height * card.scale).max(1.0);
@@ -2061,27 +2084,21 @@ mod linux_nested {
                     .extend(current.frame_callbacks.drain(..));
             });
 
-            let view_changed = managed.update_view();
-            if !was_mapped && managed.mapped {
-                let requested = managed.launch_slot.take();
-                self.map_window(win_id, requested);
-                self.sync_layout_and_configure();
-            } else if was_mapped && !managed.mapped {
+            let previous = managed.views.current;
+            managed.update_view();
+            if was_mapped && !managed.mapped {
                 // 顶层走自管 SHM 导入，Smithay 的默认 renderer hook 不会替它重置握手。
                 managed.toplevel.reset_initial_configure_sent();
                 managed.last_configured_size = None;
                 managed.last_configured_activated = None;
-                self.core.compositor.remove_window(win_id);
-                self.sync_layout_and_configure();
             } else if !managed.mapped && !managed.toplevel.is_initial_configure_sent() {
                 managed.toplevel.with_pending_state(|state| {
                     state.size = None;
                     state.states.unset(xdg_toplevel::State::Activated);
                 });
                 managed.toplevel.send_configure();
-            } else if managed.mapped && view_changed {
-                self.sync_pointer_focus();
             }
+            self.sync_window_view(win_id, previous);
             self.needs_redraw = true;
         }
     }
@@ -2136,7 +2153,7 @@ mod linux_nested {
                     launch_slot: target_slot,
                     pending_buffer: None,
                     texture: None,
-                    view: None,
+                    views: view::Views::default(),
                     last_buffer_error: None,
                     pending_callbacks: Vec::new(),
                     last_configured_size: None,
@@ -3058,7 +3075,12 @@ mod linux_nested {
                 self.attach_shm(surface, 1, 1);
             }
 
-            fn attach_shm(&self, surface: &wl_surface::WlSurface, w: i32, h: i32) {
+            fn attach_shm(
+                &self,
+                surface: &wl_surface::WlSurface,
+                w: i32,
+                h: i32,
+            ) -> wl_buffer::WlBuffer {
                 use smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
                 let fd = memfd_create(c"sky-mirror-pixel", MemfdFlags::CLOEXEC).unwrap();
                 let file = std::fs::File::from(fd);
@@ -3075,6 +3097,7 @@ mod linux_nested {
                 pool.destroy();
                 surface.attach(Some(&buffer), 0, 0);
                 surface.commit();
+                buffer
             }
 
             fn open_window(
@@ -3299,6 +3322,50 @@ mod linux_nested {
                 [(12, 13, 20, 10), (8, 18, 30, 15)]
             );
             assert_eq!(client.events.configures, before + 2);
+        }
+
+        #[test]
+        fn discarded_first_buffer_cannot_keep_a_slot_or_keyboard_and_can_recover() {
+            // 一个正常窗口在场。第二个角色首帧在导入前销毁，但角色和连接继续存活。
+            let (mut display, mut state) = server();
+            let mut first = TestClient::connect(&mut display, &mut state);
+            first.open_window(&mut display, &mut state);
+            first.pump(&mut display, &mut state);
+            let first_id = state.core.compositor.focus.window.unwrap();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            client.events.seat.as_ref().unwrap().get_keyboard(&qh, ());
+            let (surface, xdg) = client.xdg_surface();
+            let _window = xdg.get_toplevel(&qh, ());
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            let buffer = client.attach_shm(&surface, 100, 80);
+            client.pump(&mut display, &mut state);
+            let id = state.core.compositor.focus.window.unwrap();
+            assert_ne!(id, first_id);
+            assert!(client.events.enter_serial.is_some());
+            buffer.destroy();
+            client.pump(&mut display, &mut state);
+            assert!(state.windows[&id].pending_buffer.is_none());
+            assert!(state.core.registry.is_alive(id));
+            assert_eq!(state.core.compositor.focus.window, Some(first_id));
+            assert!(state.current_placements().iter().all(|(_, w, _)| *w != id));
+            assert!(client.events.enter_serial.is_none());
+
+            // 未提交 null attach，不应重置初始握手。相同角色的新缓冲可以直接恢复映射。
+            client.attach_shm(&surface, 100, 80);
+            client.pump(&mut display, &mut state);
+            assert_eq!(state.core.compositor.focus.window, Some(id));
+            assert!(client.events.enter_serial.is_some());
+            // 无交集几何也没有可见像素，修正几何即可恢复，不需要换角色或重连。
+            xdg.set_window_geometry(101, 0, 8, 8);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert_eq!(state.core.compositor.focus.window, Some(first_id));
+            xdg.set_window_geometry(1, 1, 98, 78);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert_eq!(state.core.compositor.focus.window, Some(id));
         }
 
         #[test]
