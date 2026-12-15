@@ -23,6 +23,10 @@ fn main() {
 }
 
 #[cfg(feature = "smithay-linux")]
+#[path = "sky_mirror_nested/host.rs"]
+mod host;
+
+#[cfg(feature = "smithay-linux")]
 mod linux_nested {
     use std::{
         collections::{HashMap, HashSet},
@@ -57,6 +61,7 @@ mod linux_nested {
         },
         output::{Mode, Output, PhysicalProperties, Subpixel},
         reexports::{
+            calloop::{EventLoop, Interest, Mode as PollMode, PostAction, generic::Generic},
             wayland_protocols::xdg::{
                 decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
                 shell::server::xdg_toplevel,
@@ -2196,7 +2201,7 @@ mod linux_nested {
         let config = config_watcher.config().clone();
         let session_path = default_session_path();
 
-        let (mut backend, mut winit_loop) = winit::init::<GlesRenderer>()?;
+        let (mut backend, winit_loop) = winit::init::<GlesRenderer>()?;
         backend.window().set_title("Sky Mirror — X/Y/Z Card Stack");
 
         let phys = backend.window_size();
@@ -2205,13 +2210,49 @@ mod linux_nested {
             height: phys.h.max(1) as u32,
         };
 
-        let mut display: Display<NestedCompositor> = Display::new()?;
+        let display: Display<NestedCompositor> = Display::new()?;
         let display_handle = display.handle();
 
         let (listening_socket, socket_name) = bind_wayland_socket()?;
         let mut state =
             NestedCompositor::new(display_handle, config, socket_name.clone(), initial_size)?;
         state.load_session_from_path(&session_path);
+
+        // 把 Winit 和客户端的可读事件交给同一个 poll，不再让新输入等下一次固定休眠。
+        let mut events = EventLoop::<NestedCompositor>::try_new()?;
+        let handle = events.handle();
+        handle
+            .insert_source(
+                crate::host::HostEvents::new(winit_loop),
+                |event, _, state| match event {
+                    WinitEvent::Resized { size, .. } => state.resize_host(size),
+                    WinitEvent::Input(input) => state.handle_winit_input(input),
+                    WinitEvent::Redraw => state.needs_redraw = true,
+                    WinitEvent::CloseRequested => state.should_quit = true,
+                    WinitEvent::Focus(false) => state.clear_host_focus(),
+                    WinitEvent::Focus(true) => state.restore_host_focus(),
+                },
+            )
+            .map_err(|error| error.error)?;
+        handle
+            .insert_source(
+                Generic::new(listening_socket, Interest::READ, PollMode::Level),
+                |_, socket, state| {
+                    accept_clients(socket, state.display_handle.clone())?;
+                    Ok(PostAction::Continue)
+                },
+            )
+            .map_err(|error| error.error)?;
+        handle
+            .insert_source(
+                Generic::new(display, Interest::READ, PollMode::Level),
+                |_, display, state| {
+                    // SAFETY: 仅分发协议请求，不移动、替换或释放已向 calloop 注册的 Display。
+                    unsafe { display.get_mut() }.dispatch_clients(state)?;
+                    Ok(PostAction::Continue)
+                },
+            )
+            .map_err(|error| error.error)?;
 
         println!("============================================================");
         println!("  Sky Mirror (Nested) 已启动！");
@@ -2223,49 +2264,28 @@ mod linux_nested {
         println!("          Alt+1..4 切槽位 (加 Shift 移窗) | Alt+Q 关窗");
         println!("============================================================");
 
-        let mut last_tick = Instant::now();
+        // 只有动画需要定时驱动。键盘、连接和协议回调各自唤醒，不随帧间隔休眠。
+        const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+        let mut last_frame: Option<Instant> = None;
         let mut last_config_poll = Instant::now();
-        let mut last_config_state: Option<ConfigFileState> = None;
-
+        let mut last_config_state = None;
         let outcome: Result<(), Box<dyn std::error::Error>> = loop {
-            // 1. 非阻塞接受新 Wayland 客户端连接。
-            if let Err(error) = accept_clients(&listening_socket, display.handle()) {
-                break Err(format!("监听 Wayland 客户端失败: {error}").into());
+            let mut timeout = CONFIG_POLL_INTERVAL.saturating_sub(last_config_poll.elapsed());
+            if let Some(spawn) = &state.pending_spawn {
+                timeout = timeout.min(PENDING_SPAWN_TTL.saturating_sub(spawn.created_at.elapsed()));
             }
-
-            // 2. 泵送宿主 Winit 窗口与输入事件。
-            let status = winit_loop.dispatch_new_events(|event| match event {
-                WinitEvent::Resized { size, .. } => state.resize_host(size),
-                WinitEvent::Input(input) => state.handle_winit_input(input),
-                WinitEvent::Redraw => state.needs_redraw = true,
-                WinitEvent::CloseRequested => state.should_quit = true,
-                WinitEvent::Focus(focused) => {
-                    if !focused {
-                        state.clear_host_focus();
-                    } else {
-                        state.restore_host_focus();
-                    }
-                }
-            });
-            if let smithay::reexports::winit::platform::pump_events::PumpStatus::Exit(code) = status
-            {
-                break if code == 0 {
-                    Ok(())
-                } else {
-                    Err(format!("宿主事件循环异常退出，状态码 {code}").into())
-                };
+            if let Some(frame) = last_frame {
+                timeout = timeout.min(FRAME_INTERVAL.saturating_sub(frame.elapsed()));
+            } else if state.needs_redraw {
+                timeout = Duration::ZERO;
+            }
+            if let Err(error) = events.dispatch(timeout, &mut state) {
+                break Err(format!("分发宿主或 Wayland 事件失败: {error}").into());
             }
             if state.should_quit {
                 break Ok(());
             }
-
-            // 3. 分发 Wayland 协议请求并清理已断连窗口。
-            if let Err(error) = display.dispatch_clients(&mut state) {
-                break Err(format!("分发 Wayland 请求失败: {error}").into());
-            }
             state.prune_disconnected_windows();
-
-            // 4. 低开销轮询配置文件热重载并推进卡片叠动画时钟。
             let now = Instant::now();
             if now.saturating_duration_since(last_config_poll) >= CONFIG_POLL_INTERVAL {
                 last_config_poll = now;
@@ -2275,30 +2295,35 @@ mod linux_nested {
                     state.apply_config(new_config);
                 }
             }
-            let dt = now.saturating_duration_since(last_tick).as_secs_f32();
-            last_tick = now;
+            // 先把输入与 configure 发给客户端，避免它们等软件渲染或交换缓冲区。
+            if let Err(error) = state.display_handle.flush_clients() {
+                break Err(format!("发送 Wayland 事件失败: {error}").into());
+            }
             if state.anim.is_animating() {
-                state.anim.tick(dt);
+                if let Some(previous) = last_frame {
+                    let elapsed = now.saturating_duration_since(previous);
+                    if elapsed < FRAME_INTERVAL {
+                        continue;
+                    }
+                    state.anim.tick(elapsed.as_secs_f32());
+                }
+                // 首帧不计入之前的空闲时间，结束时仍绘制收敛后的末帧。
                 state.needs_redraw = true;
             }
-
-            // 5. 需要时渲染并提交一帧。
+            last_frame = state.anim.is_animating().then_some(now);
             if state.needs_redraw {
                 if let Err(error) = state.render_frame(&mut backend) {
                     break Err(format!("帧渲染失败: {error}").into());
                 }
+                if let Err(error) = state.display_handle.flush_clients() {
+                    break Err(format!("发送帧回调失败: {error}").into());
+                }
             }
-
-            if let Err(error) = display.flush_clients() {
-                break Err(format!("发送 Wayland 事件失败: {error}").into());
-            }
-
-            // 动画期间保持 ~60fps 流畅帧率；静止时低 CPU 占用休眠。
-            let sleep_ms = if state.anim.is_animating() { 8 } else { 12 };
-            thread::sleep(Duration::from_millis(sleep_ms));
         };
 
-        drop(listening_socket);
+        // 先解除 poll 注册并停止接受连接，再落盘和回收启动中的子进程。
+        drop(handle);
+        drop(events);
         state.finish_session(&session_path, outcome)?;
         println!("[Sky Mirror] 已优雅退出。");
         Ok(())
