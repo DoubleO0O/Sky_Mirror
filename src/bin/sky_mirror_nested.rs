@@ -48,14 +48,14 @@ mod linux_nested {
     use smithay::{
         backend::{
             input::{
-                AbsolutePositionEvent, Axis, ButtonState, Event as _,
+                AbsolutePositionEvent, Axis, ButtonState, Event as _, InputBackend,
                 InputEvent as SmithayInputEvent, KeyState, KeyboardKeyEvent, PointerAxisEvent,
-                PointerButtonEvent,
+                PointerButtonEvent, PointerMotionEvent,
             },
             renderer::{
                 Color32F, Frame, ImportMemWl, Renderer,
                 element::{Id, Kind, texture::TextureRenderElement},
-                gles::{GlesRenderer, GlesTexture},
+                gles::{GlesRenderer, GlesTarget, GlesTexture},
                 utils::draw_render_elements,
             },
             winit::{self, WinitEvent},
@@ -1258,8 +1258,8 @@ mod linux_nested {
             self.sync_layout_and_configure();
         }
 
-        /// 将 Winit 输入事件分发到快捷键或聚焦的 Wayland 客户端。
-        fn handle_winit_input(&mut self, event: SmithayInputEvent<winit::WinitInput>) {
+        /// Winit 和 libinput 在 Smithay 层均已转为 XKB 键码，不能再加一次偏移。
+        fn handle_input<B: InputBackend>(&mut self, event: SmithayInputEvent<B>) {
             match event {
                 SmithayInputEvent::Keyboard { event } => {
                     let keycode = event.key_code();
@@ -1279,32 +1279,15 @@ mod linux_nested {
                     }
                 }
                 SmithayInputEvent::PointerMotionAbsolute { event } => {
-                    let pos = event.position_transformed(
-                        (
-                            self.output_size.width as i32,
-                            self.output_size.height as i32,
-                        )
-                            .into(),
-                    );
-                    self.pointer_location = pos;
-                    if self.dragging_divider {
-                        self.update_divider_drag();
-                        return;
-                    }
-                    let under = self.surface_under(pos);
-                    if let Some(pointer) = self.seat.get_pointer() {
-                        let serial = SERIAL_COUNTER.next_serial();
-                        pointer.motion(
-                            self,
-                            under,
-                            &MotionEvent {
-                                location: pos,
-                                serial,
-                                time: event.time_msec(),
-                            },
-                        );
-                        pointer.frame(self);
-                    }
+                    let size = (
+                        self.output_size.width as i32,
+                        self.output_size.height as i32,
+                    )
+                        .into();
+                    self.move_pointer(event.position_transformed(size), event.time_msec());
+                }
+                SmithayInputEvent::PointerMotion { event } => {
+                    self.move_pointer(self.pointer_location + event.delta(), event.time_msec());
                 }
                 SmithayInputEvent::PointerButton { event } => {
                     let serial = SERIAL_COUNTER.next_serial();
@@ -1390,6 +1373,37 @@ mod linux_nested {
                     }
                 }
                 _ => {}
+            }
+        }
+
+        /// 两种输入源都以输出逻辑坐标命中。右边缘与下边缘属于半开区间之外。
+        fn move_pointer(&mut self, pos: Point<f64, Logical>, time: u32) {
+            if !pos.x.is_finite() || !pos.y.is_finite() {
+                return;
+            }
+            let location = Point::from((
+                pos.x
+                    .clamp(0., self.output_size.width.saturating_sub(1) as f64),
+                pos.y
+                    .clamp(0., self.output_size.height.saturating_sub(1) as f64),
+            ));
+            self.pointer_location = location;
+            if self.dragging_divider {
+                self.update_divider_drag();
+                return;
+            }
+            if let Some(pointer) = self.seat.get_pointer() {
+                let under = self.surface_under(location);
+                pointer.motion(
+                    self,
+                    under,
+                    &MotionEvent {
+                        location,
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time,
+                    },
+                );
+                pointer.frame(self);
             }
         }
 
@@ -1516,18 +1530,34 @@ mod linux_nested {
             }
         }
 
-        /// 渲染一帧：暗夜背景 + 丝滑卡片叠窗口 + 聚焦边框 + 叠层页码圆点。
+        /// Nested 的帧只由宿主窗口提交。提交失败时不能通知客户端已经完成。
         fn render_frame(
             &mut self,
             backend: &mut winit::WinitGraphicsBackend<GlesRenderer>,
         ) -> Result<(), Box<dyn std::error::Error>> {
-            let output_phys = backend.window_size();
+            let size = backend.window_size();
+            {
+                let (renderer, mut target) = backend.bind()?;
+                self.paint_scene(renderer, &mut target, size)?;
+            }
+            backend.submit(Some(&[Rectangle::from_size(size)]))?;
+            self.send_frame_callbacks();
+            self.needs_redraw = false;
+            Ok(())
+        }
+
+        /// 共用绘制只写入调用者绑定的目标。提交与翻页完成由各自的显示后端负责。
+        fn paint_scene(
+            &mut self,
+            renderer: &mut GlesRenderer,
+            target: &mut GlesTarget<'_>,
+            output_phys: Size<i32, Physical>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
             let output_damage = Rectangle::from_size(output_phys);
             let placements = self.current_placements();
             let summaries = self.core.slot_stack_summaries();
 
             {
-                let (renderer, mut framebuffer) = backend.bind()?;
                 self.import_pending_buffers(renderer);
                 let menus = self.popup_elements(renderer);
 
@@ -1602,8 +1632,7 @@ mod linux_nested {
                 let panel_color = self.config.theme.unfocused_border;
                 let bw = self.config.theme.border_width_px.max(1);
 
-                let mut frame =
-                    renderer.render(&mut framebuffer, output_phys, Transform::Flipped180)?;
+                let mut frame = renderer.render(target, output_phys, Transform::Flipped180)?;
                 frame.clear(bg, &[output_damage])?;
 
                 let focused_slot = focused_placement_slot(
@@ -1742,9 +1771,6 @@ mod linux_nested {
                 let _ = frame.finish()?;
             }
 
-            backend.submit(Some(&[output_damage]))?;
-            self.send_frame_callbacks();
-            self.needs_redraw = false;
             Ok(())
         }
     }
@@ -2267,7 +2293,7 @@ mod linux_nested {
                 crate::host::HostEvents::new(winit_loop),
                 |event, _, state| match event {
                     WinitEvent::Resized { size, .. } => state.resize_host(size),
-                    WinitEvent::Input(input) => state.handle_winit_input(input),
+                    WinitEvent::Input(input) => state.handle_input(input),
                     WinitEvent::Redraw => state.needs_redraw = true,
                     WinitEvent::CloseRequested => state.should_quit = true,
                     WinitEvent::Focus(false) => state.clear_host_focus(),
