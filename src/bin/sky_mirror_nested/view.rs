@@ -1,10 +1,6 @@
 //! 顶层客户区的坐标变换。提交、绘制、指针命中都使用同一份逻辑矩形。
 use super::*;
-use smithay::{
-    backend::renderer::{Texture, buffer_dimensions},
-    utils::Buffer,
-    wayland::shell::xdg::SurfaceCachedState,
-};
+use smithay::{utils::Buffer, wayland::shell::xdg::SurfaceCachedState};
 
 /// 源区域以 wl_surface 的逻辑坐标表示。阴影在缓冲区内，但不占布局分配的客户区。
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -15,64 +11,48 @@ pub(super) struct SurfaceView {
     src: Rectangle<i32, Logical>,
 }
 
-/// 当前提交与最后一次导入成功的纹理可能属于不同的几何。失去缓冲区后，
-/// 在下一次 attach 前，不能把后续空提交的几何套到保留下来的旧像素上。
+/// 只公开已经导入的像素及其几何。若新缓冲失效，冻结旧视图，
+/// 直到下一张图导入，避免把失败提交的几何套到旧像素上。
 #[derive(Default)]
 pub(super) struct Views {
     pub(super) current: Option<SurfaceView>,
-    imported: Option<SurfaceView>,
-    lost: bool,
+    pub(super) accepted_size: Option<Size<i32, Buffer>>,
 }
 
 impl Views {
-    pub(super) fn imported(&mut self) {
-        self.imported = self.current;
-    }
-
     pub(super) fn lost(&mut self) {
-        self.lost = true;
-        self.current = self.imported;
+        self.accepted_size = None;
     }
 }
 
 impl ManagedWindow {
-    /// 先于 GLES 导入即可按本次提交命中。只更新几何时，当前纹理与几何一起生效。
+    /// 新图和它的几何在导入成功后一起生效。只更新几何时沿用已接受的尺寸。
     pub(super) fn update_view(&mut self) {
         if !self.mapped {
             self.views = Views::default();
             return;
         }
         if self.pending_buffer.is_some() {
-            self.views.lost = false;
-        } else if self.views.lost {
             return;
         }
-        let size = self
-            .pending_buffer
-            .as_ref()
-            .and_then(buffer_dimensions)
-            .or_else(|| self.texture.as_ref().map(Texture::size));
-        let next = size.and_then(|size| {
-            with_states(self.toplevel.wl_surface(), |states| {
-                let geometry = states
-                    .cached_state
-                    .get::<SurfaceCachedState>()
-                    .current()
-                    .geometry;
-                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
-                let current = attrs.current();
-                SurfaceView::new(
-                    size,
-                    current.buffer_scale,
-                    current.buffer_transform.into(),
-                    geometry,
-                )
-            })
+        let Some(size) = self.views.accepted_size else {
+            return;
+        };
+        self.views.current = with_states(self.toplevel.wl_surface(), |states| {
+            let geometry = states
+                .cached_state
+                .get::<SurfaceCachedState>()
+                .current()
+                .geometry;
+            let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+            let current = attrs.current();
+            SurfaceView::new(
+                size,
+                current.buffer_scale,
+                current.buffer_transform.into(),
+                geometry,
+            )
         });
-        self.views.current = next;
-        if self.pending_buffer.is_none() {
-            self.views.imported();
-        }
     }
 }
 
@@ -188,12 +168,13 @@ mod tests {
 
     #[test]
     fn failed_import_retains_the_last_uploaded_transform_and_geometry() {
-        let mut views = Views::default();
         let old = SurfaceView::new((480, 360).into(), 2, Transform::Normal, None);
-        views.current = old;
-        views.imported();
-        views.current = SurfaceView::new((360, 480).into(), 1, Transform::_90, None);
+        let mut views = Views {
+            current: old,
+            accepted_size: Some((480, 360).into()),
+        };
         views.lost();
+        assert!(views.accepted_size.is_none());
         assert_eq!(views.current, old);
         views.lost();
         assert_eq!(views.current, old);

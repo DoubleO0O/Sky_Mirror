@@ -27,6 +27,8 @@ pub(super) struct Popups {
     press: Option<(WindowId, Serial)>,
     drawn: Vec<WlSurface>,
     visible: HashSet<Id>,
+    /// 父窗口和菜单可能在同一轮提交。首次 configure 需要本轮最终的客户区和布局。
+    waiting: Vec<PopupSurface>,
 }
 
 impl NestedCompositor {
@@ -58,20 +60,24 @@ impl NestedCompositor {
 
     /// xdg_positioner 坐标以父窗口的 window_geometry 原点为准。
     /// 使用整个输出作为可调整区域，菜单可以越过分屏边界。
-    pub(super) fn position_popup(&self, surface: &PopupSurface, positioner: PositionerState) {
+    pub(super) fn position_popup(
+        &self,
+        surface: &PopupSurface,
+        positioner: PositionerState,
+    ) -> bool {
         let kind = PopupKind::Xdg(surface.clone());
         let Ok(root) = find_popup_root_surface(&kind) else {
-            return;
+            return false;
         };
         let Some(&id) = self.surface_to_window.get(&root.id()) else {
-            return;
+            return false;
         };
         let Some((_, _, rect)) = self
             .current_placements()
             .into_iter()
             .find(|(_, w, _)| *w == id)
         else {
-            return;
+            return false;
         };
         let mut placed = positioner;
         if surface.get_parent_surface().as_ref() == Some(&root)
@@ -92,10 +98,11 @@ impl NestedCompositor {
             pending.positioner = positioner;
             pending.geometry = placed.get_unconstrained_geometry(bounds);
         });
+        true
     }
 
     pub(super) fn track_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
-        self.position_popup(&surface, positioner);
+        surface.with_pending_state(|pending| pending.positioner = positioner);
         if self
             .popups
             .manager
@@ -210,6 +217,7 @@ impl NestedCompositor {
     /// 客户端可直接销毁角色或断连，不能只依赖按钮释放才能恢复父窗口。
     pub(super) fn cleanup_popups(&mut self) {
         self.popups.manager.cleanup();
+        self.popups.waiting.retain(PopupSurface::alive);
         if let Some((id, grab)) = &self.popups.active {
             let target = grab.current_grab();
             let done = grab.has_ended()
@@ -259,14 +267,50 @@ impl NestedCompositor {
             return;
         };
         on_commit_buffer_handler::<Self>(surface);
-        if surface == &parent
-            && !popup.is_initial_configure_sent()
-            && let Err(error) = popup.send_configure()
-        {
-            eprintln!("[Sky Mirror] 弹窗首次配置失败: {error}");
+        if surface == &parent && !popup.is_initial_configure_sent() {
+            let kind = PopupKind::Xdg(popup.clone());
+            let pending = find_popup_root_surface(&kind)
+                .ok()
+                .and_then(|root| self.surface_to_window.get(&root.id()))
+                .and_then(|id| self.windows.get(id))
+                .is_some_and(|window| window.pending_buffer.is_some());
+            if pending {
+                if !self.popups.waiting.contains(&popup) {
+                    self.popups.waiting.push(popup);
+                }
+            } else {
+                self.configure_initial_popup(&popup);
+            }
         }
         self.needs_redraw = true;
         self.sync_pointer_focus();
+    }
+
+    /// 根窗口不可见时结束菜单。已销毁或已结束的菜单不能因延后配置而重新进入树。
+    fn configure_initial_popup(&self, popup: &PopupSurface) {
+        if !popup.alive() || popup.is_initial_configure_sent() {
+            return;
+        }
+        let kind = PopupKind::Xdg(popup.clone());
+        let positioner = popup.with_pending_state(|pending| pending.positioner);
+        if self.position_popup(popup, positioner) {
+            if let Err(error) = popup.send_configure() {
+                eprintln!("[Sky Mirror] 弹窗首次配置失败: {error}");
+            }
+        } else if let Ok(root) = find_popup_root_surface(&kind) {
+            let _ = PopupManager::dismiss_popup(&root, &kind);
+        } else {
+            popup.send_popup_done();
+        }
+    }
+
+    /// 顶层缓冲区已按顺序消费完毕，菜单现在能按最终布局完成首次握手。
+    pub(super) fn configure_waiting_popups(&mut self) {
+        for popup in std::mem::take(&mut self.popups.waiting) {
+            if self.popups.manager.find_popup(popup.wl_surface()).is_some() {
+                self.configure_initial_popup(&popup);
+            }
+        }
     }
 
     /// Smithay 的树迭代器已累计嵌套偏移，并按子菜单在前的顺序返回。

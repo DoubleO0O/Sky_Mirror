@@ -43,7 +43,7 @@ mod linux_nested {
     mod session;
     mod view;
     use std::{
-        collections::{HashMap, HashSet},
+        collections::{HashMap, HashSet, VecDeque},
         ffi::OsStr,
         io::ErrorKind,
         path::{Path, PathBuf},
@@ -61,7 +61,7 @@ mod linux_nested {
                 PointerButtonEvent, PointerMotionEvent,
             },
             renderer::{
-                Color32F, Frame, ImportMemWl, Renderer,
+                Color32F, Frame, ImportMemWl, Renderer, Texture,
                 element::{Id, Kind, texture::TextureRenderElement},
                 gles::{GlesRenderer, GlesTarget, GlesTexture},
                 utils::draw_render_elements,
@@ -549,6 +549,8 @@ mod linux_nested {
         desktop: Option<desktop::Desktop>,
 
         windows: HashMap<WindowId, ManagedWindow>,
+        /// 每个待导入窗口只入队一次。按第一次非空提交顺序映射，替换内容不抢位。
+        pending_imports: VecDeque<WindowId>,
         surface_to_window: HashMap<ObjectId, WindowId>,
         toplevel_to_window: HashMap<ObjectId, WindowId>,
 
@@ -654,6 +656,7 @@ mod linux_nested {
                 config,
                 anim: CardAnimationEngine::new(),
                 windows: HashMap::new(),
+                pending_imports: VecDeque::new(),
                 surface_to_window: HashMap::new(),
                 toplevel_to_window: HashMap::new(),
                 output_size: initial_size,
@@ -1142,6 +1145,7 @@ mod linux_nested {
                 self.toplevel_to_window
                     .remove(&managed.toplevel.xdg_toplevel().id());
                 if let Some(buf) = managed.pending_buffer {
+                    self.pending_imports.retain(|id| *id != win_id);
                     release_buffer(win_id, buf);
                 }
                 if smoke_evidence_enabled() {
@@ -1205,19 +1209,20 @@ mod linux_nested {
         /// `pending_buffer` 继续把失效 resource 带入 renderer。
         fn discard_destroyed_pending_buffer(&mut self, destroyed: &WlBuffer) {
             let destroyed_id = destroyed.id();
-            let mut discarded = Vec::new();
-            for managed in self.windows.values_mut() {
-                let pending_id = managed.pending_buffer.as_ref().map(|pending| pending.id());
+            // 同一个缓冲区可能挂在多个角色上。失效资源不再 release，
+            // 也不改变上一次成功导入后已公开的视图和键盘目标。
+            self.pending_imports.retain(|id| {
+                let Some(window) = self.windows.get_mut(id) else {
+                    return false;
+                };
+                let pending_id = window.pending_buffer.as_ref().map(|pending| pending.id());
                 if destroyed_buffer_matches_pending_id(pending_id.as_ref(), &destroyed_id) {
-                    managed.pending_buffer = None;
-                    discarded.push((managed.window_id, managed.views.current));
-                    managed.views.lost();
+                    window.pending_buffer = None;
+                    window.views.lost();
+                    return false;
                 }
-            }
-            for (id, previous) in discarded {
-                self.sync_window_view(id, previous);
-                self.needs_redraw = true;
-            }
+                true
+            });
         }
 
         /// 处理合成器级快捷键；若消费了按键返回 `true`，否则继续转发给客户端。
@@ -1702,42 +1707,44 @@ mod linux_nested {
             None
         }
 
-        /// 将所有待导入的 SHM buffer 导入为 GLES texture 并立即释放 `wl_buffer`。
+        /// 成功导入才允许新窗口占槽和获取输入。此时已有可绘制纹理，仍须等显示后端提交。
+        fn accept_image(&mut self, id: WindowId, size: Size<i32, smithay::utils::Buffer>) {
+            let Some(window) = self.windows.get_mut(&id) else {
+                return;
+            };
+            let previous = window.views.current;
+            window.views.accepted_size = Some(size);
+            window.update_view();
+            window.last_buffer_error = None;
+            self.sync_window_view(id, previous);
+        }
+
+        /// 按待导入顺序消费各窗口的最新 SHM buffer。导入尝试结束后客户端即可复用缓冲区。
         fn import_pending_buffers(&mut self, renderer: &mut GlesRenderer) {
-            let mut discarded = Vec::new();
-            for managed in self.windows.values_mut() {
+            while let Some(id) = self.pending_imports.pop_front() {
+                let Some(managed) = self.windows.get_mut(&id) else {
+                    continue;
+                };
                 let Some(buffer) = managed.pending_buffer.take() else {
                     continue;
                 };
                 let import_result = renderer.import_shm_buffer(&buffer, None, &[]);
-                release_buffer(managed.window_id, buffer);
+                release_buffer(id, buffer);
                 match import_result {
                     Ok(texture) => {
                         if smoke_evidence_enabled() {
-                            println!(
-                                "SKY_MIRROR_SMOKE_BUFFER_IMPORTED window={}",
-                                managed.window_id
-                            );
+                            println!("SKY_MIRROR_SMOKE_BUFFER_IMPORTED window={id}");
                         }
+                        let size = texture.size();
                         managed.texture = Some(texture);
-                        managed.views.imported();
-                        managed.last_buffer_error = None;
-                        self.needs_redraw = true;
+                        self.accept_image(id, size);
                     }
                     Err(err) => {
-                        // 单个坏 buffer 只丢弃该帧并保留错误证据，不能终止 compositor。
-                        discarded.push((managed.window_id, managed.views.current));
+                        // 当前纹理仍可用时保留旧的绘制和命中，首帧失败不消费启动槽位。
                         managed.views.lost();
-                        retain_buffer_import_error(
-                            &mut managed.last_buffer_error,
-                            managed.window_id,
-                            err,
-                        );
+                        retain_buffer_import_error(&mut managed.last_buffer_error, id, err);
                     }
                 }
-            }
-            for (id, previous) in discarded {
-                self.sync_window_view(id, previous);
             }
         }
 
@@ -1766,7 +1773,6 @@ mod linux_nested {
             let mut batch = FrameBatch::default();
             self.collect_frame_callbacks(&mut batch);
             batch.presented(self.start_time.elapsed());
-            self.needs_redraw = false;
             Ok(())
         }
 
@@ -1778,8 +1784,9 @@ mod linux_nested {
             output_phys: Size<i32, Physical>,
         ) -> Result<(), Box<dyn std::error::Error>> {
             let output_damage = Rectangle::from_size(output_phys);
-            // 首次导入失败可能撤销槽位，必须在读取布局和焦点前完成这一批导入。
+            // 成功导入可能首次分配槽位，必须在读取布局和焦点前完成这一批导入。
             self.import_pending_buffers(renderer);
+            self.configure_waiting_popups();
             let placements = self.current_placements();
             let summaries = self.core.slot_stack_summaries();
 
@@ -2074,13 +2081,19 @@ mod linux_nested {
                     match assignment {
                         BufferAssignment::NewBuffer(buf) => {
                             managed.mapped = true;
-                            if let Some(old) = managed.pending_buffer.replace(buf) {
-                                release_buffer(managed.window_id, old);
+                            // 同一对象仍在排队时不能先 release，否则客户端可能复写待导入的像素。
+                            if managed.pending_buffer.as_ref() != Some(&buf) {
+                                if let Some(old) = managed.pending_buffer.replace(buf) {
+                                    release_buffer(managed.window_id, old);
+                                } else {
+                                    self.pending_imports.push_back(win_id);
+                                }
                             }
                         }
                         BufferAssignment::Removed => {
                             managed.mapped = false;
                             if let Some(old) = managed.pending_buffer.take() {
+                                self.pending_imports.retain(|id| *id != win_id);
                                 release_buffer(managed.window_id, old);
                             }
                             managed.texture = None;
@@ -2564,6 +2577,15 @@ mod linux_nested {
             timeout
         }
 
+        /// 只有显示后端接受帧后才清除重绘请求。导入新图可能在 prepare 之后开始动画，
+        /// 此时补记首帧时钟，已有动画继续沿用本轮采样时刻。
+        fn submitted(&mut self, state: &mut NestedCompositor) {
+            state.needs_redraw = false;
+            if self.last_frame.is_none() && state.anim.is_animating() {
+                self.last_frame = Some(Instant::now());
+            }
+        }
+
         /// 先发送输入与 configure。即使此时不能绘制，也不能延迟客户端的协议往返。
         fn prepare(
             &mut self,
@@ -2717,6 +2739,7 @@ mod linux_nested {
                 if let Err(error) = state.render_frame(&mut backend) {
                     break Err(format!("帧渲染失败: {error}").into());
                 }
+                clock.submitted(&mut state);
                 if let Err(error) = state.display_handle.flush_clients() {
                     break Err(format!("发送帧回调失败: {error}").into());
                 }
@@ -2775,6 +2798,7 @@ mod linux_nested {
             repositioned: Vec<u32>,
             configures: usize,
             frames: Vec<u32>,
+            released: Vec<wl_buffer::WlBuffer>,
         }
 
         impl Dispatch<wl_callback::WlCallback, u32> for ClientEvents {
@@ -2862,7 +2886,20 @@ mod linux_nested {
         wayland_client::delegate_noop!(ClientEvents: ignore wl_compositor::WlCompositor);
         wayland_client::delegate_noop!(ClientEvents: ignore wl_shm::WlShm);
         wayland_client::delegate_noop!(ClientEvents: ignore wl_shm_pool::WlShmPool);
-        wayland_client::delegate_noop!(ClientEvents: ignore wl_buffer::WlBuffer);
+        impl Dispatch<wl_buffer::WlBuffer, ()> for ClientEvents {
+            fn event(
+                state: &mut Self,
+                buffer: &wl_buffer::WlBuffer,
+                event: wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let wl_buffer::Event::Release = event {
+                    state.released.push(buffer.clone());
+                }
+            }
+        }
         wayland_client::delegate_noop!(ClientEvents: ignore wl_surface::WlSurface);
         wayland_client::delegate_noop!(ClientEvents: ignore xdg_wm_base::XdgWmBase);
         wayland_client::delegate_noop!(ClientEvents: ignore wl_seat::WlSeat);
@@ -3110,6 +3147,24 @@ mod linux_nested {
                 buffer
             }
 
+            /// 不建立 EGL 的协议单测显式模拟一次成功上传，只证明后续焦点和协议契约。
+            /// 普通 pump 不导入图片，真实的首帧回归单独使用软件 GLES。
+            fn pump_accepted_image(
+                &mut self,
+                display: &mut Display<NestedCompositor>,
+                state: &mut NestedCompositor,
+            ) {
+                self.pump(display, state);
+                let id = state.pending_imports.pop_front().expect("没有待上传图像");
+                let window = state.windows.get_mut(&id).unwrap();
+                assert_eq!(window._client_id.as_ref(), Some(&self.server_id));
+                let buffer = window.pending_buffer.take().unwrap();
+                let size = smithay::backend::renderer::buffer_dimensions(&buffer).unwrap();
+                release_buffer(id, buffer);
+                state.accept_image(id, size);
+                self.pump(display, state);
+            }
+
             fn open_window(
                 &mut self,
                 display: &mut Display<NestedCompositor>,
@@ -3120,6 +3175,7 @@ mod linux_nested {
                 surface.commit();
                 self.pump(display, state);
                 self.attach_buffer(&surface);
+                self.pump_accepted_image(display, state);
                 window
             }
 
@@ -3206,7 +3262,7 @@ mod linux_nested {
             root.commit();
             client.pump(&mut display, &mut state);
             client.attach_buffer(&root);
-            client.pump(&mut display, &mut state);
+            client.pump_accepted_image(&mut display, &mut state);
             let keyboard = state.seat.get_keyboard().unwrap();
             let previous = keyboard.current_focus().unwrap();
             let (_surface, shell) = client.xdg_surface();
@@ -3241,7 +3297,7 @@ mod linux_nested {
             root.commit();
             client.pump(&mut display, &mut state);
             client.attach_buffer(&root);
-            client.pump(&mut display, &mut state);
+            client.pump_accepted_image(&mut display, &mut state);
             let keyboard = state.seat.get_keyboard().unwrap();
             let pointer = state.seat.get_pointer().unwrap();
             let root_focus = keyboard.current_focus().unwrap();
@@ -3301,7 +3357,7 @@ mod linux_nested {
             client.pump(&mut display, &mut state);
             parent.set_window_geometry(8, 12, 392, 292);
             client.attach_shm(&root, 408, 316);
-            client.pump(&mut display, &mut state);
+            client.pump_accepted_image(&mut display, &mut state);
             let rect = state.current_placements()[0].2;
             assert_eq!((rect.width, rect.height), (784, 584));
             let pos = client
@@ -3342,7 +3398,7 @@ mod linux_nested {
             client.pump(&mut display, &mut state);
             // 此用例保持 1:1，锚框完全位于父窗口客户区内。
             client.attach_shm(&parent_surface, 784, 584);
-            client.pump(&mut display, &mut state);
+            client.pump_accepted_image(&mut display, &mut state);
             let (surface, xdg) = client.xdg_surface();
             let positioner = client
                 .events
@@ -3376,6 +3432,9 @@ mod linux_nested {
             assert_eq!(client.events.configures, before + 2);
         }
 
+        #[cfg(feature = "smithay-session")]
+        mod first_image;
+
         #[test]
         fn discarded_first_buffer_cannot_keep_a_slot_or_keyboard_and_can_recover() {
             // 一个正常窗口在场。第二个角色首帧在导入前销毁，但角色和连接继续存活。
@@ -3393,11 +3452,13 @@ mod linux_nested {
             client.pump(&mut display, &mut state);
             let buffer = client.attach_shm(&surface, 100, 80);
             client.pump(&mut display, &mut state);
-            let id = state.core.compositor.focus.window.unwrap();
+            let id = *state.pending_imports.front().unwrap();
             assert_ne!(id, first_id);
-            assert!(client.events.enter_serial.is_some());
+            assert_eq!(state.core.compositor.focus.window, Some(first_id));
+            assert!(client.events.enter_serial.is_none());
             buffer.destroy();
             client.pump(&mut display, &mut state);
+            assert!(state.pending_imports.is_empty());
             assert!(state.windows[&id].pending_buffer.is_none());
             assert!(state.core.registry.is_alive(id));
             assert_eq!(state.core.compositor.focus.window, Some(first_id));
@@ -3406,7 +3467,7 @@ mod linux_nested {
 
             // 未提交 null attach，不应重置初始握手。相同角色的新缓冲可以直接恢复映射。
             client.attach_shm(&surface, 100, 80);
-            client.pump(&mut display, &mut state);
+            client.pump_accepted_image(&mut display, &mut state);
             assert_eq!(state.core.compositor.focus.window, Some(id));
             assert!(client.events.enter_serial.is_some());
             // 无交集几何也没有可见像素，修正几何即可恢复，不需要换角色或重连。
@@ -3436,7 +3497,7 @@ mod linux_nested {
             let id = *state.windows.keys().next().unwrap();
             for _ in 0..2 {
                 client.attach_buffer(&surface);
-                client.pump(&mut display, &mut state);
+                client.pump_accepted_image(&mut display, &mut state);
                 assert_eq!(state.current_placements()[0].1, id);
                 assert_eq!(state.core.compositor.focus.window, Some(id));
                 assert!(client.events.enter_serial.is_some());
@@ -3754,7 +3815,7 @@ mod linux_nested {
             client.pump(&mut display, &mut state);
             xdg.set_window_geometry(18, 16, 320, 200);
             client.attach_shm(&surface, 356, 236);
-            client.pump(&mut display, &mut state);
+            client.pump_accepted_image(&mut display, &mut state);
             let rect = state.current_placements()[0].2;
             let point = |x: f64, y: f64| {
                 Point::from((

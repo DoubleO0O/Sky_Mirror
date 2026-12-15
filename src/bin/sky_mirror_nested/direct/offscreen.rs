@@ -119,27 +119,14 @@ impl Offscreen {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use smithay::{
-        backend::renderer::{Color32F, Frame, Renderer},
-        utils::Transform,
-    };
-    use std::{env, process::Command};
+impl Offscreen {
+    /// 子进程独占软件 EGL，避免测试之间共享当前上下文、宿主显示或驱动环境变量。
+    pub(crate) fn test_with_software_egl(check: impl FnOnce() -> Result<()>) -> Result<()> {
+        use std::{env, process::Command};
 
-    #[test]
-    fn invalid_size_is_rejected_before_initializing_egl() {
-        // Smithay 的 Size 构造器本身禁止负数，边界测试从可构造的零尺寸和乘积溢出开始。
-        for dimensions in [(0, 1), (1, 0), (i32::MAX, 1), (50_000, 50_000)] {
-            assert!(Offscreen::new(dimensions.into()).is_err());
-        }
-    }
-
-    #[test]
-    fn software_egl_reads_top_down_xrgb_without_a_display_server() -> Result<()> {
         // 只在子进程选择软件驱动并移除父显示，避免修改并发单测的全局环境。
         const CHILD: &str = "SKY_MIRROR_HEADLESS_TEST_CHILD";
-        const PASS: &str = "software-egl-pixels-ok";
+        const PASS: &str = "software-egl-check-ok";
         if env::var_os(CHILD).is_none() {
             let thread = std::thread::current();
             let result = Command::new("timeout")
@@ -170,6 +157,34 @@ mod tests {
                 .iter()
                 .all(|key| env::var_os(key).is_none())
         );
+        check()?;
+        println!("{PASS}");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::{
+        backend::renderer::{Color32F, Frame, Renderer},
+        utils::Transform,
+    };
+
+    #[test]
+    fn invalid_size_is_rejected_before_initializing_egl() {
+        // Smithay 的 Size 构造器本身禁止负数，边界测试从可构造的零尺寸和乘积溢出开始。
+        for dimensions in [(0, 1), (1, 0), (i32::MAX, 1), (50_000, 50_000)] {
+            assert!(Offscreen::new(dimensions.into()).is_err());
+        }
+    }
+
+    #[test]
+    fn software_egl_reads_top_down_xrgb_without_a_display_server() -> Result<()> {
+        Offscreen::test_with_software_egl(check_pixels)
+    }
+
+    fn check_pixels() -> Result<()> {
         let size = (2, 2).into();
         let mut output = Offscreen::new(size)?;
         assert!(
@@ -216,7 +231,6 @@ mod tests {
         }
         // 在标记成功前释放渲染资源。父进程有界等待并回收子进程。
         drop(output);
-        println!("{PASS}");
         Ok(())
     }
 }

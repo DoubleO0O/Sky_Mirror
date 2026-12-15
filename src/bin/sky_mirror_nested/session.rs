@@ -175,7 +175,7 @@ fn drive(
             if backend.present(pixels.pixels, pixels.stride, pixels.flip_y)? {
                 state.collect_frame_callbacks(&mut batch);
                 submitted = true;
-                state.needs_redraw = false;
+                clock.submitted(state);
             }
             // SHM buffer 在导入后就可复用。frame 回调仍须等本批提交的完成通知。
             state.display_handle.flush_clients()?;
