@@ -2311,10 +2311,89 @@ mod linux_nested {
         }
     }
 
+    /// 两个显示后端共用配置热重载、客户端清理和动画时钟。设备等待由后端负责。
+    struct SceneClock {
+        config_path: PathBuf,
+        watcher: ConfigFileWatcher,
+        last_config_state: Option<ConfigFileState>,
+        last_config_poll: Instant,
+        last_frame: Option<Instant>,
+    }
+
+    impl SceneClock {
+        const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+        fn new() -> Self {
+            let config_path = SkyMirrorConfig::default_config_path();
+            Self {
+                watcher: ConfigFileWatcher::load(&config_path),
+                config_path,
+                last_config_state: None,
+                last_config_poll: Instant::now(),
+                last_frame: None,
+            }
+        }
+
+        /// 没有可写扫描缓冲或设备暂停时，待绘制标记不能把 poll 逼成忙等。
+        fn timeout(&self, state: &NestedCompositor, can_render: bool) -> Duration {
+            let mut timeout = CONFIG_POLL_INTERVAL.saturating_sub(self.last_config_poll.elapsed());
+            if let Some(spawn) = &state.pending_spawn {
+                timeout = timeout.min(PENDING_SPAWN_TTL.saturating_sub(spawn.created_at.elapsed()));
+            }
+            if can_render {
+                if let Some(frame) = self.last_frame {
+                    timeout = timeout.min(Self::FRAME_INTERVAL.saturating_sub(frame.elapsed()));
+                } else if state.needs_redraw {
+                    return Duration::ZERO;
+                }
+            }
+            timeout
+        }
+
+        /// 先发送输入与 configure。即使此时不能绘制，也不能延迟客户端的协议往返。
+        fn prepare(
+            &mut self,
+            state: &mut NestedCompositor,
+            can_render: bool,
+        ) -> Result<bool, Box<dyn std::error::Error>> {
+            state.prune_disconnected_windows();
+            let now = Instant::now();
+            if now.saturating_duration_since(self.last_config_poll) >= CONFIG_POLL_INTERVAL {
+                self.last_config_poll = now;
+                if let Some(config) = process_config_poll(
+                    &self.config_path,
+                    &mut self.watcher,
+                    &mut self.last_config_state,
+                ) {
+                    state.apply_config(config);
+                }
+            }
+            state
+                .display_handle
+                .flush_clients()
+                .map_err(|error| format!("发送 Wayland 事件失败: {error}"))?;
+            if !can_render {
+                return Ok(false);
+            }
+            if state.anim.is_animating() {
+                if let Some(previous) = self.last_frame {
+                    let elapsed = now.saturating_duration_since(previous);
+                    if elapsed < Self::FRAME_INTERVAL {
+                        return Ok(false);
+                    }
+                    state.anim.tick(elapsed.as_secs_f32());
+                }
+                // 首帧不计入之前的空闲时间，结束时仍绘制收敛后的末帧。
+                state.needs_redraw = true;
+            }
+            self.last_frame = state.anim.is_animating().then_some(now);
+            Ok(state.needs_redraw)
+        }
+    }
+
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-        let config_path = SkyMirrorConfig::default_config_path();
-        let mut config_watcher = ConfigFileWatcher::load(&config_path);
-        let config = config_watcher.config().clone();
+        let mut clock = SceneClock::new();
+        let config = clock.watcher.config().clone();
         let session_path = default_session_path();
 
         let (mut backend, winit_loop) = winit::init::<GlesRenderer>()?;
@@ -2380,54 +2459,19 @@ mod linux_nested {
         println!("          Alt+1..4 切槽位 (加 Shift 移窗) | Alt+Q 关窗");
         println!("============================================================");
 
-        // 只有动画需要定时驱动。键盘、连接和协议回调各自唤醒，不随帧间隔休眠。
-        const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
-        let mut last_frame: Option<Instant> = None;
-        let mut last_config_poll = Instant::now();
-        let mut last_config_state = None;
         let outcome: Result<(), Box<dyn std::error::Error>> = loop {
-            let mut timeout = CONFIG_POLL_INTERVAL.saturating_sub(last_config_poll.elapsed());
-            if let Some(spawn) = &state.pending_spawn {
-                timeout = timeout.min(PENDING_SPAWN_TTL.saturating_sub(spawn.created_at.elapsed()));
-            }
-            if let Some(frame) = last_frame {
-                timeout = timeout.min(FRAME_INTERVAL.saturating_sub(frame.elapsed()));
-            } else if state.needs_redraw {
-                timeout = Duration::ZERO;
-            }
+            let timeout = clock.timeout(&state, true);
             if let Err(error) = events.dispatch(timeout, &mut state) {
                 break Err(format!("分发宿主或 Wayland 事件失败: {error}").into());
             }
             if state.should_quit {
                 break Ok(());
             }
-            state.prune_disconnected_windows();
-            let now = Instant::now();
-            if now.saturating_duration_since(last_config_poll) >= CONFIG_POLL_INTERVAL {
-                last_config_poll = now;
-                if let Some(new_config) =
-                    process_config_poll(&config_path, &mut config_watcher, &mut last_config_state)
-                {
-                    state.apply_config(new_config);
-                }
-            }
-            // 先把输入与 configure 发给客户端，避免它们等软件渲染或交换缓冲区。
-            if let Err(error) = state.display_handle.flush_clients() {
-                break Err(format!("发送 Wayland 事件失败: {error}").into());
-            }
-            if state.anim.is_animating() {
-                if let Some(previous) = last_frame {
-                    let elapsed = now.saturating_duration_since(previous);
-                    if elapsed < FRAME_INTERVAL {
-                        continue;
-                    }
-                    state.anim.tick(elapsed.as_secs_f32());
-                }
-                // 首帧不计入之前的空闲时间，结束时仍绘制收敛后的末帧。
-                state.needs_redraw = true;
-            }
-            last_frame = state.anim.is_animating().then_some(now);
-            if state.needs_redraw {
+            let render = match clock.prepare(&mut state, true) {
+                Ok(render) => render,
+                Err(error) => break Err(error),
+            };
+            if render {
                 if let Err(error) = state.render_frame(&mut backend) {
                     break Err(format!("帧渲染失败: {error}").into());
                 }
@@ -3114,6 +3158,19 @@ mod linux_nested {
             assert!(!batch.0[0].1.is_alive());
             batch.presented(state.start_time.elapsed());
             assert!(batch.0.is_empty());
+        }
+
+        #[test]
+        fn pending_scanout_does_not_spin_or_consume_a_redraw() {
+            let (_display, mut state) = server();
+            let mut clock = SceneClock::new();
+            clock.last_config_poll = Instant::now();
+            assert!(state.needs_redraw);
+            assert!(clock.timeout(&state, false) > Duration::ZERO);
+            assert!(!clock.prepare(&mut state, false).unwrap());
+            assert!(state.needs_redraw);
+            assert_eq!(clock.timeout(&state, true), Duration::ZERO);
+            assert!(clock.prepare(&mut state, true).unwrap());
         }
 
         #[test]
