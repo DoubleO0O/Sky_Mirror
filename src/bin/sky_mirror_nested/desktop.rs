@@ -10,17 +10,28 @@ use smithay::backend::{allocator::Fourcc, renderer::ImportMem};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Element = TextureRenderElement<GlesTexture>;
 
+/// 同一动作可同时出现在两个位置，必须在同一个控件按下并释放。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Target {
+    /// 顶栏按钮及其空白区。
+    Bar(Control),
+    /// 居中面板的应用按钮。
+    Panel(LaunchAction),
+    /// 面板外的遮罩，只用于收起帮助。
+    Backdrop,
+}
+
 /// 鼠标按下到释放期间始终归同一方。即使窗口中途出现也不能把孤立的释放送给它。
 #[derive(Default)]
 enum Press {
     #[default]
     None,
     Cancelled,
-    Button(Control),
+    Button(Target),
 }
 
 impl Press {
-    fn update(&mut self, state: ButtonState, target: Option<Control>) -> (bool, Option<Control>) {
+    fn update(&mut self, state: ButtonState, target: Option<Target>) -> (bool, Option<Target>) {
         match state {
             ButtonState::Pressed => {
                 if matches!(self, Self::None)
@@ -126,8 +137,8 @@ impl Desktop {
             self.bar = None;
         }
         if show_panel {
-            let hover = Launcher::hit_test(size, pos.x, pos.y);
-            let rect = Launcher::bounds(size);
+            let rect = Launcher::bounds(size, self.bar.is_some());
+            let hover = Launcher::hit_test(rect, pos.x, pos.y);
             let panel = match self.panels.entry(hover) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
@@ -238,7 +249,7 @@ impl NestedCompositor {
     }
 
     /// 有菜单或已在客户端按下时，释放仍归原目标。状态栏不接管在途抓取。
-    fn desktop_target(&self) -> Option<Control> {
+    pub(super) fn desktop_target(&self) -> Option<Target> {
         let pos = self.pointer_location;
         if !self.host_focused
             || self.dragging_divider
@@ -251,20 +262,19 @@ impl NestedCompositor {
         }
         let width = self.output_size.width as i32;
         let workspace = self.core.compositor.current_workspace()?;
-        if self.bar_height() > 0
-            && let Some(control) = StatusBar::hit(width, pos.x, pos.y)
+        let has_bar = self.bar_height() > 0
             && workspace
                 .slots
                 .iter()
-                .any(|slot| workspace.slot_window(slot.id).is_some())
-        {
-            return Some(control);
+                .any(|slot| workspace.slot_window(slot.id).is_some());
+        if has_bar && let Some(control) = StatusBar::hit(width, pos.x, pos.y) {
+            return Some(Target::Bar(control));
         }
         if self.help_visible || self.current_placements().is_empty() {
             let size = (width, self.output_size.height as i32).into();
-            return Launcher::hit_test(size, pos.x, pos.y)
-                .map(Control::Launch)
-                .or(self.help_visible.then_some(Control::Background));
+            return Launcher::hit_test(Launcher::bounds(size, has_bar), pos.x, pos.y)
+                .map(Target::Panel)
+                .or(self.help_visible.then_some(Target::Backdrop));
         }
         None
     }
@@ -296,8 +306,10 @@ impl NestedCompositor {
             self.set_direct_help(false);
         }
         match action {
-            Some(Control::Launch(action)) => self.launch(action, None),
-            Some(Control::Layout(mode)) => {
+            Some(Target::Bar(Control::Launch(action)) | Target::Panel(action)) => {
+                self.launch(action, None)
+            }
+            Some(Target::Bar(Control::Layout(mode))) => {
                 self.core.dispatch_action(match mode {
                     LayoutMode::Grid => Action::SetLayoutGrid,
                     LayoutMode::Split => Action::SetLayoutSplit,
@@ -305,7 +317,7 @@ impl NestedCompositor {
                 });
                 self.sync_layout_and_configure();
             }
-            Some(Control::Background) | None => {}
+            Some(Target::Bar(Control::Background) | Target::Backdrop) | None => {}
         }
         owned
     }
@@ -351,13 +363,13 @@ fn cursor_pixels() -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use ButtonState::{Pressed, Released};
-    use Control::Launch;
+    use Target::Panel;
 
     #[test]
     fn launcher_captures_only_a_matching_press_and_release() {
         let mut desktop = Desktop::default();
-        let files = Some(Launch(LaunchAction::Files));
-        let terminal = Some(Launch(LaunchAction::Terminal));
+        let files = Some(Panel(LaunchAction::Files));
+        let terminal = Some(Panel(LaunchAction::Terminal));
         assert_eq!(desktop.press.update(Pressed, None), (false, None));
         assert_eq!(desktop.press.update(Released, files), (false, None));
         assert_eq!(desktop.press.update(Pressed, terminal), (true, None));

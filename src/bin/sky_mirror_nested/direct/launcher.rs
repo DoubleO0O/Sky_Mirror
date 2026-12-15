@@ -45,19 +45,24 @@ impl Launcher {
     pub(crate) const HEIGHT: i32 = 296;
 
     /// 居中显示，低分辨率按比例缩小，保留少量屏幕边距。
-    pub(crate) fn bounds(size: Size<i32, Physical>) -> Rectangle<i32, Physical> {
+    pub(crate) fn bounds(mut size: Size<i32, Physical>, has_bar: bool) -> Rectangle<i32, Physical> {
+        // 顶栏可见时必须在工作区内居中；窄屏不能让面板遮住状态栏。
+        let top = if has_bar { StatusBar::HEIGHT } else { 0 };
+        size.h -= top;
         let fit = |extent: i32, natural: i32| f64::from(extent - extent / 24) / f64::from(natural);
         let scale = fit(size.w, Self::WIDTH)
             .min(fit(size.h, Self::HEIGHT))
             .clamp(0.0, 1.0);
         let w = (f64::from(Self::WIDTH) * scale).round() as i32;
         let h = (f64::from(Self::HEIGHT) * scale).round() as i32;
-        Rectangle::new(((size.w - w) / 2, (size.h - h) / 2).into(), (w, h).into())
+        Rectangle::new(
+            ((size.w - w) / 2, top + (size.h - h) / 2).into(),
+            (w, h).into(),
+        )
     }
 
     /// 物理坐标反投影到真实绘制矩形，忽略圆角空白、快捷键提示及无效坐标。
-    pub(crate) fn hit_test(size: Size<i32, Physical>, x: f64, y: f64) -> Option<LaunchAction> {
-        let area = Self::bounds(size);
+    pub(crate) fn hit_test(area: Rectangle<i32, Physical>, x: f64, y: f64) -> Option<LaunchAction> {
         if area.size.w == 0 || area.size.h == 0 {
             return None;
         }
@@ -257,13 +262,20 @@ mod tests {
     #[test]
     fn only_application_buttons_accept_clicks_at_native_and_scaled_sizes() {
         // 在不同屏幕上投影同一组纹理点；退出提示、两按钮间距及圆角均不触发启动。
-        for size in [(1280, 720), (800, 601), (370, 240), (520, 200)].map(Size::from) {
-            let bounds = Launcher::bounds(size);
-            assert!(bounds.loc.x >= 0 && bounds.loc.y >= 0);
+        for (size, bar) in [
+            ((1280, 720), false),
+            ((800, 601), true),
+            ((370, 240), false),
+            ((520, 200), false),
+            ((640, 360), true),
+        ] {
+            let bounds = Launcher::bounds(size.into(), bar);
+            assert!(bounds.loc.x >= 0 && bounds.loc.y >= if bar { StatusBar::HEIGHT } else { 0 });
+            assert!(bounds.loc.y + bounds.size.h <= size.1);
             assert!(bounds.size.w <= Launcher::WIDTH && bounds.size.h <= Launcher::HEIGHT);
             let hit = |x: f64, y: f64| {
                 Launcher::hit_test(
-                    size,
+                    bounds,
                     f64::from(bounds.loc.x)
                         + x * f64::from(bounds.size.w) / f64::from(Launcher::WIDTH),
                     f64::from(bounds.loc.y)
@@ -281,7 +293,10 @@ mod tests {
             assert_eq!(hit(280.0, 265.0), None);
             assert_eq!(hit(f64::NAN, 138.0), None);
         }
-        assert_eq!(Launcher::hit_test((0, 0).into(), 0.0, 0.0), None);
+        assert_eq!(
+            Launcher::hit_test(Launcher::bounds((0, 0).into(), false), 0.0, 0.0),
+            None
+        );
     }
 
     #[test]

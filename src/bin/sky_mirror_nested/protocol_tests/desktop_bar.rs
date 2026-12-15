@@ -3,6 +3,24 @@ use super::*;
 use crate::direct::Offscreen;
 
 #[test]
+fn dragging_between_two_buttons_for_the_same_action_cannot_launch_a_client() {
+    let (mut display, mut state) = server();
+    state.desktop = Some(desktop::Desktop::default());
+    let mut client = TestClient::connect(&mut display, &mut state);
+    client.open_window(&mut display, &mut state);
+    alt(&mut state, XKB_KEY_SLASH);
+    // 从顶栏终端按钮拖到面板的终端按钮。先检查身份，避免 Red 真正启动应用。
+    state.move_pointer((640., 22.).into(), 1);
+    let bar = state.desktop_target().unwrap();
+    assert!(state.launcher_button(0x110, ButtonState::Pressed));
+    state.move_pointer((245., 287.).into(), 2);
+    let panel = state.desktop_target().unwrap();
+    assert_ne!(bar, panel, "不能只按启动动作匹配按下和释放");
+    assert!(state.launcher_button(0x110, ButtonState::Released));
+    assert!(state.help_visible);
+}
+
+#[test]
 fn direct_help_keeps_covered_buttons_keys_and_divider_from_the_client() {
     let (mut display, mut state) = server();
     state.desktop = Some(desktop::Desktop::default());
