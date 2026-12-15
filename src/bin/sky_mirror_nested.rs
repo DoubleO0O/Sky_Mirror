@@ -1197,7 +1197,17 @@ mod linux_nested {
                     self.core.compositor.remove_window(id);
                     self.sync_layout_and_configure();
                 }
-                _ if previous != current => self.sync_pointer_focus(),
+                // 客户区只改变该根表面内的坐标变换，格子边界不变。抓取期间
+                // 发送目标可能不同于悬停目标，仍由 Smithay 重新投递。
+                _ if previous != current
+                    && self.seat.get_pointer().is_some_and(|pointer| {
+                        pointer.is_grabbed()
+                            || pointer.current_focus().as_ref()
+                                == Some(window.toplevel.wl_surface())
+                    }) =>
+                {
+                    self.sync_pointer_focus();
+                }
                 _ => {}
             }
         }
@@ -2791,6 +2801,7 @@ mod linux_nested {
             enter_serial: Option<u32>,
             pressed: Vec<u32>,
             pointer_presses: usize,
+            pointer_motions: usize,
             pointer_position: Option<(f64, f64)>,
             activated: bool,
             sizes: Vec<(i32, i32)>,
@@ -2827,6 +2838,9 @@ mod linux_nested {
                 _: &Connection,
                 _: &QueueHandle<Self>,
             ) {
+                if matches!(event, wl_pointer::Event::Motion { .. }) {
+                    state.pointer_motions += 1;
+                }
                 match event {
                     wl_pointer::Event::Enter {
                         surface_x,
@@ -3919,6 +3933,48 @@ mod linux_nested {
             surface.commit();
             client.pump(&mut display, &mut state);
             assert_eq!(client.events.pointer_position, Some((89., 130.)));
+        }
+
+        #[test]
+        fn only_the_hovered_root_receives_motion_for_geometry_changes() {
+            // 两个独立客户端分屏。鼠标停在 A 的中心，只有 B 改变客户区。
+            let (mut display, mut state) = server();
+            alt(&mut state, XKB_KEY_S);
+            let mut clients = Vec::new();
+            let mut roles = Vec::new();
+            for _ in 0..2 {
+                let mut client = TestClient::connect(&mut display, &mut state);
+                let qh = client.queue.handle();
+                client.events.seat.as_ref().unwrap().get_pointer(&qh, ());
+                let (surface, shell) = client.xdg_surface();
+                let top = shell.get_toplevel(&qh, ());
+                surface.commit();
+                client.pump(&mut display, &mut state);
+                client.attach_shm(&surface, 320, 240);
+                client.pump_accepted_image(&mut display, &mut state);
+                clients.push(client);
+                roles.push((surface, shell, top));
+            }
+            state.move_pointer((200., 300.).into(), 1);
+            clients[0].pump(&mut display, &mut state);
+            assert_eq!(clients[0].events.pointer_position, Some((160., 120.)));
+            let before = clients[0].events.pointer_motions;
+            for x in 1..=12 {
+                roles[1].1.set_window_geometry(x, 10, 200, 160);
+                roles[1].0.commit();
+                clients[1].pump(&mut display, &mut state);
+                clients[0].pump(&mut display, &mut state);
+            }
+            assert_eq!(
+                clients[0].events.pointer_motions, before,
+                "B 更新几何不应给 A 发送重复移动"
+            );
+            // A 改几何时，静止指针的局部坐标必须仍能跟随更新。
+            roles[0].1.set_window_geometry(16, 10, 200, 160);
+            roles[0].0.commit();
+            clients[0].pump(&mut display, &mut state);
+            assert_eq!(clients[0].events.pointer_motions, before + 1);
+            assert_eq!(clients[0].events.pointer_position, Some((116., 90.)));
         }
 
         #[test]
