@@ -1,5 +1,9 @@
-//! 空桌面启动面板。仅负责纹理和命中几何，是否展示及启动客户端由会话循环决定。
-//! Cairo 使用 Fontconfig 提供的 DejaVu Sans，字形缺失时由系统选择后备字体。
+//! 独立会话的启动面板与状态栏。绘制与命中使用同一套几何，启动权限留在会话循环。
+//! Cairo 使用 DejaVu Sans，实际字形覆盖受当前字体限制。
+
+#[path = "bar.rs"]
+mod bar;
+pub(crate) use bar::{Control, StatusBar};
 
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -72,15 +76,19 @@ impl Launcher {
     pub(crate) fn rasterize(hover: Option<LaunchAction>) -> Result<Vec<u8>> {
         let surface = ImageSurface::create(Format::ARgb32, Self::WIDTH, Self::HEIGHT)?;
         paint(&Context::new(&surface)?, hover)?;
-        let mut pixels = surface.take_data()?.to_vec();
-        // Cairo 以本机字节序写入 ARGB32，显式统一上传格式。
-        if cfg!(target_endian = "big") {
-            for pixel in pixels.as_chunks_mut::<4>().0 {
-                pixel.reverse();
-            }
-        }
-        Ok(pixels)
+        argb_pixels(surface)
     }
+}
+
+/// Cairo 按本机字节序写入 ARGB32，上传 GLES 前统一字节序。
+fn argb_pixels(surface: ImageSurface) -> Result<Vec<u8>> {
+    let mut pixels = surface.take_data()?.to_vec();
+    if cfg!(target_endian = "big") {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.reverse();
+        }
+    }
+    Ok(pixels)
 }
 
 fn ink(ctx: &Context, rgb: u32) {

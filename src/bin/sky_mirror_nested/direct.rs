@@ -10,7 +10,7 @@ mod offscreen;
 #[path = "direct/scanout.rs"]
 mod scanout;
 
-pub(crate) use launcher::{LaunchAction, Launcher};
+pub(crate) use launcher::{Control, LaunchAction, Launcher, StatusBar};
 pub(crate) use offscreen::Offscreen;
 
 use std::{

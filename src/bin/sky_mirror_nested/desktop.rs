@@ -1,7 +1,10 @@
 //! 独立会话没有宿主窗口提供的光标。面板和光标在输出坐标绘制，不加入 Core 布局。
 
 use super::{clients::SessionClients, *};
-use crate::direct::{LaunchAction, Launcher};
+use crate::{
+    core::workspace::SlotStackSummary,
+    direct::{Control, LaunchAction, Launcher, StatusBar},
+};
 use smithay::backend::{allocator::Fourcc, renderer::ImportMem};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -13,15 +16,11 @@ enum Press {
     #[default]
     None,
     Cancelled,
-    Button(LaunchAction),
+    Button(Control),
 }
 
 impl Press {
-    fn update(
-        &mut self,
-        state: ButtonState,
-        target: Option<LaunchAction>,
-    ) -> (bool, Option<LaunchAction>) {
+    fn update(&mut self, state: ButtonState, target: Option<Control>) -> (bool, Option<Control>) {
         match state {
             ButtonState::Pressed => {
                 if matches!(self, Self::None)
@@ -45,6 +44,7 @@ impl Press {
 pub(super) struct Desktop {
     pub(super) clients: SessionClients,
     panels: HashMap<Option<LaunchAction>, GlesTexture>,
+    bar: Option<(StatusBar, GlesTexture)>,
     cursor: Option<GlesTexture>,
     press: Press,
 }
@@ -61,14 +61,15 @@ impl Desktop {
         self.press = Press::None;
     }
 
-    /// 列表先放前景光标。面板只在没有可见窗口时出现，命中与绘制共用同一几何。
+    /// 光标单独返回，始终绘制在弹窗上方。状态栏与空桌面面板在弹窗下方。
     pub(super) fn elements(
         &mut self,
         renderer: &mut GlesRenderer,
         size: Size<i32, Physical>,
         pos: Point<f64, Logical>,
         empty: bool,
-    ) -> Result<Vec<Element>> {
+        status: Option<StatusBar>,
+    ) -> Result<(Element, Vec<Element>)> {
         let mut result = Vec::with_capacity(2);
         if self.cursor.is_none() {
             self.cursor = Some(renderer.import_memory(
@@ -78,20 +79,48 @@ impl Desktop {
                 false,
             )?);
         }
-        if let Some(cursor) = self.cursor.as_ref() {
-            result.push(TextureRenderElement::from_static_texture(
-                Id::new(),
-                renderer.context_id(),
-                (pos.x.floor() - 2., pos.y.floor() - 2.),
-                cursor.clone(),
-                1,
-                Transform::Normal,
-                None,
-                None,
-                None,
-                None,
-                Kind::Cursor,
-            ));
+        let cursor = self.cursor.as_ref().ok_or("未能创建光标纹理")?;
+        let cursor = TextureRenderElement::from_static_texture(
+            Id::new(),
+            renderer.context_id(),
+            (pos.x.floor() - 2., pos.y.floor() - 2.),
+            cursor.clone(),
+            1,
+            Transform::Normal,
+            None,
+            None,
+            None,
+            None,
+            Kind::Cursor,
+        );
+        if let Some(status) = status {
+            // 单项缓存。普通移动和应用重绘复用 GPU 纹理，标题、焦点或悬停变化时替换。
+            if self.bar.as_ref().is_none_or(|(old, _)| *old != status) {
+                let texture = renderer.import_memory(
+                    &status.rasterize()?,
+                    Fourcc::Argb8888,
+                    (status.width, StatusBar::HEIGHT).into(),
+                    false,
+                )?;
+                self.bar = Some((status, texture));
+            }
+            if let Some((_, texture)) = &self.bar {
+                result.push(TextureRenderElement::from_static_texture(
+                    Id::new(),
+                    renderer.context_id(),
+                    (0., 0.),
+                    texture.clone(),
+                    1,
+                    Transform::Normal,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ));
+            }
+        } else {
+            self.bar = None;
         }
         if empty {
             let hover = Launcher::hit_test(size, pos.x, pos.y);
@@ -123,11 +152,51 @@ impl Desktop {
                 Kind::Unspecified,
             ));
         }
-        Ok(result)
+        Ok((cursor, result))
     }
 }
 
 impl NestedCompositor {
+    /// 焦点标题只从当前可见布局对应的记录获取，隐藏的非空格另行计数。
+    pub(super) fn status_bar(
+        &self,
+        placements: &[(u8, WindowId, Rect)],
+        summaries: &[SlotStackSummary],
+    ) -> Option<StatusBar> {
+        if self.bar_height() == 0 || !self.host_focused {
+            return None;
+        }
+        let occupied = summaries
+            .iter()
+            .filter(|s| s.active_window.is_some())
+            .count();
+        if occupied == 0 {
+            return None;
+        }
+        let focused = placements
+            .iter()
+            .find(|(_, id, _)| Some(*id) == self.core.compositor.focus.window);
+        let title = focused
+            .and_then(|(_, id, _)| self.core.registry.get(*id))
+            .map(|record| {
+                if record.title.is_empty() {
+                    record.app_id.as_deref().unwrap_or("Untitled")
+                } else {
+                    record.title.as_str()
+                }
+            })
+            .unwrap_or("No visible window");
+        let width = self.output_size.width as i32;
+        Some(StatusBar {
+            width,
+            title: title.to_owned(),
+            layout: self.core.compositor.current_workspace()?.layout,
+            slot: focused.map(|(slot, _, _)| *slot),
+            hidden: occupied.saturating_sub(placements.len()),
+            hover: StatusBar::hit(width, self.pointer_location.x, self.pointer_location.y),
+        })
+    }
+
     pub(super) fn launch(&mut self, action: LaunchAction, slot: Option<u8>) {
         let Some(desktop) = &mut self.desktop else {
             return;
@@ -145,29 +214,58 @@ impl NestedCompositor {
         }
     }
 
+    /// 有菜单或已在客户端按下时，释放仍归原目标。状态栏不接管在途抓取。
+    fn desktop_target(&self) -> Option<Control> {
+        let pos = self.pointer_location;
+        if !self.host_focused
+            || self.help_visible
+            || self.dragging_divider
+            || !self.forwarded_buttons.is_empty()
+            || self.popup_owner().is_some()
+            || self.seat.get_pointer().is_some_and(|p| p.is_grabbed())
+            || self.popup_under(pos).is_some()
+        {
+            return None;
+        }
+        let width = self.output_size.width as i32;
+        let workspace = self.core.compositor.current_workspace()?;
+        if self.bar_height() > 0
+            && let Some(control) = StatusBar::hit(width, pos.x, pos.y)
+            && workspace
+                .slots
+                .iter()
+                .any(|slot| workspace.slot_window(slot.id).is_some())
+        {
+            return Some(control);
+        }
+        if self.current_placements().is_empty() {
+            let size = (width, self.output_size.height as i32).into();
+            return Launcher::hit_test(size, pos.x, pos.y).map(Control::Launch);
+        }
+        None
+    }
+
     /// 只接管左键在可见按钮上的完整点击，不干扰真实客户端的按键或分隔线拖动。
     pub(super) fn launcher_button(&mut self, code: u32, state: ButtonState) -> bool {
         if code != 0x110 || self.desktop.is_none() {
             return false;
         }
-        let pos = self.pointer_location;
-        let target =
-            if self.host_focused && !self.help_visible && self.current_placements().is_empty() {
-                let size = (
-                    self.output_size.width as i32,
-                    self.output_size.height as i32,
-                )
-                    .into();
-                Launcher::hit_test(size, pos.x, pos.y)
-            } else {
-                None
-            };
+        let target = self.desktop_target();
         let Some(desktop) = &mut self.desktop else {
             return false;
         };
         let (owned, action) = desktop.press.update(state, target);
-        if let Some(action) = action {
-            self.launch(action, None);
+        match action {
+            Some(Control::Launch(action)) => self.launch(action, None),
+            Some(Control::Layout(mode)) => {
+                self.core.dispatch_action(match mode {
+                    LayoutMode::Grid => Action::SetLayoutGrid,
+                    LayoutMode::Split => Action::SetLayoutSplit,
+                    LayoutMode::Fullscreen => Action::SetLayoutFullscreen,
+                });
+                self.sync_layout_and_configure();
+            }
+            Some(Control::Background) | None => {}
         }
         owned
     }
@@ -213,26 +311,24 @@ fn cursor_pixels() -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use ButtonState::{Pressed, Released};
-    use LaunchAction::{Files, Terminal};
+    use Control::Launch;
 
     #[test]
     fn launcher_captures_only_a_matching_press_and_release() {
         let mut desktop = Desktop::default();
+        let files = Some(Launch(LaunchAction::Files));
+        let terminal = Some(Launch(LaunchAction::Terminal));
         assert_eq!(desktop.press.update(Pressed, None), (false, None));
-        assert_eq!(desktop.press.update(Released, Some(Files)), (false, None));
-        assert_eq!(desktop.press.update(Pressed, Some(Terminal)), (true, None));
-        assert_eq!(desktop.press.update(Released, Some(Files)), (true, None));
-        desktop.press.update(Pressed, Some(Terminal));
+        assert_eq!(desktop.press.update(Released, files), (false, None));
+        assert_eq!(desktop.press.update(Pressed, terminal), (true, None));
+        assert_eq!(desktop.press.update(Released, files), (true, None));
+        desktop.press.update(Pressed, terminal);
         desktop.cancel_press();
-        assert_eq!(desktop.press.update(Released, Some(Terminal)), (true, None));
-        desktop.press.update(Pressed, Some(Files));
-        assert_eq!(
-            desktop.press.update(Released, Some(Files)),
-            (true, Some(Files))
-        );
-        assert_eq!(desktop.press.update(Released, Some(Files)), (false, None));
+        assert_eq!(desktop.press.update(Released, terminal), (true, None));
+        desktop.press.update(Pressed, files);
+        assert_eq!(desktop.press.update(Released, files), (true, files));
+        assert_eq!(desktop.press.update(Released, files), (false, None));
     }
-
     #[test]
     fn cursor_has_clear_background_and_a_visible_tip() {
         let pixels = cursor_pixels().unwrap();

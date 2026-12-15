@@ -59,7 +59,7 @@ impl NestedCompositor {
     }
 
     /// xdg_positioner 坐标以父窗口的 window_geometry 原点为准。
-    /// 使用整个输出作为可调整区域，菜单可以越过分屏边界。
+    /// 使用去除状态栏的工作区作为可调整区域，菜单可以越过分屏边界。
     pub(super) fn position_popup(
         &self,
         surface: &PopupSurface,
@@ -87,10 +87,10 @@ impl NestedCompositor {
         }
         let parent = window_origin(rect) + get_popup_toplevel_coords(&kind);
         let bounds = Rectangle::new(
-            (-parent.x, -parent.y).into(),
+            (-parent.x, self.bar_height() as i32 - parent.y).into(),
             (
                 self.output_size.width as i32,
-                self.output_size.height as i32,
+                self.layout_size().height as i32,
             )
                 .into(),
         );

@@ -712,8 +712,25 @@ mod linux_nested {
                 .change_current_state(Some(mode), None, None, None);
         }
 
-        /// 计算某槽位扣除间距后的内容矩形。
-        fn inset_rect(&self, rect: Rect) -> Rect {
+        /// 独立会话从输出顶部预留状态栏。嵌套窗口和小输出仍使用完整客户区。
+        fn bar_height(&self) -> u32 {
+            #[cfg(feature = "smithay-session")]
+            if self.desktop.is_some() && crate::direct::StatusBar::fits(self.output_size) {
+                return crate::direct::StatusBar::HEIGHT as u32;
+            }
+            0
+        }
+
+        fn layout_size(&self) -> OutputSize {
+            OutputSize {
+                width: self.output_size.width,
+                height: self.output_size.height - self.bar_height(),
+            }
+        }
+
+        /// 布局结果以工作区为原点。配置、渲染、动画与命中都在这里转为输出坐标。
+        fn inset_rect(&self, mut rect: Rect) -> Rect {
+            rect.y += self.bar_height() as i32;
             let gap = self.config.theme.slot_gap_px;
             let double_gap = gap.saturating_mul(2);
             if rect.width <= double_gap + 16 || rect.height <= double_gap + 16 {
@@ -731,7 +748,7 @@ mod linux_nested {
         fn current_placements(&self) -> Vec<(u8, WindowId, Rect)> {
             self.core
                 .compositor
-                .current_layout(self.output_size)
+                .current_layout(self.layout_size())
                 .into_iter()
                 .map(|p| (p.slot, p.window, self.inset_rect(p.rect)))
                 .collect()
@@ -742,16 +759,18 @@ mod linux_nested {
             let size = self.core.compositor.current_output_size();
             // 只在输出尺寸变化时强制通知所有窗口。隐藏窗口先取输出内容区，
             // 重新可见时再由 placement 给出槽位的精确尺寸。
-            let resized_bounds = (size != self.output_size).then(|| {
+            let resized = size != self.output_size;
+            self.output_size = size;
+            let area = self.layout_size();
+            let resized_bounds = resized.then(|| {
                 let bounds = self.inset_rect(Rect {
                     x: 0,
                     y: 0,
-                    width: size.width,
-                    height: size.height,
+                    width: area.width,
+                    height: area.height,
                 });
                 (bounds.width as i32, bounds.height as i32)
             });
-            self.output_size = size;
             // 先在 Core 中校准可见焦点。Activated、键盘、关闭请求和边框共用同一个窗口。
             // 隐藏槽位可能刚被新窗口或快捷键选中。旧的键盘目标只作候选，
             // 由 Core 用本次布局判断它是否仍可见。
@@ -764,7 +783,7 @@ mod linux_nested {
             let placements = self
                 .core
                 .compositor
-                .layout_with_visible_focus(size, previous);
+                .layout_with_visible_focus(area, previous);
             let focused_win = self.core.compositor.focus.window;
             let mut placed_sizes: Vec<(WindowId, (i32, i32))> =
                 Vec::with_capacity(placements.len());
@@ -1180,8 +1199,15 @@ mod linux_nested {
                 return;
             };
             let event = BackendEvent::ApplicationLabelsChanged { window, labels };
-            self.core
+            let changed = self
+                .core
                 .handle_command(BackendEventTranslator::translate(event));
+            if matches!(changed, CommandResult::ApplicationLabelsUpdated(true))
+                && self.bar_height() > 0
+                && self.core.compositor.focus.window == Some(window)
+            {
+                self.needs_redraw = true;
+            }
         }
 
         /// 映射只通过 Core 分配槽位，保持同一角色在取消映射与重映射之间的身份。
@@ -1689,7 +1715,10 @@ mod linux_nested {
 
         /// 若指针位于 Split 分割线抓取区内，进入拖拽状态。
         fn begin_divider_drag(&mut self, button: u32) -> bool {
-            if !divider_press_allowed(button) || !self.is_split_layout() {
+            if !divider_press_allowed(button)
+                || !self.is_split_layout()
+                || self.pointer_location.y < f64::from(self.bar_height())
+            {
                 return false;
             }
             let hit = hit_divider(
@@ -1831,6 +1860,8 @@ mod linux_nested {
             {
                 let menus = self.popup_elements(renderer);
                 #[cfg(feature = "smithay-session")]
+                let status = self.status_bar(&placements, &summaries);
+                #[cfg(feature = "smithay-session")]
                 let overlay = self
                     .desktop
                     .as_mut()
@@ -1840,6 +1871,7 @@ mod linux_nested {
                             output_phys,
                             self.pointer_location,
                             placements.is_empty() && !self.help_visible,
+                            status,
                         )
                     })
                     .transpose()?;
@@ -2048,6 +2080,17 @@ mod linux_nested {
                     }
                 }
 
+                // 菜单可跨窗口。若客户端不接受弹窗避让，仍按真实层次命中菜单，
+                // 状态栏位于菜单下方，软件光标永远在最前。
+                #[cfg(feature = "smithay-session")]
+                if let Some((_, controls)) = &overlay {
+                    draw_render_elements::<GlesRenderer, _, _>(
+                        &mut frame,
+                        1.0,
+                        controls,
+                        &[output_damage],
+                    )?;
+                }
                 if !menus.is_empty() {
                     draw_render_elements::<GlesRenderer, _, _>(
                         &mut frame,
@@ -2057,11 +2100,11 @@ mod linux_nested {
                     )?;
                 }
                 #[cfg(feature = "smithay-session")]
-                if let Some(overlay) = overlay {
+                if let Some((cursor, _)) = overlay {
                     draw_render_elements::<GlesRenderer, _, _>(
                         &mut frame,
                         1.0,
-                        &overlay,
+                        &[cursor],
                         &[output_damage],
                     )?;
                 }
@@ -3506,6 +3549,9 @@ mod linux_nested {
 
         #[cfg(feature = "smithay-session")]
         mod first_image;
+
+        #[cfg(feature = "smithay-session")]
+        mod desktop_bar;
 
         #[test]
         fn xdg_labels_do_not_survive_unmap_or_revive_on_single_field_updates() {
