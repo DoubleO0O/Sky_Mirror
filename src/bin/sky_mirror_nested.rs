@@ -2207,6 +2207,9 @@ mod linux_nested {
             with_states(surface, |states| {
                 let mut attrs = states.cached_state.get::<SurfaceAttributes>();
                 let current = attrs.current();
+                // 顶层自行导入整张 SHM 图像并重绘整帧，不经过 Smithay 的损伤消费路径。
+                // 未映射时也要消费本次损伤。将来若做增量更新，须改为转交给渲染器。
+                current.damage.clear();
                 if let Some(assignment) = current.buffer.take() {
                     match assignment {
                         BufferAssignment::NewBuffer(buf) => {
@@ -3056,9 +3059,9 @@ mod linux_nested {
                 } = event
                 {
                     match interface.as_str() {
-                        // wl_surface 的 transform 和 scale 请求分别从 v2 与 v3 起可用。
+                        // wl_surface 的 transform、scale、damage_buffer 分别从 v2、v3、v4 起可用。
                         "wl_compositor" => {
-                            state.compositor = Some(registry.bind(name, version.min(3), qh, ()))
+                            state.compositor = Some(registry.bind(name, version.min(4), qh, ()))
                         }
                         "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
                         "xdg_wm_base" => {
@@ -3841,6 +3844,16 @@ mod linux_nested {
             }
         }
 
+        /// 单窗口协议用例直接检查 Smithay 保存的当前损伤，不能用是否重画推测它已被消费。
+        fn committed_damage_count(state: &NestedCompositor) -> usize {
+            assert_eq!(state.windows.len(), 1);
+            let surface = state.windows.values().next().unwrap().toplevel.wl_surface();
+            with_states(surface, |states| {
+                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                attrs.current().damage.len()
+            })
+        }
+
         #[test]
         fn empty_role_commits_configure_without_scheduling_a_frame() {
             // 清掉启动时的首帧请求。未映射角色没有像素，仍须及时响应 XDG 握手。
@@ -3853,6 +3866,7 @@ mod linux_nested {
             state.needs_redraw = false;
             surface.frame(&qh, 63);
             for _ in 0..3 {
+                surface.damage(0, 0, 1, 1);
                 surface.commit();
                 client.pump(&mut display, &mut state);
                 assert_eq!(client.events.configures, 1);
@@ -3862,6 +3876,8 @@ mod linux_nested {
                 );
                 assert!(client.events.frames.is_empty());
             }
+
+            assert_eq!(committed_damage_count(&state), 0, "无图提交遗留了损伤");
 
             // 其它事件已经请求的帧不能被清除，首次提交像素仍要调度并保留等待中的回调。
             state.needs_redraw = true;
@@ -3886,9 +3902,11 @@ mod linux_nested {
             assert!(state.needs_redraw);
             state.needs_redraw = false;
             surface.attach(None, 0, 0);
+            surface.damage_buffer(0, 0, 1, 1);
             surface.commit();
             client.pump(&mut display, &mut state);
             assert!(state.needs_redraw);
+            assert_eq!(committed_damage_count(&state), 0, "取消映射遗留了损伤");
             state.needs_redraw = false;
             let count = client.events.configures;
             surface.commit();

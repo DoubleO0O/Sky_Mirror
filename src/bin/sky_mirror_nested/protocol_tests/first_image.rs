@@ -155,10 +155,18 @@ fn repeated_attach_cannot_release_an_image_still_waiting_for_import()
         surface.commit();
         client.pump(&mut display, &mut state);
         // 同一个 wl_buffer 仍是下一帧的数据源，不能在它最后一次被读取前通知客户端复写。
+        surface.frame(&client.queue.handle(), 71);
         let image = client.attach_shm(&surface, 128, 96);
-        surface.attach(Some(&image), 0, 0);
-        surface.commit();
-        client.pump(&mut display, &mut state);
+        for x in 0..64 {
+            surface.attach(Some(&image), 0, 0);
+            surface.damage(x, 0, 1, 1);
+            surface.damage_buffer(x, 1, 1, 1);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+        }
+        // 重复挂载同一缓冲并上报损伤，release 前不改写共享像素。损伤不能随提交次数累积。
+        assert_eq!(committed_damage_count(&state), 0, "待导入窗口遗留了损伤");
+        assert!(client.events.frames.is_empty());
         assert!(
             client.events.released.is_empty(),
             "重复 attach 提前归还仍在排队的图像"
@@ -169,6 +177,25 @@ fn repeated_attach_cannot_release_an_image_still_waiting_for_import()
         output.draw(|r, t| state.paint_scene(r, t, size))?;
         client.pump(&mut display, &mut state);
         assert_eq!(client.events.released, [image]);
+        assert!(client.events.frames.is_empty());
+        let mut batch = FrameBatch::default();
+        state.collect_frame_callbacks(&mut batch);
+        batch.presented(state.start_time.elapsed());
+        client.pump(&mut display, &mut state);
+        assert_eq!(client.events.frames, [71]);
+
+        // 已导入后只提交损伤也不应保留历史或再次释放缓冲。
+        for x in 0..64 {
+            state.needs_redraw = false;
+            surface.damage_buffer(x, 0, 1, 1);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert!(state.needs_redraw, "消费损伤不能取消已映射窗口的重绘");
+        }
+        assert_eq!(committed_damage_count(&state), 0, "已导入窗口遗留了损伤");
+        assert!(state.pending_imports.is_empty());
+        assert_eq!(client.events.released.len(), 1);
+        assert_eq!(client.events.frames, [71]);
         Ok(())
     })
 }
