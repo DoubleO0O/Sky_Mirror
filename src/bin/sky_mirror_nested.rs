@@ -105,7 +105,7 @@ mod linux_nested {
         },
         config::{ConfigFileState, ConfigFileWatcher, RgbaColor, SkyMirrorConfig, ThemeConfig},
         focus::FocusState,
-        layout::{LayoutEngine, OutputSize, Rect},
+        layout::{OutputSize, Rect},
         pointer_geometry::{hit_divider, ratio_from_drag_x},
         session::{SessionState, workspace_from_session, workspace_to_session},
         state::State,
@@ -648,11 +648,9 @@ mod linux_nested {
 
         /// 计算当前工作区全部可见槽位布局。
         fn current_placements(&self) -> Vec<(u8, WindowId, Rect)> {
-            let Some(ws) = self.core.compositor.current_workspace() else {
-                return Vec::new();
-            };
-            let focus_slot = Some(self.core.compositor.focus.slot);
-            LayoutEngine::compute_workspace_with_focus(ws, focus_slot, self.output_size)
+            self.core
+                .compositor
+                .current_layout(self.output_size)
                 .into_iter()
                 .map(|p| (p.slot, p.window, self.inset_rect(p.rect)))
                 .collect()
@@ -673,12 +671,15 @@ mod linux_nested {
                 (bounds.width as i32, bounds.height as i32)
             });
             self.output_size = size;
-            let placements = self.current_placements();
+            // 先在 Core 中校准可见焦点。Activated、键盘、关闭请求和边框共用同一个窗口。
+            let placements = self.core.compositor.layout_with_visible_focus(size);
             let focused_win = self.core.compositor.focus.window;
             let mut placed_sizes: Vec<(WindowId, (i32, i32))> =
                 Vec::with_capacity(placements.len());
 
-            for (_slot, win_id, rect) in placements {
+            for placement in placements {
+                let win_id = placement.window;
+                let rect = self.inset_rect(placement.rect);
                 if self.config.animation.enabled {
                     self.anim.set_layout_target(win_id, rect_to_anim(rect));
                 }
@@ -2340,6 +2341,8 @@ mod linux_nested {
             manager: Option<wl_data_device_manager::WlDataDeviceManager>,
             selection: Option<wl_data_offer::WlDataOffer>,
             enter_serial: Option<u32>,
+            pressed: Vec<u32>,
+            activated: bool,
             sizes: Vec<(i32, i32)>,
             closes: usize,
             decorations: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
@@ -2456,8 +2459,15 @@ mod linux_nested {
             ) {
                 match event {
                     xdg_toplevel::Event::Close => state.closes += 1,
-                    xdg_toplevel::Event::Configure { width, height, .. } => {
-                        state.sizes.push((width, height))
+                    xdg_toplevel::Event::Configure {
+                        width,
+                        height,
+                        states,
+                    } => {
+                        state.sizes.push((width, height));
+                        state.activated = states.chunks_exact(4).any(|bytes| {
+                            bytes == (xdg_toplevel::State::Activated as u32).to_ne_bytes()
+                        });
                     }
                     _ => {}
                 }
@@ -2473,8 +2483,15 @@ mod linux_nested {
                 _: &Connection,
                 _: &QueueHandle<Self>,
             ) {
-                if let wl_keyboard::Event::Enter { serial, .. } = event {
-                    state.enter_serial = Some(serial);
+                match event {
+                    wl_keyboard::Event::Enter { serial, .. } => state.enter_serial = Some(serial),
+                    wl_keyboard::Event::Leave { .. } => state.enter_serial = None,
+                    wl_keyboard::Event::Key {
+                        key,
+                        state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed),
+                        ..
+                    } => state.pressed.push(key),
+                    _ => {}
                 }
             }
         }
@@ -2707,6 +2724,108 @@ mod linux_nested {
             assert!(state.windows.is_empty());
             assert_eq!(state.core.registry.next_id(), 1);
             assert!(state.core.registry.get(1).is_none());
+        }
+
+        /// 经 Nested 的快捷键入口执行完整按下与释放，避免修饰键污染下一次断言。
+        fn alt(state: &mut NestedCompositor, key: u32) {
+            state.handle_compositor_shortcut(XKB_KEY_ALT_L, KeyState::Pressed);
+            assert!(state.handle_compositor_shortcut(key, KeyState::Pressed));
+            assert!(state.handle_compositor_shortcut(key, KeyState::Released));
+            state.handle_compositor_shortcut(XKB_KEY_ALT_L, KeyState::Released);
+        }
+
+        /// 逐条独立连接收取真实 wl_keyboard、xdg_toplevel 事件。按键从 Seat 送入，
+        /// 只证明协议分发，宿主的物理输入和实际高亮另做图形验收。
+        fn assert_key_target(
+            display: &mut Display<NestedCompositor>,
+            state: &mut NestedCompositor,
+            clients: &mut [TestClient],
+            expected: Option<usize>,
+        ) {
+            let keyboard = state.seat.get_keyboard().unwrap();
+            for key_state in [KeyState::Pressed, KeyState::Released] {
+                keyboard.input::<(), _>(
+                    state,
+                    (45_u32 + 8).into(),
+                    key_state,
+                    SERIAL_COUNTER.next_serial(),
+                    0,
+                    |_, _, _| FilterResult::Forward,
+                );
+            }
+            let mut recipients = Vec::new();
+            for (index, client) in clients.iter_mut().enumerate() {
+                client.pump(display, state);
+                for key in client.events.pressed.drain(..) {
+                    recipients.push((index, key));
+                }
+            }
+            assert_eq!(
+                recipients,
+                expected.map(|i| (i, 45)).into_iter().collect::<Vec<_>>(),
+                "x 应只送到当前可见的焦点客户端"
+            );
+            for (index, client) in clients.iter().enumerate() {
+                assert_eq!(
+                    client.events.enter_serial.is_some(),
+                    expected == Some(index)
+                );
+                // 已销毁的 toplevel 不再收到用于撤销 Activated 的 configure。
+                if state
+                    .windows
+                    .values()
+                    .any(|w| w._client_id.as_ref() == Some(&client.server_id))
+                {
+                    assert_eq!(client.events.activated, expected == Some(index));
+                }
+            }
+        }
+
+        #[test]
+        fn split_focus_routes_keys_only_to_visible_clients() {
+            // 准备四个独立客户端，按入场顺序各占一格，保留角色句柄测试主动关闭。
+            let (mut display, mut state) = server();
+            alt(&mut state, XKB_KEY_G);
+            let mut clients = Vec::new();
+            let mut windows = Vec::new();
+            for _ in 0..4 {
+                let mut client = TestClient::connect(&mut display, &mut state);
+                client
+                    .events
+                    .seat
+                    .as_ref()
+                    .unwrap()
+                    .get_keyboard(&client.queue.handle(), ());
+                windows.push(client.open_window());
+                client.pump(&mut display, &mut state);
+                clients.push(client);
+            }
+
+            // 原缺陷在这里把 x 送给第 3/4 格。第 2 格切分屏时仍可见，必须保留。
+            for (key, before, after) in [(XKB_KEY_3, 2, 0), (XKB_KEY_4, 3, 0), (XKB_KEY_2, 1, 1)] {
+                alt(&mut state, XKB_KEY_G);
+                alt(&mut state, key);
+                assert_key_target(&mut display, &mut state, &mut clients, Some(before));
+                alt(&mut state, XKB_KEY_S);
+                assert_key_target(&mut display, &mut state, &mut clients, Some(after));
+                assert_eq!(state.core.compositor.focus.slot as usize, after);
+            }
+
+            // 关掉可见窗口，留下两个隐藏客户端。焦点不可回落到隐藏格，恢复宿主焦点也一样。
+            windows[1].destroy();
+            clients[1].pump(&mut display, &mut state);
+            assert_key_target(&mut display, &mut state, &mut clients, Some(0));
+            windows[0].destroy();
+            clients[0].pump(&mut display, &mut state);
+            state.clear_host_focus();
+            state.restore_host_focus();
+            assert_key_target(&mut display, &mut state, &mut clients, None);
+            assert!(state.core.compositor.focus.window.is_none());
+            assert!(state.seat.get_keyboard().unwrap().current_focus().is_none());
+
+            // 切回四宫格后按固定顺序选中第 3 格。其余角色和 socketpair 随作用域释放。
+            alt(&mut state, XKB_KEY_G);
+            assert_key_target(&mut display, &mut state, &mut clients, Some(2));
         }
 
         #[test]
