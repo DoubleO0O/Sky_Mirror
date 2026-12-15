@@ -33,6 +33,10 @@ mod direct;
 #[cfg(feature = "smithay-linux")]
 #[path = "sky_mirror_nested"]
 mod linux_nested {
+    #[cfg(feature = "smithay-session")]
+    mod clients;
+    #[cfg(feature = "smithay-session")]
+    mod desktop;
     mod popups;
     use std::{
         collections::{HashMap, HashSet},
@@ -143,6 +147,10 @@ mod linux_nested {
     const XKB_KEY_LEFT_BRACE: u32 = 26 + 8;
     const XKB_KEY_RIGHT_BRACE: u32 = 27 + 8;
     const XKB_KEY_ENTER: u32 = 28 + 8;
+    #[cfg(feature = "smithay-session")]
+    const XKB_KEY_E: u32 = 18 + 8;
+    #[cfg(feature = "smithay-session")]
+    const XKB_KEY_ESC: u32 = 1 + 8;
     const XKB_KEY_S: u32 = 31 + 8;
     const XKB_KEY_F: u32 = 33 + 8;
     const XKB_KEY_G: u32 = 34 + 8;
@@ -532,6 +540,8 @@ mod linux_nested {
         dragging_divider: bool,
         divider_drag_button: Option<u32>,
         pending_spawn: Option<PendingSpawn>,
+        #[cfg(feature = "smithay-session")]
+        desktop: Option<desktop::Desktop>,
 
         windows: HashMap<WindowId, ManagedWindow>,
         surface_to_window: HashMap<ObjectId, WindowId>,
@@ -615,6 +625,8 @@ mod linux_nested {
                 dragging_divider: false,
                 divider_drag_button: None,
                 pending_spawn: None,
+                #[cfg(feature = "smithay-session")]
+                desktop: None,
                 config,
                 anim: CardAnimationEngine::new(),
                 windows: HashMap::new(),
@@ -1104,6 +1116,10 @@ mod linux_nested {
 
         /// 映射只通过 Core 分配槽位，保持同一角色在取消映射与重映射之间的身份。
         fn map_window(&mut self, id: WindowId, launch_slot: Option<u8>) {
+            #[cfg(feature = "smithay-session")]
+            if let Some(desktop) = &mut self.desktop {
+                desktop.cancel_press();
+            }
             if !self.core.compositor.assign_window_to_current_workspace(id) {
                 return;
             }
@@ -1183,6 +1199,35 @@ mod linux_nested {
             }
 
             let handled = match keycode {
+                #[cfg(feature = "smithay-session")]
+                XKB_KEY_ESC
+                    if self.desktop.is_some()
+                        && self.modifiers.shift()
+                        && !self.modifiers.ctrl()
+                        && !self.modifiers.super_key() =>
+                {
+                    self.should_quit = true;
+                    true
+                }
+                #[cfg(feature = "smithay-session")]
+                XKB_KEY_E
+                    if self.desktop.is_some()
+                        && !self.modifiers.shift()
+                        && !self.modifiers.ctrl()
+                        && !self.modifiers.super_key() =>
+                {
+                    self.launch(crate::direct::LaunchAction::Files, None);
+                    true
+                }
+                #[cfg(feature = "smithay-session")]
+                XKB_KEY_ENTER if self.desktop.is_some() => {
+                    let slot = self
+                        .modifiers
+                        .shift()
+                        .then_some(self.core.compositor.focus.slot);
+                    self.launch(crate::direct::LaunchAction::Terminal, slot);
+                    true
+                }
                 XKB_KEY_1 => {
                     if self.modifiers.shift() {
                         self.core.move_focused_window_to_slot(0);
@@ -1342,6 +1387,10 @@ mod linux_nested {
         }
 
         fn clear_input_state(&mut self) {
+            #[cfg(feature = "smithay-session")]
+            if let Some(desktop) = &mut self.desktop {
+                desktop.reset_press();
+            }
             clear_input_state_values(&mut self.modifiers, &mut self.consumed_shortcuts);
             self.dragging_divider = false;
             self.divider_drag_button = None;
@@ -1392,6 +1441,10 @@ mod linux_nested {
                     self.move_pointer(self.pointer_location + event.delta(), event.time_msec());
                 }
                 SmithayInputEvent::PointerButton { event } => {
+                    #[cfg(feature = "smithay-session")]
+                    if self.launcher_button(event.button_code(), event.state()) {
+                        return;
+                    }
                     let serial = SERIAL_COUNTER.next_serial();
                     // 点击另一个窗口时按正常点击顺序转移键盘焦点，布局同步会先撤销
                     // 原有菜单抓取。命中跨槽的菜单本身则绝不向下穿透。
@@ -1493,6 +1546,10 @@ mod linux_nested {
                     .clamp(0., self.output_size.height.saturating_sub(1) as f64),
             ));
             self.pointer_location = location;
+            #[cfg(feature = "smithay-session")]
+            if self.desktop.is_some() {
+                self.needs_redraw = true;
+            }
             if self.dragging_divider {
                 self.update_divider_drag();
                 return;
@@ -1661,6 +1718,19 @@ mod linux_nested {
             {
                 self.import_pending_buffers(renderer);
                 let menus = self.popup_elements(renderer);
+                #[cfg(feature = "smithay-session")]
+                let overlay = self
+                    .desktop
+                    .as_mut()
+                    .map(|d| {
+                        d.elements(
+                            renderer,
+                            output_phys,
+                            self.pointer_location,
+                            placements.is_empty() && !self.help_visible,
+                        )
+                    })
+                    .transpose()?;
 
                 // 按 z_order 收集需要绘制的卡片纹理元素。
                 let mut draw_cards = Vec::new();
@@ -1741,7 +1811,11 @@ mod linux_nested {
                     self.core.compositor.focus.window,
                     self.core.compositor.focus.slot,
                 );
-                if placements.is_empty() {
+                #[cfg(feature = "smithay-session")]
+                let nested = self.desktop.is_none();
+                #[cfg(not(feature = "smithay-session"))]
+                let nested = true;
+                if nested && placements.is_empty() {
                     let panel = empty_desktop_panel(self.output_size);
                     for (rect, alpha) in [
                         (panel.panel, 0.94),
@@ -1869,6 +1943,15 @@ mod linux_nested {
                         &[output_damage],
                     )?;
                 }
+                #[cfg(feature = "smithay-session")]
+                if let Some(overlay) = overlay {
+                    draw_render_elements::<GlesRenderer, _, _>(
+                        &mut frame,
+                        1.0,
+                        &overlay,
+                        &[output_damage],
+                    )?;
+                }
                 let _ = frame.finish()?;
             }
 
@@ -1992,6 +2075,11 @@ mod linux_nested {
                 .and_then(|creds| u32::try_from(creds.pid).ok());
             let target_slot =
                 resolve_pending_spawn_slot(&mut self.pending_spawn, client_pid, Instant::now());
+            #[cfg(feature = "smithay-session")]
+            let target_slot = match &mut self.desktop {
+                Some(desktop) => desktop.clients.take_slot(client_pid),
+                None => target_slot,
+            };
             let surface_id = surface.wl_surface().id();
             let toplevel_id = surface.xdg_toplevel().id();
             let client_id = surface.wl_surface().client().map(|c| c.id());
@@ -3240,6 +3328,24 @@ mod linux_nested {
             assert!(!batch.0[0].1.is_alive());
             batch.presented(state.start_time.elapsed());
             assert!(batch.0.is_empty());
+        }
+
+        #[test]
+        #[cfg(feature = "smithay-session")]
+        fn exit_shortcut_is_reserved_only_inside_a_direct_session() {
+            let (_display, mut state) = server();
+            for direct in [false, true] {
+                state.desktop = direct.then(desktop::Desktop::default);
+                state.clear_input_state();
+                state.handle_compositor_shortcut(XKB_KEY_ALT_L, KeyState::Pressed);
+                assert!(!state.handle_compositor_shortcut(XKB_KEY_ESC, KeyState::Pressed));
+                state.handle_compositor_shortcut(XKB_KEY_SHIFT_R, KeyState::Pressed);
+                assert_eq!(
+                    state.handle_compositor_shortcut(XKB_KEY_ESC, KeyState::Pressed),
+                    direct
+                );
+                assert_eq!(state.should_quit, direct);
+            }
         }
 
         #[test]
