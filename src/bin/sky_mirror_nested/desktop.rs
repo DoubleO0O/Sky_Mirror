@@ -47,6 +47,8 @@ pub(super) struct Desktop {
     bar: Option<(StatusBar, GlesTexture)>,
     cursor: Option<GlesTexture>,
     press: Press,
+    // 面板期间按下的其它按钮在面板关闭后也要配对吞掉释放。
+    held_buttons: HashSet<u32>,
 }
 
 impl Desktop {
@@ -59,6 +61,7 @@ impl Desktop {
 
     pub(super) fn reset_press(&mut self) {
         self.press = Press::None;
+        self.held_buttons.clear();
     }
 
     /// 光标单独返回，始终绘制在弹窗上方。状态栏与空桌面面板在弹窗下方。
@@ -67,7 +70,7 @@ impl Desktop {
         renderer: &mut GlesRenderer,
         size: Size<i32, Physical>,
         pos: Point<f64, Logical>,
-        empty: bool,
+        show_panel: bool,
         status: Option<StatusBar>,
     ) -> Result<(Element, Vec<Element>)> {
         let mut result = Vec::with_capacity(2);
@@ -122,7 +125,7 @@ impl Desktop {
         } else {
             self.bar = None;
         }
-        if empty {
+        if show_panel {
             let hover = Launcher::hit_test(size, pos.x, pos.y);
             let rect = Launcher::bounds(size);
             let panel = match self.panels.entry(hover) {
@@ -157,6 +160,26 @@ impl Desktop {
 }
 
 impl NestedCompositor {
+    /// 复用已显示快捷键的启动面板。现有客户抓取或分隔线拖动不能被面板打断。
+    pub(super) fn set_direct_help(&mut self, visible: bool) {
+        if self.help_visible == visible
+            || (visible
+                && (!self.host_focused
+                    || self.dragging_divider
+                    || !self.forwarded_buttons.is_empty()
+                    || self.popup_owner().is_some()
+                    || self.seat.get_pointer().is_some_and(|p| p.is_grabbed())))
+        {
+            return;
+        }
+        if let Some(desktop) = &mut self.desktop {
+            desktop.cancel_press();
+            self.help_visible = visible;
+            self.needs_redraw = true;
+            self.sync_pointer_focus();
+        }
+    }
+
     /// 焦点标题只从当前可见布局对应的记录获取，隐藏的非空格另行计数。
     pub(super) fn status_bar(
         &self,
@@ -218,12 +241,11 @@ impl NestedCompositor {
     fn desktop_target(&self) -> Option<Control> {
         let pos = self.pointer_location;
         if !self.host_focused
-            || self.help_visible
             || self.dragging_divider
             || !self.forwarded_buttons.is_empty()
             || self.popup_owner().is_some()
             || self.seat.get_pointer().is_some_and(|p| p.is_grabbed())
-            || self.popup_under(pos).is_some()
+            || (!self.help_visible && self.popup_under(pos).is_some())
         {
             return None;
         }
@@ -238,23 +260,41 @@ impl NestedCompositor {
         {
             return Some(control);
         }
-        if self.current_placements().is_empty() {
+        if self.help_visible || self.current_placements().is_empty() {
             let size = (width, self.output_size.height as i32).into();
-            return Launcher::hit_test(size, pos.x, pos.y).map(Control::Launch);
+            return Launcher::hit_test(size, pos.x, pos.y)
+                .map(Control::Launch)
+                .or(self.help_visible.then_some(Control::Background));
         }
         None
     }
 
     /// 只接管左键在可见按钮上的完整点击，不干扰真实客户端的按键或分隔线拖动。
     pub(super) fn launcher_button(&mut self, code: u32, state: ButtonState) -> bool {
-        if code != 0x110 || self.desktop.is_none() {
+        if self.desktop.is_none() {
             return false;
+        }
+        if code != 0x110 {
+            let Some(desktop) = &mut self.desktop else {
+                return false;
+            };
+            return match state {
+                ButtonState::Pressed if self.help_visible => {
+                    desktop.held_buttons.insert(code);
+                    true
+                }
+                ButtonState::Released => desktop.held_buttons.remove(&code),
+                _ => false,
+            };
         }
         let target = self.desktop_target();
         let Some(desktop) = &mut self.desktop else {
             return false;
         };
         let (owned, action) = desktop.press.update(state, target);
+        if action.is_some() && self.help_visible {
+            self.set_direct_help(false);
+        }
         match action {
             Some(Control::Launch(action)) => self.launch(action, None),
             Some(Control::Layout(mode)) => {

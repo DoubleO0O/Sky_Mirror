@@ -1309,21 +1309,40 @@ mod linux_nested {
             {
                 return true;
             }
-            if keycode == XKB_KEY_SLASH {
-                if state == KeyState::Pressed
-                    && help_shortcut_allowed(
-                        self.modifiers.alt(),
-                        self.modifiers.shift(),
-                        self.modifiers.ctrl(),
-                        self.modifiers.super_key(),
-                    )
-                {
-                    self.help_visible = !self.help_visible;
-                    self.needs_redraw = true;
+            if keycode == XKB_KEY_SLASH
+                && state == KeyState::Pressed
+                && help_shortcut_allowed(
+                    self.modifiers.alt(),
+                    self.modifiers.shift(),
+                    self.modifiers.ctrl(),
+                    self.modifiers.super_key(),
+                )
+            {
+                #[cfg(feature = "smithay-session")]
+                if self.desktop.is_some() {
+                    self.set_direct_help(!self.help_visible);
                     self.consumed_shortcuts.insert(keycode);
                     return true;
                 }
-                return false;
+                self.help_visible = !self.help_visible;
+                self.needs_redraw = true;
+                self.consumed_shortcuts.insert(keycode);
+                return true;
+            }
+            #[cfg(feature = "smithay-session")]
+            let from_direct_help = self.desktop.is_some()
+                && self.help_visible
+                && state == KeyState::Pressed
+                && !is_modifier;
+            #[cfg(feature = "smithay-session")]
+            if from_direct_help {
+                // 普通按键只关闭帮助，不能输入到面板下面。Alt 组合仍走既有快捷键，
+                // 未识别的组合也不转发给被遮住的窗口。
+                self.set_direct_help(false);
+                if !self.modifiers.alt() {
+                    self.consumed_shortcuts.insert(keycode);
+                    return true;
+                }
             }
             if is_modifier || state != KeyState::Pressed || !self.modifiers.alt() {
                 return false;
@@ -1509,6 +1528,8 @@ mod linux_nested {
                     }
                     true
                 }
+                #[cfg(feature = "smithay-session")]
+                _ if from_direct_help => true,
                 _ => false,
             };
             if handled {
@@ -1521,6 +1542,7 @@ mod linux_nested {
             #[cfg(feature = "smithay-session")]
             if let Some(desktop) = &mut self.desktop {
                 desktop.reset_press();
+                self.help_visible = false;
             }
             clear_input_state_values(&mut self.modifiers, &mut self.consumed_shortcuts);
             self.dragging_divider = false;
@@ -1633,6 +1655,10 @@ mod linux_nested {
                     }
                 }
                 SmithayInputEvent::PointerAxis { event } => {
+                    #[cfg(feature = "smithay-session")]
+                    if self.desktop.is_some() && self.help_visible {
+                        return;
+                    }
                     let vertical = event
                         .amount_v120(Axis::Vertical)
                         .filter(|delta| *delta != 0.0)
@@ -1756,6 +1782,10 @@ mod linux_nested {
             &self,
             pos: Point<f64, Logical>,
         ) -> Option<(WlSurface, Point<f64, Logical>)> {
+            #[cfg(feature = "smithay-session")]
+            if self.desktop.is_some() && self.help_visible {
+                return None;
+            }
             if let Some(hit) = self.popup_under(pos) {
                 return Some(hit);
             }
@@ -1870,7 +1900,7 @@ mod linux_nested {
                             renderer,
                             output_phys,
                             self.pointer_location,
-                            placements.is_empty() && !self.help_visible,
+                            placements.is_empty() || self.help_visible,
                             status,
                         )
                     })
@@ -2015,7 +2045,7 @@ mod linux_nested {
                     )?;
                 }
 
-                if self.help_visible {
+                if nested && self.help_visible {
                     let help = help_panel_geometry(self.output_size, true);
                     if let Some(rect) = overlay_rectangle(help.panel, self.output_size) {
                         frame.draw_solid(
@@ -2080,6 +2110,14 @@ mod linux_nested {
                     }
                 }
 
+                #[cfg(feature = "smithay-session")]
+                if !nested && self.help_visible && !placements.is_empty() {
+                    frame.draw_solid(
+                        output_damage,
+                        &[output_damage],
+                        Color32F::new(0., 0., 0., 0.48),
+                    )?;
+                }
                 // 菜单可跨窗口。若客户端不接受弹窗避让，仍按真实层次命中菜单，
                 // 状态栏位于菜单下方，软件光标永远在最前。
                 #[cfg(feature = "smithay-session")]
@@ -2300,6 +2338,10 @@ mod linux_nested {
         }
 
         fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+            #[cfg(feature = "smithay-session")]
+            if self.desktop.is_some() && self.help_visible {
+                self.set_direct_help(false);
+            }
             self.track_popup(surface, positioner);
         }
 

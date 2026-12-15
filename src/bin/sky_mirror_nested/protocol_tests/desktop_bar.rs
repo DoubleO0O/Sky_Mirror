@@ -3,6 +3,67 @@ use super::*;
 use crate::direct::Offscreen;
 
 #[test]
+fn direct_help_keeps_covered_buttons_keys_and_divider_from_the_client() {
+    let (mut display, mut state) = server();
+    state.desktop = Some(desktop::Desktop::default());
+    let mut client = TestClient::connect(&mut display, &mut state);
+    client.open_window(&mut display, &mut state);
+    state.move_pointer((245., 287.).into(), 1);
+    let pointer = state.seat.get_pointer().unwrap();
+    let previous = pointer.current_focus().unwrap();
+    alt(&mut state, XKB_KEY_SLASH);
+    assert!(state.help_visible);
+    assert!(
+        pointer.current_focus().is_none(),
+        "帮助面板仍然把指针留在其下的客户端"
+    );
+    assert!(state.launcher_button(0x110, ButtonState::Pressed));
+    state.move_pointer((90., 80.).into(), 2);
+    assert!(state.launcher_button(0x110, ButtonState::Released));
+    assert!(state.help_visible, "移出按钮应取消启动");
+    // 关闭面板的普通按键成对消费，先按下的右键也不能把释放送给窗口。
+    assert!(state.launcher_button(0x111, ButtonState::Pressed));
+    assert!(state.handle_compositor_shortcut(38, KeyState::Pressed));
+    assert!(state.handle_compositor_shortcut(38, KeyState::Released));
+    assert!(!state.help_visible);
+    assert!(state.launcher_button(0x111, ButtonState::Released));
+    assert_eq!(pointer.current_focus(), Some(previous));
+    assert!(!state.handle_compositor_shortcut(38, KeyState::Pressed));
+    assert!(!state.handle_compositor_shortcut(38, KeyState::Released));
+
+    // 保留快捷键，用遮罩空白处的点击收起面板，不拖动分隔线。
+    alt(&mut state, XKB_KEY_SLASH);
+    alt(&mut state, XKB_KEY_S);
+    assert!(state.is_split_layout());
+    assert!(!state.help_visible);
+    state.move_pointer((400., 540.).into(), 3);
+    alt(&mut state, XKB_KEY_SLASH);
+    assert!(state.launcher_button(0x110, ButtonState::Pressed));
+    assert!(state.launcher_button(0x110, ButtonState::Released));
+    assert!(!state.help_visible);
+    assert!(!state.dragging_divider);
+}
+
+#[test]
+fn direct_help_does_not_take_over_a_button_already_owned_by_a_client() {
+    let (mut display, mut state) = server();
+    state.desktop = Some(desktop::Desktop::default());
+    let mut client = TestClient::connect(&mut display, &mut state);
+    client.open_window(&mut display, &mut state);
+    state.forwarded_buttons.insert(0x110);
+    alt(&mut state, XKB_KEY_SLASH);
+    assert!(!state.help_visible);
+    assert!(!state.launcher_button(0x110, ButtonState::Released));
+    state.forwarded_buttons.clear();
+    alt(&mut state, XKB_KEY_SLASH);
+    assert!(state.help_visible);
+    state.clear_host_focus();
+    assert!(!state.help_visible);
+    state.restore_host_focus();
+    assert!(!state.help_visible);
+}
+
+#[test]
 fn desktop_bar_reserves_only_direct_work_area_and_owns_clicks() {
     // 同一输出和布局，只有独立会话预留状态栏。不能依赖某个应用自行躲开。
     let (mut display, mut state) = server();
