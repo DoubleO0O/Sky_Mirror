@@ -9,7 +9,7 @@
 
 Sky Mirror 是使用 Rust 与 Smithay 构建的 Linux Wayland 合成器／窗口管理器项目。workspace 表达工作空间，固定 slot 表达平面位置，stack 表达同一位置中的深度。纯数据 Core 由多个入口复用。默认示例、有限批次的协议验证和可交互的 `sky_mirror_nested` 各有独立的运行边界。
 
-当前仓库只有一个 binary package，版本 0.1.0，使用 Rust 2024 edition。项目目前面向继续开发和验证，而非最终用户发布：没有稳定安装包、配置格式、桌面会话文件、用户手册或兼容性承诺。
+当前仓库只有一个 binary package，版本 0.1.0，使用 Rust 2024 edition。已有供 Arch 测试来宾使用的本地打包脚本和 Wayland 会话文件。当前仍是开发候选版，没有稳定发行包、配置格式或兼容性承诺。
 
 ## 2. 真实性分级
 
@@ -34,6 +34,14 @@ MockRenderer、DummyRenderer、InputSimulator、source guard、回调计数、�
 WSLg 和 Arch 虚拟机的受控验证覆盖了多个独立终端、窗口高亮和键盘实际接收者。分屏只显示前两格。新焦点可见时使用它，否则保留仍可见的旧目标，再按布局顺序回退。没有可见窗口时撤销键盘焦点。切换布局也会重新命中静止指针。可用 `cargo test --locked --features smithay-linux --bin sky_mirror_nested linux_nested::protocol_tests` 复核协议分发。截图与真实客户端收键仍需在图形会话里同时确认。
 
 该入口使用 Winit 宿主窗口、GLES 和独立的 Wayland 监听器。输入、连接与客户端请求可以唤醒事件循环。动画以 60 Hz 为目标，帧回调在成功提交后发送。下文的 R2、有限批次驱动和默认 main 的限制各自适用于对应入口。上述证据属于 controlled proof，未覆盖物理显卡、屏幕实际呈现时刻或长时间桌面可靠性。
+
+### 单输出独立会话候选
+
+`smithay-session` 在交互式程序中增加显式 `--session`。登录器启动的普通用户进程通过 libseat 获取设备，使用 libinput 接收键鼠。GLES 在离屏目标绘制场景，再将像素拷贝到 DRM/KMS 扫描缓冲。两种入口共享 Core、窗口映射、按键分发、菜单、布局和绘制。直接会话以 KMS 接受的提交建立回调批次，收到对应完成事件后才交付。暂停后清理焦点和旧输入，在原连接器重新获权后重建扫描缓冲。
+
+Arch 来宾上的受控验证已覆盖 SDDM 选择独立会话、启动 foot 和 Thunar、鼠标菜单操作、键盘布局切换、正常注销、切回 Sway 及单包卸载。早期候选曾在切换 VT 时异常退出，GTK 窗口也曾出现阴影偏移和边缘截断。每个待安装版本仍需按 [Arch 验收步骤](packaging/arch/README.md) 复查这些行为。此处的证据属于 controlled proof，不覆盖物理显示器、锁屏、挂起和长期运行。
+
+顶层以已提交的窗口几何与缓冲区逻辑边界的交集参与绘制和指针换算。首帧被销毁且没有可回退图像时，保留角色与注册身份，撤销槽位和焦点。客户端显式取消映射时重新走初始握手。帧回调只能证明批次得到处理，不能证明某个窗口的像素已在物理屏幕上可见。
 
 ### 3.1 已成立的代码能力
 
@@ -64,8 +72,8 @@ WSLg 和 Arch 虚拟机的受控验证覆盖了多个独立终端、窗口高亮
 - production external XDG 的长时 create／map／unmap／destroy／disconnect 到 adapter、ledger、Core 的完整产品闭环（当前只有 bounded tracer 的 create/configure/admit/unmap 与独立真实 disconnect callback proof）。
 - 长时 owned WlBuffer 替换／release、surface-tree 合成、任意尺寸与变换、精确 per-surface damage tracking、持续帧调度及 production main 中的可见输出；当前 R2 只覆盖单个受控 SHM 首帧，成功 source buffer 保留到 output owner drop。
 - 触摸输入及跨设备的完整输入兼容性。
-- DRM／KMS、GBM、dmabuf、Vulkan／WGPU、libinput、udev、独立登录、多输出与 XWayland。R2 和交互式 Nested 使用 EGL／GLES。
-- 可承诺的 session schema、原子保存与崩溃恢复。
+- 多输出、XWayland、GBM／dmabuf 零拷贝桌面路径、Vulkan／WGPU，以及可用于日常桌面的电源管理和设备兼容性。
+- 已承诺版本的会话格式、应用进程恢复和完整崩溃恢复。
 - 最终用户配置、安装、启动、安全退出和故障排查体验。
 
 ## 4. 架构地图
@@ -102,8 +110,9 @@ feature-gated Linux nested 路径：
 - smithay-probe：加入后端中立的纯数据事件、driver、runtime、scenario、surface lifecycle／trace／admission 等证明层，不应引入平台资源。
 - smithay-linux：包含 smithay-probe，并启用 Smithay 0.7、wayland-client、wayland-protocols、Smithay renderer_test 与 backend_winit；仅允许 Linux。
 - smithay-backend：smithay-linux 的兼容别名，不是独立实现。
+- `smithay-session` 包含 `smithay-linux`，另启用 DRM、libinput、libseat、udev 及 Cairo。用 `cargo test --locked --features smithay-session --bin sky_mirror_nested` 验证该组合。单元测试不申请真实登录设备。
 
-Smithay 关闭默认 features；显式启用 wayland_frontend、renderer_test 与 backend_winit。renderer_test 仍只用于 DummyRenderer proof；backend_winit 为 R2 受控路径提供 nested Winit/EGL/GLES target，不代表 DRM/KMS 图形后端或默认产品入口已成立。
+Smithay 关闭默认 features。Linux 路径按需选用 Wayland 前端、desktop 工具、Winit 和各设备后端。renderer_test 只用于 DummyRenderer 证明。无参数运行 `sky_mirror_nested` 仍使用宿主窗口，独立会话不经 Winit。
 
 ## 6. Ubuntu 开发环境
 
@@ -152,7 +161,7 @@ CI 位于 .github/workflows/ci.yml，在 ubuntu-latest 安装 stable Rust 与 li
 
 ## 8. 运行限制
 
-当前不要把 cargo run 当成 compositor 验收：main 会启动旧的无限事件循环，读取或生成 sky_mirror_session.json，周期性产生模拟输入，并将 RenderFrame 打到日志；它不启动 production nested runtime，也不会显示窗口。开发验证不得接管用户桌面。真正的 nested session 或 DRM session 必须在独立、受控、有超时和明确退出机制的环境中设计。
+默认示例 `sky_mirror` 使用模拟输入和日志渲染。图形验证请显式选择 `sky_mirror_nested`，隔离测试套接字、配置目录和临时文件，设置超时和退出机制。独立登录只在可回滚的专用来宾验证，保留原会话和独立管理通道。
 
 ## 9. 当前阶段与风险
 
@@ -164,7 +173,7 @@ Phase 56Q 描述的是有限批次路径。交互式 Nested 的实际进展见�
 2. production XDG lifecycle 仍不是长时 create／destroy／disconnect 完整产品闭环；当前只覆盖 bounded tracer 与独立 disconnect callback proof。
 3. R2 只证明受控单帧 nested SHM 可见链路；默认 main、长时渲染、buffer release 与输入仍未实现，尚无可投入使用的桌面。
 4. 多层 identity 与 owner 若处理不严会造成错绑、重复 cleanup 或幽灵窗口。
-5. session 直接写相对 JSON，缺 schema/version、原子替换和完整语义校验。
+5. Linux 会话文件先写同目录临时文件再替换。Nested 和独立登录分别使用 `session.json` 与 `session-kms.json`，运行失败或历史文件损坏时保留原内容。尚未处理同一模式的并发写入冲突，也缺少版本迁移和完整语义校验。
 6. 大量 report／readiness／proof 造成认知负担；测试数量远大于真实集成覆盖。
 7. 关键 Core 字段仍较公开，部分边界靠约定而非类型系统强制。
 8. 默认三个 workspace，但快捷键含 Super+4 -> ID 3，第四项当前无目标 workspace。
@@ -176,15 +185,11 @@ Phase 56Q 描述的是有限批次路径。交互式 Nested 的实际进展见�
 - R2：SHM-first 的 owned buffer、texture readback、render、damage、frame done 最小可见闭环（已完成 bounded controlled proof；未接入默认 main 或长时资源调度）。
 - R3：nested keyboard／pointer 输入与焦点、workspace、slot、stack、layout 交互。
 - R4：多客户端可靠性、协议错误、session 安全、README／运行说明与产品化。
-- R5：nested 可用后再设计 DRM/KMS、GBM、libinput、seat/session、多输出与 XWayland。
+- R5 的单输出 DRM/KMS、libinput 与 seat 已进入可测试的独立会话候选。多输出、硬件兼容和 XWayland 尚待后续工作。
 
-## 11. 下一步审批门槛
+## 11. 验收边界
 
-R1／Phase 56Q 与 R2 bounded controlled proof 已完成。R2 只授权并证明一个外部 XRGB8888 SHM 首帧：资源转移前执行 exact token/session/ledger/Core 原子校验，失败路径按 FIFO 精确回收并 tombstone；成功路径做 GLES import/readback/draw、Winit submit、output damage 与一次 gated frame done，最后 drop owner、join client 并清理 socket/SHM backing file。
-
-下一代码阶段若进入 R3 input、扩大 R2 为长时 renderer／buffer release，或接入默认 main，均必须分别明确批准 goal、精确 allowlist/denylist、正确 Red、最小 Green、timeout/watchdog、cleanup 与 destroy 语义；R2 审批不自动覆盖 input、DRM、dmabuf、多输出、公共 API 或相邻重构。
-
-新增的 `run_next_batch` seam 只允许后续调用方驱动重复有界批次，不改变现有 `run()`／`stop()`，不代表 long-running loop 已实现；main 接入、持续渲染与输入仍需分别审批，不创建新阶段编号。
+历史 R1、R2 和 `run_next_batch` 的结论仅覆盖相应的有限批次。交互式入口以真实客户端接收、窗口截图和退出状态互证。独立登录还需检查设备授权与回收、备用会话、用户文件保留和快照回退。默认示例、交互式 Nested 与直接会话的证据应分开记录。
 
 ## 12. 文档权威顺序
 
