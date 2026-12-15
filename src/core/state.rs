@@ -169,6 +169,25 @@ impl CompositorState {
             .unwrap_or_default()
     }
 
+    /// 在向客户端同步布局前，以本次实际显示的窗口校准焦点。
+    ///
+    /// 普通槽位导航只关心是否有窗口，分屏却可能隐藏整个非空槽位。
+    /// 优先保留可见的焦点窗口，否则按布局顺序选第一个。没有可见窗口
+    /// 时清空键盘目标，不能再走会选中隐藏窗口的 `refresh_focus`。
+    pub(crate) fn layout_with_visible_focus(&mut self, output: OutputSize) -> Vec<WindowPlacement> {
+        let placements = self.current_layout(output);
+        let target = placements
+            .iter()
+            .find(|placement| Some(placement.window) == self.focus.window)
+            .or_else(|| placements.first());
+        self.focus = FocusState {
+            workspace: self.current_workspace,
+            slot: target.map_or(0, |placement| placement.slot),
+            window: target.map(|placement| placement.window),
+        };
+        placements
+    }
+
     /// 为当前 workspace 构建 SceneFrame。
     ///
     /// LayoutEngine 提供可见窗口与几何位置，FocusState 提供 focused window，
@@ -369,7 +388,7 @@ impl CompositorState {
 
     /// 根据当前 workspace 和 slot 内容重新建立焦点一致性。
     ///
-    /// 该方法是 focus.window 的统一推导入口：
+    /// 该方法按槽位的占用情况推导焦点，不判断布局可见性。
     /// 先尝试当前 slot，再寻找下一个 occupied slot，最后回退到 slot 0 / None。
     /// Stack 的焦点窗口始终通过 `Workspace::slot_window()` 解析 active window。
     pub fn refresh_focus(&mut self) {
@@ -554,7 +573,7 @@ impl CompositorState {
     /// 设置当前 workspace 的布局模式。
     ///
     /// 只修改 workspace.layout；固定 slot、stack 内容和窗口 ID 均保持不变。
-    /// 设置后刷新 focus，确保布局变化后焦点快照仍与当前可见窗口一致。
+    /// 设置后按槽位刷新焦点。向客户端同步前还需按本次布局校准可见焦点。
     pub fn set_current_layout(&mut self, layout: LayoutMode) {
         // current workspace 无效时安全返回，不修改其他状态。
         let Some(workspace) = self.current_workspace_mut() else {

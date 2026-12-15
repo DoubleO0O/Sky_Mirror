@@ -840,11 +840,7 @@ fn sanitize_rect(rect: AnimRect) -> AnimRect {
 }
 
 fn finite_or_zero(value: f32) -> f32 {
-    if value.is_finite() {
-        value
-    } else {
-        0.0
-    }
+    if value.is_finite() { value } else { 0.0 }
 }
 
 fn sanitize_curve_input(value: f32) -> f32 {
@@ -917,8 +913,8 @@ fn rects_close(left: AnimRect, right: AnimRect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_stack_dots, AnimRect, CardAnimationEngine, CardFlipDirection, CardFlipStyle,
-        DotIndicator, EaseCurve, MAX_STACK_DOTS,
+        AnimRect, CardAnimationEngine, CardFlipDirection, CardFlipStyle, DotIndicator, EaseCurve,
+        MAX_STACK_DOTS, compute_stack_dots,
     };
 
     const TARGET_RECT: AnimRect = AnimRect {

@@ -6499,7 +6499,8 @@ mod nested_socket_probe_gate_tests {
         let module = std::fs::read_to_string(
             root.join("src/smithay_backend/linux_shm_buffer_import_adapter.rs"),
         )
-        .expect("Phase 56A SHM-first adapter module 必须存在");
+        .expect("Phase 56A SHM-first adapter module 必须存在")
+        .replace("\r\n", "\n");
         let coordinator =
             std::fs::read_to_string(root.join("src/smithay_backend/nested_runtime_coordinator.rs"))
                 .expect("Phase 56A coordinator source 必须存在");
@@ -6517,7 +6518,8 @@ mod nested_socket_probe_gate_tests {
             "docs/phases/PHASE_56A_SHM_FIRST_BUFFER_IMPORT_ADAPTER_SKELETON.md",
         );
         let mod_source = std::fs::read_to_string(root.join("src/smithay_backend/mod.rs"))
-            .expect("smithay_backend mod source 必须存在");
+            .expect("smithay_backend mod source 必须存在")
+            .replace("\r\n", "\n");
 
         let production_module = module
             .split_once("#[cfg(test)]")

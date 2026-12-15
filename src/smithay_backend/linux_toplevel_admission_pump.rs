@@ -310,7 +310,7 @@ mod tests {
 
     fn controlled_registration_report()
     -> crate::smithay_backend::linux_toplevel_identity_registration::AdapterToplevelIdentityRegistrationReport
-    {
+{
         let mut server = SmithayWaylandDisplayProbe::new().expect("测试 display 必须可创建");
         server
             .initialize_xdg_shell_global()
