@@ -1860,7 +1860,7 @@ mod linux_nested {
             }
         }
 
-        /// 在绘制或再次分发可能阻塞前，把已经排队的输入和 configure 交给客户端。
+        /// 在绘制或再次分发前刷出排队的输入和 configure，不保证对端已经处理。
         fn flush_client_events(&mut self) -> Result<(), Box<dyn std::error::Error>> {
             self.display_handle
                 .flush_clients()
@@ -4235,7 +4235,7 @@ mod linux_nested {
                     );
                 }
                 assert_eq!(clock.last_frame.is_some(), follow_up == b'x');
-                // 事件源、两条私有连接和窗口角色随每个用例一并释放。
+                // 事件源、各客户端的私有连接和窗口角色随每个用例一并释放。
             }
         }
 

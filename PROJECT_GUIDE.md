@@ -35,6 +35,8 @@ WSLg 和 Arch 虚拟机的受控验证覆盖了多个独立终端、窗口高亮
 
 该入口使用 Winit 宿主窗口、GLES 和独立的 Wayland 监听器。输入、连接与客户端请求可以唤醒事件循环。动画以 60 Hz 为目标，帧回调在成功提交后发送。下文的 R2、有限批次驱动和默认 main 的限制各自适用于对应入口。上述证据属于 controlled proof，未覆盖物理显卡、屏幕实际呈现时刻或长时间桌面可靠性。
 
+宿主可能分批发送布局快捷键和紧随的普通按键。Nested 在分发后检测到动画即将绘制首帧时，先刷出已有客户端消息，再以零超时额外分发一次就绪事件。这个上限只约束分发次数。客户端处理时间和屏幕呈现时刻仍需单独测量。可用 `cargo test --locked --features smithay-linux --bin sky_mirror_nested nested_animation_handles_the_next_ready_input_before_paint` 检查隐藏第三窗后的收键目标、下一批关闭和分发错误。
+
 ### 单输出独立会话候选
 
 `smithay-session` 在交互式程序中增加显式 `--session`。登录器启动的普通用户进程通过 libseat 获取设备，使用 libinput 接收键鼠。GLES 在离屏目标绘制场景，再将像素拷贝到 DRM/KMS 扫描缓冲。两种入口共享 Core、窗口映射、按键分发、菜单、布局和绘制。直接会话以 KMS 接受的提交建立回调批次，收到对应完成事件后才交付。暂停后清理焦点和旧输入，在原连接器重新获权后重建扫描缓冲。
