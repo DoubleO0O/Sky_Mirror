@@ -123,12 +123,15 @@ fn finish_display(presented: bool) -> Result<()> {
 pub(super) struct FrameInput {
     checked: bool,
     deadline: Option<Instant>,
+    retry_on_resume: bool,
     held: Vec<DirectEvent>,
     last_target: Option<WlSurface>,
 }
 
 impl FrameInput {
-    /// 只在输出接受提交后记住实际键盘目标。暂停会随整个 FrameInput 一起清空。
+    const FOCUS_TIMEOUT: Duration = Duration::from_secs(2);
+
+    /// 只在输出接受提交后记住实际键盘目标。暂停时清空，不能跨租约复用。
     pub(super) fn remember_target(&mut self, state: &NestedCompositor) {
         self.last_target = state.typing_surface();
     }
@@ -169,13 +172,22 @@ impl FrameInput {
         events: Vec<DirectEvent>,
         now: Instant,
     ) -> Result<Vec<DirectEvent>> {
-        if events.iter().any(|event| {
+        if let Some(transition) = events.iter().rev().find(|event| {
             matches!(
                 event,
                 DirectEvent::Pause | DirectEvent::Resume | DirectEvent::Quit
             )
         }) {
+            // 暂停不会回滚 Core 已选中的新窗口。只保留“首图尚未提交”这件事，
+            // 不保留旧按键、表面或期限。后端已丢弃旧设备事件，可能同批恢复。
+            let pending = self.retry_on_resume || self.deadline.is_some();
             *self = Self::default();
+            match transition {
+                DirectEvent::Pause => self.retry_on_resume = pending,
+                DirectEvent::Resume if pending => self.deadline = Some(now + Self::FOCUS_TIMEOUT),
+                _ => {}
+            }
+            return Ok(events);
         }
         if self.deadline.is_none() && self.held.is_empty() {
             return Ok(events);
@@ -198,7 +210,7 @@ impl FrameInput {
         if accepted {
             self.deadline = None;
         } else if focus_changed {
-            self.deadline.get_or_insert(now + Duration::from_secs(2));
+            self.deadline.get_or_insert(now + Self::FOCUS_TIMEOUT);
         }
     }
 }
@@ -412,6 +424,46 @@ pub(super) fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_focus_waits_for_a_successful_frame_on_the_new_seat() {
+        // 用 Redraw 代表一个已通过设备检查的队列项。只验证批次先后，
+        // 真实键盘与翻页另由独立会话覆盖。
+        let now = Instant::now();
+        for same_batch in [false, true] {
+            let mut gate = FrameInput::default();
+            gate.submitted(false, true, now);
+            let old = vec![DirectEvent::Redraw, DirectEvent::Redraw];
+            assert!(gate.ready(old, now).unwrap().is_empty());
+
+            let resumed = now + Duration::from_secs(10);
+            let mut batch = Vec::new();
+            if same_batch {
+                batch.push(DirectEvent::Pause);
+            } else {
+                // 长时间切走不应耗尽恢复后的重试预算，重复撤权也不能抹掉屏障。
+                for _ in 0..2 {
+                    let pause = gate.ready(vec![DirectEvent::Pause], now).unwrap();
+                    assert!(matches!(pause.as_slice(), [DirectEvent::Pause]));
+                    assert!(gate.ready(Vec::new(), resumed).unwrap().is_empty());
+                }
+            }
+            batch.extend([DirectEvent::Resume, DirectEvent::Redraw]);
+            let controls = gate.ready(batch, resumed).unwrap();
+            assert_eq!(controls.len(), if same_batch { 3 } else { 2 });
+            assert!(gate.held.is_empty());
+
+            // 已导入的首图不会再次换焦。恢复后又拒绝提交时仍须挡住新输入。
+            gate.submitted(false, false, resumed);
+            let new = gate.ready(vec![DirectEvent::Redraw], resumed).unwrap();
+            assert!(new.is_empty(), "首次提交仍未成功，恢复后却放行了新批次");
+            assert_eq!(gate.deadline, Some(resumed + Duration::from_secs(2)));
+            gate.submitted(true, false, resumed);
+            let released = gate.ready(Vec::new(), resumed).unwrap();
+            assert!(matches!(released.as_slice(), [DirectEvent::Redraw]));
+            assert!(gate.ready(Vec::new(), resumed).unwrap().is_empty());
+        }
+    }
 
     #[test]
     fn blocked_first_image_has_a_deadline_and_a_queue_limit() {
