@@ -4369,6 +4369,75 @@ mod linux_nested {
 
         #[cfg(feature = "smithay-session")]
         #[test]
+        fn a_keyboard_burst_yields_only_until_the_original_frame_deadline() {
+            // 真实 Seat 和顶层建立焦点。这里仅模拟分类后的按放，整串实收另在独立会话验证。
+            use crate::direct::DirectEvent;
+            let (mut display, mut state) = server();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let _window = client.open_window(&mut display, &mut state);
+            for _ in 0..10 {
+                state.anim.tick(0.1);
+            }
+            let now = Instant::now();
+            let burst = [Some(53), Some(53), Some(54), Some(54)];
+            let mut gate = session::FrameInput::default();
+            let frame = SceneClock::FRAME_INTERVAL;
+            assert!(!gate.yield_to_keys(&state, burst.into_iter(), now, frame));
+            gate.remember_target(&state);
+            for tail in [None, Some(XKB_KEY_ALT_L), Some(XKB_KEY_ALT_R)] {
+                let mut mixed = burst;
+                mixed[3] = tail;
+                assert!(!gate.yield_to_keys(&state, mixed.into_iter(), now, frame));
+            }
+            let keys = |n: usize| burst.into_iter().take(n);
+            assert!(!gate.yield_to_keys(&state, keys(3), now, frame));
+            assert!(!gate.yield_to_keys(&state, keys(1), now, frame));
+            assert!(
+                gate.yield_to_keys(&state, keys(4), now, frame),
+                "绘制前没有让已有的连续输入先走常规分发"
+            );
+            assert!(!gate.yield_to_keys(&state, keys(0), now, frame));
+            let mixed = [Some(53), None];
+            assert!(!gate.yield_to_keys(&state, mixed.into_iter(), now, frame));
+            // 最后一纳秒的新键不能续期。低刷新率也不能放宽硬上限。
+            let at_end = now + frame;
+            assert!(gate.yield_to_keys(&state, keys(1), at_end - Duration::from_nanos(1), frame));
+            assert!(!gate.yield_to_keys(&state, keys(4), at_end, frame));
+            for (reported, nanos) in [
+                (Some(24_000), 16_666_666),
+                (Some(60_000), 16_666_666),
+                (Some(144_000), 6_944_444),
+                (None, 16_666_666),
+            ] {
+                let mut clock = SceneClock::new();
+                clock.sync_direct_mode(&state, reported);
+                let interval = clock.frame_interval;
+                gate.submitted(true, false, now);
+                assert!(!gate.yield_to_keys(&state, keys(1), now, interval));
+                assert!(gate.yield_to_keys(&state, keys(4), now, interval));
+                let end = now + Duration::from_nanos(nanos);
+                assert!(gate.yield_to_keys(
+                    &state,
+                    keys(1),
+                    end - Duration::from_nanos(1),
+                    interval
+                ));
+                assert!(!gate.yield_to_keys(&state, keys(4), end, interval));
+            }
+
+            // 提交失败和撤权都必须结束这一轮。跨租约不能复用旧焦点。
+            gate.submitted(false, false, now);
+            assert!(!gate.yield_to_keys(&state, keys(1), now, frame));
+            assert!(gate.yield_to_keys(&state, keys(4), now, frame));
+            gate.ready(vec![DirectEvent::Pause, DirectEvent::Resume], now)
+                .unwrap();
+            assert!(!gate.yield_to_keys(&state, keys(4), now, frame));
+            gate.remember_target(&state);
+            assert!(!gate.yield_to_keys(&state, keys(1), now, frame));
+        }
+
+        #[cfg(feature = "smithay-session")]
+        #[test]
         fn only_ordinary_keys_for_the_submitted_surface_can_skip_the_readback() {
             // 用真实 wl_surface 和 Seat 验证判定。键码序列只模拟批次分类，
             // libinput 设备、KMS 提交和实际收字留给独立会话回归。

@@ -122,6 +122,7 @@ fn finish_display(presented: bool) -> Result<()> {
 #[derive(Default)]
 pub(super) struct FrameInput {
     checked: bool,
+    input_until: Option<Instant>,
     deadline: Option<Instant>,
     retry_on_resume: bool,
     held: Vec<DirectEvent>,
@@ -152,6 +153,37 @@ impl FrameInput {
                 .all(|key| key.is_some_and(|code| !matches!(code, XKB_KEY_ALT_L | XKB_KEY_ALT_R)))
     }
 
+    /// 如果已经收到同一焦点的连续普通键，先回到原设备分发入口。
+    pub(super) fn yield_to_keys(
+        &mut self,
+        state: &NestedCompositor,
+        keys: impl ExactSizeIterator<Item = Option<u32>>,
+        now: Instant,
+        interval: Duration,
+    ) -> bool {
+        // 两对按放就可能是一次突发。只为积压开一次时间窗，此后每轮仍需有键。
+        // 高刷新率用较短的帧间隔，低刷新率最多允许让出约 16.7 ms，不睡眠。
+        let enough = match self.input_until {
+            Some(end) => keys.len() > 0 && now < end,
+            None => keys.len() >= 4,
+        };
+        if !enough || !self.may_type(state, keys) {
+            return false;
+        }
+        self.input_until
+            .get_or_insert_with(|| now + interval.min(SceneClock::FRAME_INTERVAL));
+        true
+    }
+
+    fn key_code(event: &DirectEvent) -> Option<u32> {
+        match event {
+            DirectEvent::Input(SmithayInputEvent::Keyboard { event }) => {
+                Some(event.key_code().raw())
+            }
+            _ => None,
+        }
+    }
+
     /// 栅栏等待和扫描缓冲复制使用同一套整批判定，不能让按键越过抓取或换焦。
     fn offer_keys(
         &self,
@@ -159,15 +191,7 @@ impl FrameInput {
         events: &mut Vec<DirectEvent>,
     ) -> Result<()> {
         if EXIT_REQUESTED.load(Ordering::Relaxed)
-            || !self.may_type(
-                state,
-                events.iter().map(|event| match event {
-                    DirectEvent::Input(SmithayInputEvent::Keyboard { event }) => {
-                        Some(event.key_code().raw())
-                    }
-                    _ => None,
-                }),
-            )
+            || !self.may_type(state, events.iter().map(Self::key_code))
         {
             return Ok(());
         }
@@ -236,6 +260,7 @@ impl FrameInput {
     /// 只有已切换焦点且尚未提交的帧阻塞输入。重试同一幅画面不再重复换焦。
     pub(super) fn submitted(&mut self, accepted: bool, focus_changed: bool, now: Instant) {
         self.checked = false;
+        self.input_until = None;
         if accepted {
             self.deadline = None;
         } else if focus_changed {
@@ -342,6 +367,17 @@ fn drive(
             let focus = state.core.compositor.focus.window;
             if !input.checked {
                 backend.poll_devices()?;
+                if backend.ready_inputs().is_some_and(|batch| {
+                    input.yield_to_keys(
+                        state,
+                        batch.iter().map(FrameInput::key_code),
+                        Instant::now(),
+                        clock.frame_interval,
+                    )
+                }) {
+                    // 保持待绘制标记，不摘取回调。下一轮先复查设备，再按原序分发。
+                    continue;
+                }
             }
             let pixels = offscreen.draw(|renderer, target| {
                 let fence =

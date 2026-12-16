@@ -678,6 +678,18 @@ impl DirectBackend {
                 .is_some_and(|seat| seat.access.pending.is_none() && seat.output.can_present())
     }
 
+    /// 只借用仍获授权的待分发批次来决定是否延后绘制，不在这里交付输入。
+    pub(crate) fn ready_inputs(&self) -> Option<&[DirectEvent]> {
+        (!self.pending.events.is_empty()
+            && self.pending.may_submit()
+            && self.can_present()
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|s| s.access.has_keyboard_lease()))
+        .then_some(self.pending.events.as_slice())
+    }
+
     /// 非阻塞地收集同一事件循环的通知，避免 SHM 导入、绘制和像素复制共用一次排空。
     pub(crate) fn poll_devices(&mut self) -> Result<()> {
         // 后续导入或绘制也可能失败，退出前不能只消耗 libseat 的第一跳。
