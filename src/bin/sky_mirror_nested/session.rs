@@ -117,6 +117,70 @@ fn finish_display(presented: bool) -> Result<()> {
     }
 }
 
+/// 新窗口接管焦点前给旧焦点一次已就绪输入的处理机会。首图提交中断时，
+/// 保留已通过设备校验的事件，等该场景提交后再发，撤权时整批作废。
+#[derive(Default)]
+pub(super) struct FrameInput {
+    checked: bool,
+    deadline: Option<Instant>,
+    held: Vec<DirectEvent>,
+}
+
+impl FrameInput {
+    /// 只为可能换焦的首图再分发一次。持续按键不能无限推迟提交。
+    pub(super) fn before_map(&mut self, state: &NestedCompositor) -> bool {
+        if self.checked || self.deadline.is_some() {
+            return false;
+        }
+        self.checked = state.pending_imports.iter().any(|id| {
+            state
+                .windows
+                .get(id)
+                .is_some_and(|w| w.views.current.is_none())
+        });
+        self.checked
+    }
+
+    /// 新通知先通过设备授权检查。丢弃旧 seat 的暂存事件，避免跨会话补发。
+    pub(super) fn ready(
+        &mut self,
+        events: Vec<DirectEvent>,
+        now: Instant,
+    ) -> Result<Vec<DirectEvent>> {
+        if events.iter().any(|event| {
+            matches!(
+                event,
+                DirectEvent::Pause | DirectEvent::Resume | DirectEvent::Quit
+            )
+        }) {
+            *self = Self::default();
+        }
+        if self.deadline.is_none() && self.held.is_empty() {
+            return Ok(events);
+        }
+        if let Some(deadline) = self.deadline {
+            // 尚未开始 KMS 翻页，不能依赖翻页超时。持续热拔时有界失败并交还登录器。
+            if now >= deadline || self.held.len().saturating_add(events.len()) > 4096 {
+                return Err("焦点首帧持续无法提交，停止收集输入".into());
+            }
+            self.held.extend(events);
+            return Ok(Vec::new());
+        }
+        self.held.extend(events);
+        Ok(std::mem::take(&mut self.held))
+    }
+
+    /// 只有已切换焦点且尚未提交的帧阻塞输入。重试同一幅画面不再重复换焦。
+    pub(super) fn submitted(&mut self, accepted: bool, focus_changed: bool, now: Instant) {
+        self.checked = false;
+        if accepted {
+            self.deadline = None;
+        } else if focus_changed {
+            self.deadline.get_or_insert(now + Duration::from_secs(2));
+        }
+    }
+}
+
 /// 单独保存已提交批次，绝不在收到完成通知时从新一轮客户端请求中摘取回调。
 /// 暂停使旧的提交失效，待恢复后的新帧确认完成，才允许向仍存活的客户端发回调。
 fn drive(
@@ -131,9 +195,21 @@ fn drive(
     let mut batch = FrameBatch::default();
     let mut submitted = false;
     let mut presented = false;
+    let mut input = FrameInput::default();
     while !EXIT_REQUESTED.load(Ordering::Relaxed) {
         let timeout = clock.timeout(state, backend.can_present());
-        for event in backend.dispatch_with_clients(timeout, display, listener)? {
+        let events = if let Some(deadline) = input.deadline {
+            // 重试期间不处理新的客户端请求，不能被未消费的可读 fd 反复唤醒。
+            backend.dispatch(timeout.min(deadline.saturating_duration_since(Instant::now())))?
+        } else {
+            let wait = if input.held.is_empty() {
+                timeout
+            } else {
+                Duration::ZERO
+            };
+            backend.dispatch_with_clients(wait, display, listener)?
+        };
+        for event in input.ready(events, Instant::now())? {
             match event {
                 DirectEvent::Pause => {
                     submitted = false;
@@ -162,17 +238,39 @@ fn drive(
         if EXIT_REQUESTED.load(Ordering::Relaxed) {
             break;
         }
-        accept_clients(listener, state.display_handle.clone())?;
-        display.dispatch_clients(state)?;
-        if let Some(desktop) = &mut state.desktop {
-            desktop.clients.reap();
+        // 首图重试期间不能让另一个客户端的提交替换这次输入所等待的画面。
+        if input.deadline.is_none() {
+            accept_clients(listener, state.display_handle.clone())?;
+            display.dispatch_clients(state)?;
+            if let Some(desktop) = &mut state.desktop {
+                desktop.clients.reap();
+            }
+            if backend.can_present() && input.before_map(state) {
+                state.flush_client_events()?;
+                continue;
+            }
         }
         if clock.prepare(state, backend.can_present())? {
-            let pixels =
-                offscreen.draw(|renderer, target| state.paint_scene(renderer, target, size))?;
-            // DRM 暂时拒绝访问时并未接收本帧。保留待绘制状态和回调，
+            let focus = state.core.compositor.focus.window;
+            if !input.checked {
+                backend.poll_devices()?;
+            }
+            let pixels = offscreen.draw(|renderer, target| {
+                let fence =
+                    state.paint_with_fence(renderer, target, size, || backend.poll_devices())?;
+                backend.wait_for_drawing(&fence)
+            })?;
+            // 拒绝访问或中断复制均没有提交本帧。保留待绘制状态和回调，
             // 下一轮由后端确认是否撤权，不能把拒绝提交当成已在途的翻页。
-            if backend.present(pixels.pixels, pixels.stride, pixels.flip_y)? {
+            let accepted = backend.present(pixels.pixels, pixels.stride, pixels.flip_y)?;
+            input.submitted(
+                accepted,
+                focus != state.core.compositor.focus.window,
+                Instant::now(),
+            );
+            if !accepted {
+                state.needs_redraw = true;
+            } else {
                 state.collect_frame_callbacks(&mut batch);
                 submitted = true;
                 clock.submitted(state);
@@ -244,6 +342,30 @@ pub(super) fn run() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_first_image_has_a_deadline_and_a_queue_limit() {
+        // 连续热拔不能靠每次重试延长窗口，也不能使尚未提交的画面无限积压输入。
+        let now = Instant::now();
+        let mut gate = FrameInput::default();
+        gate.submitted(false, true, now);
+        gate.submitted(false, false, now + Duration::from_secs(1));
+        assert!(
+            gate.ready(Vec::new(), now + Duration::from_secs(2))
+                .is_err()
+        );
+        let mut gate = FrameInput::default();
+        gate.submitted(false, true, now);
+        let burst = (0..4096).map(|_| DirectEvent::Redraw).collect();
+        assert!(gate.ready(burst, now).unwrap().is_empty());
+        assert!(gate.ready(vec![DirectEvent::Redraw], now).is_err());
+        // 即使到时，已经收到的撤权仍须优先传给会话，旧事件不能在重新登录后重发。
+        let reset = gate
+            .ready(vec![DirectEvent::Pause], now + Duration::from_secs(3))
+            .unwrap();
+        assert!(matches!(reset.as_slice(), [DirectEvent::Pause]));
+        assert!(gate.ready(Vec::new(), now).unwrap().is_empty());
+    }
 
     #[test]
     fn direct_state_requires_a_presented_frame_and_has_a_separate_path() {

@@ -64,6 +64,7 @@ mod linux_nested {
                 Color32F, Frame, ImportMemWl, Renderer, Texture,
                 element::{Id, Kind, texture::TextureRenderElement},
                 gles::{GlesRenderer, GlesTarget, GlesTexture},
+                sync::SyncPoint,
                 utils::draw_render_elements,
             },
             winit::{self, WinitEvent},
@@ -1891,10 +1892,24 @@ mod linux_nested {
             target: &mut GlesTarget<'_>,
             output_phys: Size<i32, Physical>,
         ) -> Result<(), Box<dyn std::error::Error>> {
+            self.paint_with_fence(renderer, target, output_phys, || Ok(()))
+                .map(drop)
+        }
+
+        /// 独立会话在耗时步骤之间只收集设备事件，不能重入场景或提前发送帧回调。
+        /// Nested 由宿主负责提交，不等待离屏读回。
+        fn paint_with_fence(
+            &mut self,
+            renderer: &mut GlesRenderer,
+            target: &mut GlesTarget<'_>,
+            output_phys: Size<i32, Physical>,
+            mut poll_devices: impl FnMut() -> Result<(), Box<dyn std::error::Error>>,
+        ) -> Result<SyncPoint, Box<dyn std::error::Error>> {
             let output_damage = Rectangle::from_size(output_phys);
             // 成功导入可能首次分配槽位，必须在读取布局和焦点前完成这一批导入。
             self.import_pending_buffers(renderer);
             self.configure_waiting_popups();
+            poll_devices()?;
             let placements = self.current_placements();
             let summaries = self.core.slot_stack_summaries();
 
@@ -1917,6 +1932,7 @@ mod linux_nested {
                     })
                     .transpose()?;
 
+                poll_devices()?;
                 // 按 z_order 收集需要绘制的卡片纹理元素。
                 let mut draw_cards = Vec::new();
                 for (slot, active_win, raw_rect) in &placements {
@@ -2157,10 +2173,8 @@ mod linux_nested {
                         &[output_damage],
                     )?;
                 }
-                let _ = frame.finish()?;
+                Ok(frame.finish()?)
             }
-
-            Ok(())
         }
     }
 
@@ -4165,6 +4179,79 @@ mod linux_nested {
                     assert_eq!(client.events.activated, expected == Some(index));
                 }
             }
+        }
+
+        #[cfg(feature = "smithay-session")]
+        #[test]
+        fn direct_first_image_cannot_steal_queued_input_or_publish_a_partial_frame() {
+            // 两条真实 Wayland 连接。只用 Redraw 代替设备唤醒，不伪造 libinput 对象。
+            // 首次导入由测试夹具确认，按键和焦点经真正的 Seat 与 wl_keyboard 核对。
+            use crate::direct::DirectEvent;
+            let (mut display, mut state) = server();
+            let mut first = TestClient::connect(&mut display, &mut state);
+            let mut next = TestClient::connect(&mut display, &mut state);
+            for client in [&first, &next] {
+                client
+                    .events
+                    .seat
+                    .as_ref()
+                    .unwrap()
+                    .get_keyboard(&client.queue.handle(), ());
+            }
+            let _old = first.open_window(&mut display, &mut state);
+            let (surface, xdg) = next.xdg_surface();
+            let _new = xdg.get_toplevel(&next.queue.handle(), ());
+            surface.commit();
+            next.pump(&mut display, &mut state);
+            next.attach_buffer(&surface);
+            next.pump(&mut display, &mut state);
+            let mut gate = session::FrameInput::default();
+            let now = Instant::now();
+            let before = gate.before_map(&state);
+            if before {
+                send_test_x(&mut state);
+            }
+            assert!(!gate.before_map(&state), "持续输入不能饿死首图");
+            next.pump_accepted_image(&mut display, &mut state);
+            if !before {
+                // 旧路径把已就绪的输入留到绘制之后，这时 Seat 已指向第二个窗口。
+                send_test_x(&mut state);
+            }
+            first.pump(&mut display, &mut state);
+            next.pump(&mut display, &mut state);
+            assert!(next.events.pressed.is_empty(), "未提交的窗口截获了旧按键");
+            assert_eq!(first.events.pressed, [45], "首图前的输入未交给原焦点");
+
+            // 假设无关热拔使首图提交中断。重试不能提前投递，也不能让旧批次跨越暂停。
+            gate.submitted(false, true, now);
+            assert!(
+                gate.ready(vec![DirectEvent::Redraw], now)
+                    .unwrap()
+                    .is_empty()
+            );
+            gate.submitted(false, false, now);
+            assert!(gate.ready(Vec::new(), now).unwrap().is_empty());
+            gate.submitted(true, false, now);
+            let ready = gate.ready(Vec::new(), now).unwrap();
+            assert!(matches!(ready.as_slice(), [DirectEvent::Redraw]));
+            send_test_x(&mut state);
+            next.pump(&mut display, &mut state);
+            assert_eq!(next.events.pressed, [45]);
+            gate.submitted(false, true, now);
+            assert!(
+                gate.ready(vec![DirectEvent::Redraw], now)
+                    .unwrap()
+                    .is_empty()
+            );
+            let paused = gate
+                .ready(vec![DirectEvent::Pause, DirectEvent::Resume], now)
+                .unwrap();
+            assert!(matches!(
+                paused.as_slice(),
+                [DirectEvent::Pause, DirectEvent::Resume]
+            ));
+            gate.submitted(true, false, now);
+            assert!(gate.ready(Vec::new(), now).unwrap().is_empty());
         }
 
         /// 用可读的 socket 模拟相邻两个唤醒批次。第二条消息在首批回调内写入，

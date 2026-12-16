@@ -26,6 +26,7 @@ use smithay::{
     backend::{
         input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
+        renderer::sync::SyncPoint,
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
         udev::{UdevBackend, UdevEvent, primary_gpu},
     },
@@ -98,16 +99,44 @@ impl Batch {
         self.output_error = None;
     }
 
+    /// 绘制期间只从设备读取，不分发到窗口。所有事件仍由下一轮统一检查授权。
+    fn pump(&mut self, events: &mut EventLoop<'_, Self>, timeout: Duration) -> io::Result<()> {
+        events.dispatch(timeout, self).map_err(io::Error::other)
+    }
+
+    /// libseat 的 fd 先唤醒 notifier，再由独立 channel 交付暂停。
+    /// 最终提交与通常的设备分发都必须取到第二跳，也不能丢掉此前已读的通知。
+    fn settle(&mut self, events: &mut EventLoop<'_, Self>, timeout: Duration) -> io::Result<()> {
+        self.pump(events, timeout)?;
+        self.pump(events, Duration::ZERO)
+    }
+
+    fn lease_invalidated(&self) -> bool {
+        self.paused || self.removed || self.output_error.as_ref().is_some_and(drm_access_denied)
+    }
+
+    fn may_submit(&self) -> bool {
+        !self.paused
+            && !self.removed
+            && !self.flipped
+            && !self.changed
+            && self.output_error.is_none()
+            && !self
+                .events
+                .iter()
+                .any(|event| matches!(event, DirectEvent::Input(InputEvent::DeviceRemoved { .. })))
+    }
+
     fn dispatch(events: &mut EventLoop<'_, Self>, timeout: Duration) -> Result<Self> {
-        let mut batch = Self::default();
-        events.dispatch(timeout, &mut batch)?;
-        // libseat 的 fd 就绪只把通知写入独立 channel。再分发一次，不等下个输入或
-        // 翻页唤醒。即使首批只有 seat fd，也不能在下一次绘制时继续使用旧授权。
-        events.dispatch(Duration::ZERO, &mut batch)?;
-        if batch.paused || batch.removed {
-            batch.discard_device_work();
+        Self::default().finish(events, timeout)
+    }
+
+    fn finish(&mut self, events: &mut EventLoop<'_, Self>, timeout: Duration) -> Result<Self> {
+        self.settle(events, timeout)?;
+        if self.paused || self.removed {
+            self.discard_device_work();
         }
-        Ok(batch)
+        Ok(std::mem::take(self))
     }
 }
 
@@ -192,17 +221,20 @@ struct SeatAccess {
     pending: Option<PendingPause>,
 }
 
+/// 析构与正常等待共用内核错误判定，避免把普通 I/O 故障当成撤权。
+fn drm_access_denied(error: &io::Error) -> bool {
+    error.raw_os_error().is_some_and(|code| {
+        code == Errno::ACCESS.raw_os_error() || code == Errno::PERM.raw_os_error()
+    })
+}
+
 impl SeatAccess {
     /// 仅内核返回的 EACCES 与 EPERM 会暂缓判错。None 明确表示这次 DRM 操作未成功，
     /// 不能据此摘取帧回调、开始计时或重试向可能已经失权的旧输出提交。
     fn observe_drm<T>(&mut self, result: io::Result<T>, now: Instant) -> io::Result<Option<T>> {
         match result {
             Ok(value) => Ok(Some(value)),
-            Err(error)
-                if error.raw_os_error().is_some_and(|code| {
-                    code == Errno::ACCESS.raw_os_error() || code == Errno::PERM.raw_os_error()
-                }) =>
-            {
+            Err(error) if drm_access_denied(&error) => {
                 self.pending.get_or_insert(PendingPause {
                     deadline: now + PAUSE_GRACE,
                     notified: false,
@@ -483,11 +515,23 @@ impl Drop for ActiveSeat {
 
 /// 唯一的直接会话 owner。字段按声明顺序释放，最后销毁持有 libseat 强引用的事件循环。
 pub(crate) struct DirectBackend {
+    /// 绘制过程中已取走的事件必须先于下一批交付。旧设备撤权时整批作废。
+    pending: Batch,
     active: Option<ActiveSeat>,
     session: LibSeatSession,
     events: EventLoop<'static, Batch>,
     device: PathBuf,
     target: OutputTarget,
+}
+
+impl Drop for DirectBackend {
+    fn drop(&mut self) {
+        // 若绘制或 flush 失败，可能来不及回到主循环处理已到达的撤权。
+        // 即使 seat 此时又处于活动状态，也不能用已失效的旧租约还原 CRTC。
+        if self.pending.lease_invalidated() || !self.session.is_active() {
+            self.revoke();
+        }
+    }
 }
 
 impl DirectBackend {
@@ -535,6 +579,7 @@ impl DirectBackend {
             .ok_or("首次接管前未获得稳定的登录 seat 授权")?;
         let target = active.output.target();
         let backend = Self {
+            pending: Batch::default(),
             active: Some(active),
             session,
             events,
@@ -581,7 +626,32 @@ impl DirectBackend {
                 .is_some_and(|seat| seat.access.pending.is_none() && seat.output.can_present())
     }
 
+    /// 非阻塞地收集同一事件循环的通知，避免 SHM 导入、绘制和像素复制共用一次排空。
+    pub(crate) fn poll_devices(&mut self) -> Result<()> {
+        // 后续导入或绘制也可能失败，退出前不能只消耗 libseat 的第一跳。
+        self.pending.settle(&mut self.events, Duration::ZERO)?;
+        Ok(())
+    }
+
+    /// 离屏绘制可能在 finish 返回后才完成。等待期间允许设备唤醒，不忙等、
+    /// 不重入客户端。到期仍由原有的同步读回保证像素有效，不把超时当作完成。
+    pub(crate) fn wait_for_drawing(&mut self, fence: &SyncPoint) -> Result<()> {
+        self.poll_devices()?;
+        let start = Instant::now();
+        while !fence.is_reached() && start.elapsed() < Duration::from_millis(20) {
+            let batch = &mut self.pending;
+            if !batch.may_submit() || !self.session.is_active() {
+                break;
+            }
+            batch.settle(&mut self.events, Duration::from_millis(1))?;
+        }
+        Ok(())
+    }
+
     fn wait_bound(&self, timeout: Duration) -> Duration {
+        if !self.pending.events.is_empty() || !self.pending.may_submit() {
+            return Duration::ZERO;
+        }
         self.active.as_ref().map_or(timeout, |seat| {
             // 冻结时旧翻页可能永远不会完成，不能让它的超时取代撤权期限或造成忙等。
             match seat.access.pause_wait(Instant::now()) {
@@ -617,7 +687,7 @@ impl DirectBackend {
     /// 一次有界事件分发。暂停后整批旧事件失效，先交还所有资源再考虑重新进入。
     pub(crate) fn dispatch(&mut self, timeout: Duration) -> Result<Vec<DirectEvent>> {
         let timeout = self.wait_bound(timeout);
-        let mut batch = Batch::dispatch(&mut self.events, timeout)?;
+        let mut batch = self.pending.finish(&mut self.events, timeout)?;
         if batch.removed {
             self.revoke();
             return Ok(vec![DirectEvent::Quit]);
@@ -685,23 +755,30 @@ impl DirectBackend {
         }
     }
 
-    /// true 仅表示 KMS 接受提交，翻页完成由 dispatch 返回。false 表示权限待确认、
-    /// 当前帧未提交，上层须保留帧回调并进入下一轮 dispatch，不得重试旧设备。
+    /// true 仅表示 KMS 接受提交。撤权、输出变化或复制中断时保留帧回调，
+    /// 由下一轮 dispatch 处理整个批次，不能把部分更新的后备缓冲交给 KMS。
     pub(crate) fn present(&mut self, pixels: &[u8], stride: usize, flip_y: bool) -> Result<bool> {
+        let batch = &mut self.pending;
+        let mut checkpoint = || -> io::Result<bool> {
+            batch.settle(&mut self.events, Duration::ZERO)?;
+            batch.paused |= !self.session.is_active();
+            Ok(batch.may_submit())
+        };
+        if !checkpoint()? {
+            return Ok(false);
+        }
         let seat = self
             .active
             .as_mut()
-            .filter(|seat| self.session.is_active() && seat.access.pending.is_none())
+            .filter(|seat| seat.access.pending.is_none())
             .ok_or("seat 已暂停，拒绝向 DRM 提交")?;
-        let submitted = seat.output.present(pixels, stride, flip_y);
-        if seat
-            .access
-            .observe_drm(submitted, Instant::now())?
-            .is_none()
-        {
-            seat.freeze();
-            return Ok(false);
+        let submitted = seat.output.present(pixels, stride, flip_y, checkpoint);
+        match seat.access.observe_drm(submitted, Instant::now())? {
+            Some(accepted) => Ok(accepted),
+            None => {
+                seat.freeze();
+                Ok(false)
+            }
         }
-        Ok(true)
     }
 }

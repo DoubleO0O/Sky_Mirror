@@ -242,7 +242,13 @@ impl ScanBuffer {
         })
     }
 
-    fn copy(&mut self, src: &[u8], stride: usize, flip_y: bool) -> io::Result<()> {
+    fn copy(
+        &mut self,
+        src: &[u8],
+        stride: usize,
+        flip_y: bool,
+        checkpoint: impl FnMut() -> io::Result<bool>,
+    ) -> io::Result<bool> {
         let card = self.lease.card()?;
         let (width, height) = self.pixels.size();
         let pitch = self.pixels.pitch() as usize;
@@ -254,6 +260,7 @@ impl ScanBuffer {
             stride,
             (width as usize, height as usize),
             flip_y,
+            checkpoint,
         )
     }
 }
@@ -279,7 +286,8 @@ fn copy_rows(
     stride: usize,
     (width, height): (usize, usize),
     flip_y: bool,
-) -> io::Result<()> {
+    mut checkpoint: impl FnMut() -> io::Result<bool>,
+) -> io::Result<bool> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -298,12 +306,17 @@ fn copy_rows(
     if bytes == 0 || !fits(pitch, dst.len()) || !fits(stride, src.len()) {
         return Err(invalid());
     }
+    // 首次写入映射页可能很慢。每批行之间处理设备，暂停仅使后备缓冲失效。
+    // 下次提交仍会完整覆盖；不能在这里注销设备或变更扫描面。
     for y in 0..height {
+        if y.is_multiple_of(128) && !checkpoint()? {
+            return Ok(false);
+        }
         let from = if flip_y { last - y } else { y } * stride;
         let to = y * pitch;
         dst[to..to + bytes].copy_from_slice(&src[from..from + bytes]);
     }
-    Ok(())
+    Ok(true)
 }
 
 /// 首次 modeset 同步返回，后续只允许一个在途 page flip。未收到完成事件前不重用任何一面。
@@ -487,13 +500,21 @@ impl Output {
     }
 
     /// 写入未在扫描的缓冲。只有 KMS 接受操作后才改变提交状态。
-    pub(super) fn present(&mut self, src: &[u8], stride: usize, flip_y: bool) -> io::Result<()> {
+    pub(super) fn present(
+        &mut self,
+        src: &[u8],
+        stride: usize,
+        flip_y: bool,
+        mut checkpoint: impl FnMut() -> io::Result<bool>,
+    ) -> io::Result<bool> {
         let index = self
             .frame
             .available()
             .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "上一帧尚未完成"))?;
         let buffer = &mut self.buffers[index];
-        buffer.copy(src, stride, flip_y)?;
+        if !buffer.copy(src, stride, flip_y, &mut checkpoint)? || !checkpoint()? {
+            return Ok(false);
+        }
         let card = self.lease.card()?;
         let crtc = self.route.previous.handle();
         if matches!(self.frame, FrameState::Cold) {
@@ -512,7 +533,7 @@ impl Output {
                 submitted: Instant::now(),
             };
         }
-        Ok(())
+        Ok(true)
     }
 }
 

@@ -247,6 +247,8 @@ fn a_drm_denial_without_a_pause_preserves_the_original_errno() {
             output_error: Some(io::Error::from_raw_os_error(errno.raw_os_error())),
             ..Batch::default()
         };
+        // 若结帧前出错，析构路径也必须认出已失效的旧租约。
+        assert!(batch.lease_invalidated());
         assert_eq!(
             keyboards.check(&mut batch, true, now).unwrap(),
             SeatStep::AwaitPause
@@ -272,6 +274,7 @@ fn ordinary_drm_errors_are_not_misclassified_as_vt_switches() {
             output_error: Some(error),
             ..Batch::default()
         };
+        assert!(!batch.lease_invalidated());
         let error = SeatAccess::default()
             .check(&mut batch, true, Instant::now())
             .unwrap_err();
@@ -410,6 +413,96 @@ fn queued_pause_invalidates_the_same_batch_before_another_frame() {
 }
 
 #[test]
+fn frame_pump_drains_in_order_and_rechecks_revocation_before_delivery() {
+    // 用真实 calloop 通道模拟绘制时先后就绪的设备通知。若只在帧末分发，首个断言就失败。
+    let mut events = EventLoop::<Batch>::try_new().unwrap();
+    let (sender, source) = channel::channel();
+    events
+        .handle()
+        .insert_source(source, |event, _, batch| {
+            if let channel::Event::Msg(event) = event {
+                batch.events.push(event);
+            }
+        })
+        .unwrap();
+
+    let mut pending = Batch::default();
+    sender.send(DirectEvent::Redraw).unwrap();
+    pending.pump(&mut events, Duration::ZERO).unwrap();
+    assert!(matches!(pending.events.as_slice(), [DirectEvent::Redraw]));
+    sender.send(DirectEvent::Presented).unwrap();
+    let mut next = pending.finish(&mut events, Duration::ZERO).unwrap();
+    assert!(matches!(
+        next.events.as_slice(),
+        [DirectEvent::Redraw, DirectEvent::Presented]
+    ));
+
+    // 已入队的输入同样不能跨越暂停，即使通知来自另一个事件源、稍后才被读到。
+    let (pause, source) = channel::channel();
+    events
+        .handle()
+        .insert_source(source, |_, _, batch| batch.paused = true)
+        .unwrap();
+    pause.send(()).unwrap();
+    next.pump(&mut events, Duration::ZERO).unwrap();
+    assert!(!next.may_submit());
+    let stopped = next.finish(&mut events, Duration::ZERO).unwrap();
+    assert!(stopped.paused && stopped.events.is_empty());
+}
+
+#[test]
+fn old_flip_must_not_complete_a_new_submission() {
+    // 提交前旧的完成标志只能归给旧帧。不能让后来提交的新帧继承这次翻页。
+    let stale = Batch {
+        flipped: true,
+        ..Batch::default()
+    };
+    assert!(!stale.may_submit());
+}
+
+#[test]
+fn final_submission_checkpoint_must_settle_both_seat_notifications() {
+    // 最后一次检查时才到达 libseat fd。即便 seat 已重入，第二跳暂停仍使旧授权失效。
+    let mut events = EventLoop::<Batch>::try_new().unwrap();
+    let (sender, source) = channel::channel();
+    let (pause, paused) = channel::channel();
+    events
+        .handle()
+        .insert_source(source, move |_, _, _| pause.send(()).unwrap())
+        .unwrap();
+    events
+        .handle()
+        .insert_source(paused, |_, _, batch| batch.paused = true)
+        .unwrap();
+    let mut pending = Batch::default();
+    sender.send(()).unwrap();
+    pending.settle(&mut events, Duration::ZERO).unwrap();
+    assert!(pending.paused && !pending.may_submit());
+}
+
+#[test]
+fn interrupted_scanout_is_never_a_complete_frame() {
+    // 途中撤权留下的后备缓冲不得进入翻页。只检查边界，不把内存复制视为 KMS 证明。
+    let src = [1; 512 * 4];
+    let mut dst = [0; 512 * 4];
+    let mut checks = 0;
+    let complete = copy_rows(&mut dst, 4, &src, 4, (1, 512), false, || {
+        checks += 1;
+        Ok(checks == 1)
+    })
+    .unwrap();
+    assert!(!complete);
+    assert_eq!(checks, 2);
+    assert_eq!(dst.first(), Some(&1));
+    assert_eq!(dst.last(), Some(&0));
+    let error = copy_rows(&mut dst, 4, &src, 4, (1, 512), false, || {
+        Err(io::Error::other("事件分发失败"))
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+}
+
+#[test]
 fn row_copy_honors_both_strides_and_orientation() {
     // 两行来源都有独立内容；首行后的填充不应进入目标，最后一行不要求额外尾部。
     let src = [
@@ -417,7 +510,7 @@ fn row_copy_honors_both_strides_and_orientation() {
     ];
     for flip in [false, true] {
         let mut dst = [255; 20];
-        copy_rows(&mut dst, 12, &src, 10, (2, 2), flip).unwrap();
+        assert!(copy_rows(&mut dst, 12, &src, 10, (2, 2), flip, || Ok(true)).unwrap());
         let (top, bottom) = if flip { (10, 0) } else { (0, 10) };
         assert_eq!(&dst[..8], &src[top..top + 8]);
         assert_eq!(&dst[8..12], &[255; 4]);
@@ -440,7 +533,10 @@ fn row_bounds_are_checked_before_writing_a_single_pixel() {
         (4, 4, (usize::MAX, 1)),
     ] {
         let mut dst = [0; 8];
-        let error = copy_rows(&mut dst, pitch, &[1; 8], stride, size, true).unwrap_err();
+        let error = copy_rows(&mut dst, pitch, &[1; 8], stride, size, true, || {
+            panic!("输入没有通过边界检查，不得调用事件泵")
+        })
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(dst, [0; 8]);
     }
