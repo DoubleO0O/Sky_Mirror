@@ -124,9 +124,31 @@ pub(super) struct FrameInput {
     checked: bool,
     deadline: Option<Instant>,
     held: Vec<DirectEvent>,
+    last_target: Option<WlSurface>,
 }
 
 impl FrameInput {
+    /// 只在输出接受提交后记住实际键盘目标。暂停会随整个 FrameInput 一起清空。
+    pub(super) fn remember_target(&mut self, state: &NestedCompositor) {
+        self.last_target = state.typing_surface();
+    }
+
+    /// 一次检查整个批次。非键盘事件对应 None，不能让键盘越过指针或设备通知。
+    pub(super) fn may_type(
+        &self,
+        state: &NestedCompositor,
+        keys: impl IntoIterator<Item = Option<u32>>,
+    ) -> bool {
+        !self.checked
+            && self.deadline.is_none()
+            && self.held.is_empty()
+            && self.last_target.is_some()
+            && self.last_target == state.typing_surface()
+            && keys
+                .into_iter()
+                .all(|key| key.is_some_and(|code| !matches!(code, XKB_KEY_ALT_L | XKB_KEY_ALT_R)))
+    }
+
     /// 只为可能换焦的首图再分发一次。持续按键不能无限推迟提交。
     pub(super) fn before_map(&mut self, state: &NestedCompositor) -> bool {
         if self.checked || self.deadline.is_some() {
@@ -178,6 +200,31 @@ impl FrameInput {
         } else if focus_changed {
             self.deadline.get_or_insert(now + Duration::from_secs(2));
         }
+    }
+}
+
+impl NestedCompositor {
+    /// 将 Core 焦点与 Seat 实际持有的表面对齐。快捷键、抓取和动画都交给常规分发。
+    fn typing_surface(&self) -> Option<WlSurface> {
+        if !self.host_focused
+            || self.help_visible
+            || self.popup_owner().is_some()
+            || self.anim.is_animating()
+            || self.modifiers.alt()
+            || !self.consumed_shortcuts.is_empty()
+        {
+            return None;
+        }
+        let id = self.core.compositor.focus.window?;
+        let window = self.windows.get(&id)?;
+        let surface = window.toplevel.wl_surface();
+        let keyboard = self.seat.get_keyboard()?;
+        (!keyboard.is_grabbed()
+            && window.mapped
+            && window.views.current.is_some()
+            && surface.is_alive()
+            && keyboard.current_focus().as_ref() == Some(surface))
+        .then(|| surface.clone())
     }
 }
 
@@ -258,7 +305,29 @@ fn drive(
             let pixels = offscreen.draw(|renderer, target| {
                 let fence =
                     state.paint_with_fence(renderer, target, size, || backend.poll_devices())?;
-                backend.wait_for_drawing(&fence)
+                backend.wait_for_drawing(&fence, |events| {
+                    if EXIT_REQUESTED.load(Ordering::Relaxed)
+                        || !input.may_type(
+                            state,
+                            events.iter().map(|event| match event {
+                                DirectEvent::Input(SmithayInputEvent::Keyboard { event }) => {
+                                    Some(event.key_code().raw())
+                                }
+                                _ => None,
+                            }),
+                        )
+                    {
+                        return Ok(());
+                    }
+                    // 绘制借用已结束。不派发客户端请求，不重入绘制，也不摘取帧回调。
+                    // 先取走整批再发送，发送失败沿原入口退出，不在下一轮重复按键。
+                    for event in events.drain(..) {
+                        if let DirectEvent::Input(key) = event {
+                            state.handle_input(key);
+                        }
+                    }
+                    state.flush_client_events()
+                })
             })?;
             // 拒绝访问或中断复制均没有提交本帧。保留待绘制状态和回调，
             // 下一轮由后端确认是否撤权，不能把拒绝提交当成已在途的翻页。
@@ -271,6 +340,7 @@ fn drive(
             if !accepted {
                 state.needs_redraw = true;
             } else {
+                input.remember_target(state);
                 state.collect_frame_callbacks(&mut batch);
                 submitted = true;
                 clock.submitted(state);

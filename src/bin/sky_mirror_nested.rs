@@ -3601,6 +3601,17 @@ mod linux_nested {
             let pointer = state.seat.get_pointer().unwrap();
             let root_focus = keyboard.current_focus().unwrap();
             assert_eq!(root_focus.client().unwrap().id(), client.server_id);
+            // 先让父窗口满足直连输入条件，再用真实菜单抓取验证提前分发会关闭。
+            #[cfg(feature = "smithay-session")]
+            let input = {
+                for _ in 0..10 {
+                    state.anim.tick(0.1);
+                }
+                let mut input = session::FrameInput::default();
+                input.remember_target(&state);
+                assert!(input.may_type(&state, [Some(53)]));
+                input
+            };
             let serial = SERIAL_COUNTER.next_serial();
             state.remember_press(serial, Some(root_focus.clone()));
             let pos = client
@@ -3621,6 +3632,8 @@ mod linux_nested {
                 client.pump(&mut display, &mut state);
                 assert!(keyboard.has_grab(serial));
                 assert!(pointer.has_grab(serial));
+                #[cfg(feature = "smithay-session")]
+                assert!(!input.may_type(&state, [Some(53)]));
                 assert_ne!(keyboard.current_focus().unwrap(), root_focus);
                 stack.push((popup, surface, parent_role));
                 parent_role = shell;
@@ -4262,6 +4275,67 @@ mod linux_nested {
                     assert_eq!(client.events.activated, expected == Some(index));
                 }
             }
+        }
+
+        #[cfg(feature = "smithay-session")]
+        #[test]
+        fn only_ordinary_keys_for_the_submitted_surface_can_skip_the_readback() {
+            // 用真实 wl_surface 和 Seat 验证判定。键码序列只模拟批次分类，
+            // libinput 设备、KMS 提交和实际收字留给独立会话回归。
+            let (mut display, mut state) = server();
+            let mut first = TestClient::connect(&mut display, &mut state);
+            let _old = first.open_window(&mut display, &mut state);
+            for _ in 0..10 {
+                state.anim.tick(0.1);
+            }
+            let mut gate = session::FrameInput::default();
+            let normal = |gate: &session::FrameInput, state: &NestedCompositor| {
+                gate.may_type(state, [Some(53), Some(53)])
+            };
+            assert!(!normal(&gate, &state), "尚无已提交的焦点");
+            gate.remember_target(&state);
+            assert!(normal(&gate, &state), "已稳定的普通键仍在等待像素读回");
+            // 同批即使只有最后一个是快捷键或非键盘事件，也不能抽走前面的输入。
+            for other in [Some(XKB_KEY_ALT_L), Some(XKB_KEY_ALT_R), None] {
+                assert!(!gate.may_type(&state, [Some(53), other]));
+            }
+            state.modifiers.update(XKB_KEY_ALT_R, KeyState::Pressed);
+            assert!(!normal(&gate, &state));
+            state.modifiers.update(XKB_KEY_ALT_R, KeyState::Released);
+            state.help_visible = true;
+            assert!(!normal(&gate, &state));
+            state.help_visible = false;
+            assert!(normal(&gate, &state));
+
+            // 新首图、重试和暂停都没有资格绕过队列。恢复后旧提交不再有效。
+            let mut next = TestClient::connect(&mut display, &mut state);
+            let (surface, xdg) = next.xdg_surface();
+            let _top = xdg.get_toplevel(&next.queue.handle(), ());
+            surface.commit();
+            next.pump(&mut display, &mut state);
+            next.attach_buffer(&surface);
+            next.pump(&mut display, &mut state);
+            assert!(gate.before_map(&state));
+            assert!(!normal(&gate, &state));
+            let now = Instant::now();
+            gate.submitted(false, true, now);
+            assert!(!normal(&gate, &state));
+            gate.ready(vec![crate::direct::DirectEvent::Redraw], now)
+                .unwrap();
+            gate.submitted(true, false, now);
+            assert!(!normal(&gate, &state));
+            gate.ready(Vec::new(), now).unwrap();
+            assert!(normal(&gate, &state));
+            next.pump_accepted_image(&mut display, &mut state);
+            for _ in 0..10 {
+                state.anim.tick(0.1);
+            }
+            assert!(!normal(&gate, &state), "另一个窗口不能借用上次提交");
+            gate.remember_target(&state);
+            assert!(normal(&gate, &state));
+            gate.ready(vec![crate::direct::DirectEvent::Pause], now)
+                .unwrap();
+            assert!(!normal(&gate, &state));
         }
 
         #[cfg(feature = "smithay-session")]

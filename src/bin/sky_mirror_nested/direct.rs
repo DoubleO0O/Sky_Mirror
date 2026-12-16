@@ -99,7 +99,7 @@ impl Batch {
         self.output_error = None;
     }
 
-    /// 绘制期间只从设备读取，不分发到窗口。所有事件仍由下一轮统一检查授权。
+    /// 这里只从设备读取。完成两次轮询并检查授权之前，不能分发到窗口。
     fn pump(&mut self, events: &mut EventLoop<'_, Self>, timeout: Duration) -> io::Result<()> {
         events.dispatch(timeout, self).map_err(io::Error::other)
     }
@@ -246,6 +246,11 @@ impl SeatAccess {
         }
     }
 
+    /// 只有没有待确认撤权且至少一个退出键盘仍在场时才允许转发。
+    fn has_keyboard_lease(&self) -> bool {
+        self.pending.is_none() && !self.devices.is_empty()
+    }
+
     fn pause_wait(&self, now: Instant) -> Option<Duration> {
         self.pending.as_ref().map(|pending| {
             if pending.notified {
@@ -325,7 +330,7 @@ impl SeatAccess {
                     _ => {}
                 }
             }
-            if !self.devices.is_empty() {
+            if self.has_keyboard_lease() {
                 return Ok(SeatStep::Live);
             }
         }
@@ -635,15 +640,29 @@ impl DirectBackend {
 
     /// 离屏绘制可能在 finish 返回后才完成。等待期间允许设备唤醒，不忙等、
     /// 不重入客户端。到期仍由原有的同步读回保证像素有效，不把超时当作完成。
-    pub(crate) fn wait_for_drawing(&mut self, fence: &SyncPoint) -> Result<()> {
+    pub(crate) fn wait_for_drawing(
+        &mut self,
+        fence: &SyncPoint,
+        mut offer: impl FnMut(&mut Vec<DirectEvent>) -> Result<()>,
+    ) -> Result<()> {
         self.poll_devices()?;
         let start = Instant::now();
-        while !fence.is_reached() && start.elapsed() < Duration::from_millis(20) {
-            let batch = &mut self.pending;
-            if !batch.may_submit() || !self.session.is_active() {
+        // 每次 offer 前都已 settle。设备变化、旧翻页和失权批次留给常规 dispatch。
+        // 会话只可接走整批普通键，混合批次一律保留原序。
+        while self.pending.may_submit() && self.can_present() {
+            if !self.pending.events.is_empty()
+                && self
+                    .active
+                    .as_ref()
+                    .is_some_and(|s| s.access.has_keyboard_lease())
+            {
+                offer(&mut self.pending.events)?;
+            }
+            if fence.is_reached() || start.elapsed() >= Duration::from_millis(20) {
                 break;
             }
-            batch.settle(&mut self.events, Duration::from_millis(1))?;
+            self.pending
+                .settle(&mut self.events, Duration::from_millis(1))?;
         }
         Ok(())
     }
