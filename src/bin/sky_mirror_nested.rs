@@ -568,8 +568,29 @@ mod linux_nested {
         last_scroll_flip: Option<Instant>,
         socket_name: String,
         needs_redraw: bool,
+        /// 只由 Nested 成功提交首个获焦窗口时设置，独立会话不进入合并路径。
+        first_refresh: Option<FirstRefresh>,
         should_quit: bool,
         start_time: Instant,
+    }
+
+    /// 已提交首图后，宿主重绘和客户端空提交可能先于激活后的新图到达。
+    /// 只记录已经提交的表面身份，重复请求不能延长这一帧的截止时间。
+    struct FirstRefresh {
+        surface: ObjectId,
+        deadline: Instant,
+        requested: bool,
+    }
+
+    impl FirstRefresh {
+        /// 只为实际收到的请求安排唤醒，不能推迟输入、动画或已有的更短期限。
+        fn limit_wait(&self, wait: Duration, now: Instant) -> Duration {
+            if self.requested {
+                wait.min(self.deadline.saturating_duration_since(now))
+            } else {
+                wait
+            }
+        }
     }
 
     impl NestedCompositor {
@@ -672,6 +693,7 @@ mod linux_nested {
                 last_scroll_flip: None,
                 socket_name,
                 needs_redraw: true,
+                first_refresh: None,
                 should_quit: false,
                 start_time: Instant::now(),
             })
@@ -1905,6 +1927,40 @@ mod linux_nested {
             Ok(fence)
         }
 
+        /// 只处理单独获焦的根窗口，弹出层、换焦和动画均由原绘制流程处理。
+        fn can_share_first_frame(&self, surface: &ObjectId) -> bool {
+            self.host_focused
+                && self.windows.len() == 1
+                && self.surface_to_window.contains_key(surface)
+                && !self.anim.is_animating()
+                && self.xdg_shell_state.popup_surfaces().is_empty()
+        }
+
+        /// 合并首图之后没有新内容的请求。其它来源的绘制、输入和回调不受限制。
+        fn request_unchanged_frame(&mut self) {
+            if let Some(mut first) = self.first_refresh.take()
+                && Instant::now() < first.deadline
+                && self.can_share_first_frame(&first.surface)
+            {
+                first.requested = true;
+                self.first_refresh = Some(first);
+            } else {
+                self.needs_redraw = true;
+            }
+        }
+
+        /// 宿主事件与客户端请求共用一个事件循环，关闭和焦点变化沿原有路径处理。
+        fn handle_host_event(&mut self, event: WinitEvent) {
+            match event {
+                WinitEvent::Resized { size, .. } => self.resize_host(size),
+                WinitEvent::Input(input) => self.handle_input(input),
+                WinitEvent::Redraw => self.request_unchanged_frame(),
+                WinitEvent::CloseRequested => self.should_quit = true,
+                WinitEvent::Focus(false) => self.clear_host_focus(),
+                WinitEvent::Focus(true) => self.restore_host_focus(),
+            }
+        }
+
         /// Nested 的帧只由宿主窗口提交。提交失败或宿主已关闭时不确认帧。
         fn render_frame(
             &mut self,
@@ -1949,7 +2005,10 @@ mod linux_nested {
                 self.flush_client_events()?;
             }
             backend.submit(Some(&[Rectangle::from_size(size)]))?;
-            self.finish_nested_frame(clock, batch, redraw);
+            let first = painted
+                .filter(|_| before.is_none())
+                .map(|surface| surface.id());
+            self.finish_nested_frame(clock, batch, redraw, first);
             Ok(())
         }
 
@@ -1959,8 +2018,17 @@ mod linux_nested {
             clock: &mut SceneClock,
             mut batch: FrameBatch,
             redraw: bool,
+            first: Option<ObjectId>,
         ) {
             clock.submitted(self);
+            // 本次成功提交已覆盖之前的补绘请求，只有新获焦的首图可能再等一帧。
+            self.first_refresh = first
+                .filter(|surface| self.can_share_first_frame(surface))
+                .map(|surface| FirstRefresh {
+                    surface,
+                    deadline: Instant::now() + clock.frame_interval,
+                    requested: false,
+                });
             self.needs_redraw |= redraw;
             batch.presented(self.start_time.elapsed());
         }
@@ -2299,11 +2367,12 @@ mod linux_nested {
             };
 
             let was_mapped = managed.mapped;
-            with_states(surface, |states| {
+            let pixels_changed = with_states(surface, |states| {
                 let mut attrs = states.cached_state.get::<SurfaceAttributes>();
                 let current = attrs.current();
                 // 顶层自行导入整张 SHM 图像并重绘整帧，不经过 Smithay 的损伤消费路径。
                 // 未映射时也要消费本次损伤。将来若做增量更新，须改为转交给渲染器。
+                let changed = current.buffer.is_some() || !current.damage.is_empty();
                 current.damage.clear();
                 if let Some(assignment) = current.buffer.take() {
                     match assignment {
@@ -2331,6 +2400,7 @@ mod linux_nested {
                 managed
                     .pending_callbacks
                     .extend(current.frame_callbacks.drain(..));
+                changed
             });
 
             let previous = managed.views.current;
@@ -2377,9 +2447,25 @@ mod linux_nested {
                 // 主循环在判断重绘前 flush。空提交不能清掉其它来源已经请求的帧。
                 return;
             }
-            // 已映射角色的帧回调与取消映射仍要唤醒绘制。
+            // 只有同一幅已接受的图像和几何可以合并。导入失败冻结旧图、重复挂载
+            // 同一缓冲、单独的损伤或帧回调都必须沿用原绘制路径。
+            let unchanged = self
+                .first_refresh
+                .as_ref()
+                .is_some_and(|first| first.surface == sid)
+                && !pixels_changed
+                && managed.mapped
+                && previous.is_some()
+                && previous == managed.views.current
+                && managed.views.accepted_size.is_some()
+                && managed.pending_buffer.is_none()
+                && managed.pending_callbacks.is_empty();
             self.sync_window_view(win_id, previous);
-            self.needs_redraw = true;
+            if unchanged {
+                self.request_unchanged_frame();
+            } else {
+                self.needs_redraw = true;
+            }
         }
     }
 
@@ -2932,7 +3018,11 @@ mod linux_nested {
                 .dispatch(timeout, state)
                 .map_err(|error| format!("分发宿主或 Wayland 事件失败: {error}"))
         };
-        dispatch(clock.timeout(state, true), state)?;
+        let mut timeout = clock.timeout(state, true);
+        if let Some(first) = &state.first_refresh {
+            timeout = first.limit_wait(timeout, Instant::now());
+        }
+        dispatch(timeout, state)?;
         if state.should_quit {
             return Ok(false);
         }
@@ -2945,6 +3035,13 @@ mod linux_nested {
             if state.should_quit {
                 return Ok(false);
             }
+        }
+        // 没有替换图也不能丢掉宿主的重绘请求。无人请求时到期不产生额外帧。
+        if let Some(first) = &state.first_refresh
+            && Instant::now() >= first.deadline
+        {
+            state.needs_redraw |= first.requested;
+            state.first_refresh = None;
         }
         clock.prepare(state, true)
     }
@@ -2977,14 +3074,7 @@ mod linux_nested {
         handle
             .insert_source(
                 crate::host::HostEvents::new(winit_loop),
-                |event, _, state| match event {
-                    WinitEvent::Resized { size, .. } => state.resize_host(size),
-                    WinitEvent::Input(input) => state.handle_input(input),
-                    WinitEvent::Redraw => state.needs_redraw = true,
-                    WinitEvent::CloseRequested => state.should_quit = true,
-                    WinitEvent::Focus(false) => state.clear_host_focus(),
-                    WinitEvent::Focus(true) => state.restore_host_focus(),
-                },
+                |event, _, state| state.handle_host_event(event),
             )
             .map_err(|error| error.error)?;
         handle
@@ -4411,6 +4501,195 @@ mod linux_nested {
             assert!(gate.ready(Vec::new(), now).unwrap().is_empty());
         }
 
+        /// 用夹具标记一次已成功提交的首图。测试推进截止时间，不等待真实显示器。
+        fn submitted_first_window(state: &mut NestedCompositor) -> SceneClock {
+            let mut clock = SceneClock::new();
+            clock.frame_interval = Duration::from_secs(10);
+            let target = state.seat.get_keyboard().unwrap().current_focus().unwrap();
+            assert!(!state.anim.is_animating());
+            state.finish_nested_frame(&mut clock, FrameBatch::default(), false, Some(target.id()));
+            assert!(state.first_refresh.is_some());
+            clock
+        }
+
+        #[test]
+        fn first_nested_refresh_stops_when_another_role_appears() {
+            let (mut display, mut state) = server();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let _shown = client.open_window(&mut display, &mut state);
+            let _clock = submitted_first_window(&mut state);
+            // 第二个顶层还没有像素。清掉准备中的标记，单独检查宿主重绘不再被延后。
+            let (surface, xdg) = client.xdg_surface();
+            let _new = xdg.get_toplevel(&client.queue.handle(), ());
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert_eq!(state.windows.len(), 2);
+            assert!(state.first_refresh.is_some());
+            state.needs_redraw = false;
+            state.handle_host_event(WinitEvent::Redraw);
+            assert!(state.needs_redraw);
+            assert!(state.first_refresh.is_none());
+        }
+
+        #[test]
+        fn first_nested_frame_folds_only_unchanged_requests_into_the_next_image() {
+            // 顶层与键盘走真实连接，首图上传和宿主提交由夹具替代。两种请求顺序都须覆盖。
+            for host_first in [false, true] {
+                let (mut display, mut state) = server();
+                let mut client = TestClient::connect(&mut display, &mut state);
+                let qh = client.queue.handle();
+                client.events.seat.as_ref().unwrap().get_keyboard(&qh, ());
+                let (surface, xdg) = client.xdg_surface();
+                let _top = xdg.get_toplevel(&qh, ());
+                surface.commit();
+                client.pump(&mut display, &mut state);
+                client.attach_shm(&surface, 8, 8);
+                client.pump_accepted_image(&mut display, &mut state);
+                let mut clock = submitted_first_window(&mut state);
+                for host in [host_first, !host_first] {
+                    if host {
+                        state.handle_host_event(WinitEvent::Redraw);
+                    } else {
+                        surface.commit();
+                        client.pump(&mut display, &mut state);
+                    }
+                    assert!(
+                        !state.needs_redraw,
+                        "首图后无变化的请求单独触发了绘制，host={host}"
+                    );
+                }
+
+                // 等待时照常送键。新图可立即请求绘制，回调只能在成功提交后送达。
+                send_test_x(&mut state);
+                assert!(!clock.prepare(&mut state, true).unwrap());
+                client.receive_pending();
+                assert_eq!(client.events.pressed, [45]);
+                surface.frame(&qh, 71);
+                client.attach_shm(&surface, 8, 8);
+                client.pump(&mut display, &mut state);
+                assert!(clock.prepare(&mut state, true).unwrap());
+                assert!(client.events.frames.is_empty());
+                let mut batch = FrameBatch::default();
+                state.collect_frame_callbacks(&mut batch);
+                state.finish_nested_frame(&mut clock, batch, false, None);
+                state.flush_client_events().unwrap();
+                client.receive_pending();
+                assert_eq!(client.events.frames, [71]);
+                assert!(!state.needs_redraw);
+                state.handle_host_event(WinitEvent::Redraw);
+                assert!(state.needs_redraw, "普通帧不能继承首图的等待条件");
+            }
+        }
+
+        #[test]
+        fn first_nested_refresh_has_one_fixed_deadline_and_never_polls_by_itself() {
+            // 协议夹具替代首图上传，直接推进截止时间，避免依赖线程调度和睡眠精度。
+            for request in [false, true] {
+                let (mut display, mut state) = server();
+                let mut client = TestClient::connect(&mut display, &mut state);
+                let _top = client.open_window(&mut display, &mut state);
+                let mut clock = submitted_first_window(&mut state);
+                let deadline = state.first_refresh.as_ref().unwrap().deadline;
+                if request {
+                    for _ in 0..3 {
+                        state.handle_host_event(WinitEvent::Redraw);
+                        assert!(!state.needs_redraw);
+                        assert_eq!(state.first_refresh.as_ref().unwrap().deadline, deadline);
+                    }
+                }
+
+                // 固定时刻验证 poll 上限，避免普通配置轮询晚到时也把测试跑绿。
+                let first = state.first_refresh.as_ref().unwrap();
+                let wait = Duration::from_millis(20);
+                let left = Duration::from_millis(4);
+                let now = deadline - left;
+                assert_eq!(
+                    first.limit_wait(wait, now),
+                    if request { left } else { wait }
+                );
+                assert_eq!(first.limit_wait(left / 2, now), left / 2);
+                assert_eq!(
+                    first.limit_wait(wait, deadline),
+                    if request { Duration::ZERO } else { wait }
+                );
+
+                // 收到过请求才在到期时补画。未请求时用就绪事件唤醒，不能凭空多画。
+                let mut events = EventLoop::try_new().unwrap();
+                state.first_refresh.as_mut().unwrap().deadline = Instant::now();
+                if !request {
+                    events.handle().insert_idle(|_| ());
+                }
+                assert_eq!(
+                    prepare_nested_frame(&mut events, &mut clock, &mut state).unwrap(),
+                    request
+                );
+                assert!(state.first_refresh.is_none());
+                if request {
+                    state.finish_nested_frame(&mut clock, FrameBatch::default(), false, None);
+                }
+                assert!(!state.needs_redraw);
+                assert!(!clock.timeout(&state, true).is_zero());
+            }
+        }
+
+        #[test]
+        fn first_nested_refresh_never_masks_content_geometry_or_callback_work() {
+            // 同一真实根表面上逐项改变提交条件。各例独立建连，避免借用上一例的重绘标记。
+            for change in [
+                "damage",
+                "frame",
+                "geometry",
+                "scale",
+                "transform",
+                "attach",
+                "detach",
+                "pending",
+                "lost",
+                "other",
+                "focus",
+                "resize",
+            ] {
+                let (mut display, mut state) = server();
+                let mut client = TestClient::connect(&mut display, &mut state);
+                let qh = client.queue.handle();
+                let (surface, xdg) = client.xdg_surface();
+                let _top = xdg.get_toplevel(&qh, ());
+                surface.commit();
+                client.pump(&mut display, &mut state);
+                let buffer = client.attach_shm(&surface, 8, 8);
+                client.pump_accepted_image(&mut display, &mut state);
+                let _clock = submitted_first_window(&mut state);
+                state.handle_host_event(WinitEvent::Redraw);
+                assert!(!state.needs_redraw);
+                match change {
+                    "damage" => surface.damage_buffer(0, 0, 1, 1),
+                    "frame" => {
+                        surface.frame(&qh, 72);
+                    }
+                    "geometry" => xdg.set_window_geometry(1, 1, 6, 6),
+                    "scale" => surface.set_buffer_scale(2),
+                    "transform" => surface
+                        .set_buffer_transform(wayland_client::protocol::wl_output::Transform::_90),
+                    "attach" => surface.attach(Some(&buffer), 0, 0),
+                    "detach" => surface.attach(None, 0, 0),
+                    "pending" => {
+                        client.attach_shm(&surface, 8, 8);
+                        client.pump(&mut display, &mut state);
+                        state.needs_redraw = false;
+                    }
+                    "lost" => state.windows.values_mut().next().unwrap().views.lost(),
+                    "other" => state.needs_redraw = true,
+                    "focus" => state.handle_host_event(WinitEvent::Focus(false)),
+                    "resize" => state.resize_host((640, 480).into()),
+                    _ => unreachable!(),
+                }
+                surface.commit();
+                client.pump(&mut display, &mut state);
+                assert!(state.needs_redraw, "重绘被合并了，{change}");
+                assert!(client.events.frames.is_empty(), "未提交就确认了帧回调");
+            }
+        }
+
         #[test]
         fn nested_unfinished_drawing_forwards_ready_keys_without_completing_new_frames() {
             // 准备一个已经映射的客户端。首图导入由夹具确认，后续走真实 Wayland 连接。
@@ -4470,7 +4749,7 @@ mod linux_nested {
             // 只模拟宿主已接受提交。用实际收尾和时钟证明迟到的请求能进入下一帧。
             let mut clock = SceneClock::new();
             let redraw = state.needs_redraw;
-            state.finish_nested_frame(&mut clock, batch, redraw);
+            state.finish_nested_frame(&mut clock, batch, redraw, None);
             state.flush_client_events().unwrap();
             client.receive_pending();
             assert_eq!(client.events.frames, [1]);
@@ -4481,7 +4760,7 @@ mod linux_nested {
             assert!(clock.prepare(&mut state, true).unwrap());
             let mut next = FrameBatch::default();
             state.collect_frame_callbacks(&mut next);
-            state.finish_nested_frame(&mut clock, next, false);
+            state.finish_nested_frame(&mut clock, next, false, None);
             state.flush_client_events().unwrap();
             client.receive_pending();
             assert_eq!(client.events.frames, [1, 2]);
