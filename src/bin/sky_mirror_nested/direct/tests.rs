@@ -461,6 +461,165 @@ fn old_flip_must_not_complete_a_new_submission() {
 }
 
 #[test]
+fn copy_checkpoint_offers_the_read_batch_before_copy_and_does_not_replay_it() {
+    // 真实通道驱动两轮检查。标记事件只验证检查点次序，普通键分类由会话夹具验证。
+    let mut events = EventLoop::<Batch>::try_new().unwrap();
+    let (sender, source) = channel::channel();
+    events
+        .handle()
+        .insert_source(source, |event, _, batch| {
+            if let channel::Event::Msg(event) = event {
+                batch.events.push(event);
+            }
+        })
+        .unwrap();
+    let mut pending = Batch::default();
+    sender.send(DirectEvent::Redraw).unwrap();
+    let mut delivered = Vec::new();
+    let mut offer = |batch: &mut Vec<DirectEvent>| {
+        if delivered.is_empty() {
+            sender.send(DirectEvent::Presented).unwrap();
+        }
+        delivered.append(batch);
+        Ok(())
+    };
+    assert!(
+        pending
+            .copy_checkpoint(&mut events, || true, true, &mut offer)
+            .unwrap()
+    );
+    assert!(
+        matches!(delivered.as_slice(), [DirectEvent::Redraw]),
+        "复制前没有交付已读的输入批次"
+    );
+    // 转发期间到达的第二批只收集，不在同一个检查点递归派发。
+    assert!(matches!(
+        pending.events.as_slice(),
+        [DirectEvent::Presented]
+    ));
+    assert!(
+        pending
+            .copy_checkpoint(&mut events, || true, true, &mut |batch| {
+                delivered.append(batch);
+                Ok(())
+            })
+            .unwrap()
+    );
+    assert!(matches!(
+        delivered.as_slice(),
+        [DirectEvent::Redraw, DirectEvent::Presented]
+    ));
+    assert!(pending.events.is_empty());
+}
+
+#[test]
+fn copy_checkpoint_cancels_on_a_pause_during_delivery() {
+    // 模拟转发期间到达的两跳撤权。已发事件不重放，本次缓冲不能继续提交。
+    let mut events = EventLoop::<Batch>::try_new().unwrap();
+    let (notify, source) = channel::channel();
+    let (pause, paused) = channel::channel();
+    events
+        .handle()
+        .insert_source(source, move |_, _, _| pause.send(()).unwrap())
+        .unwrap();
+    events
+        .handle()
+        .insert_source(paused, |_, _, batch| batch.paused = true)
+        .unwrap();
+    let mut pending = Batch::default();
+    pending.events.push(DirectEvent::Redraw);
+    let ready = pending
+        .copy_checkpoint(&mut events, || true, true, &mut |batch| {
+            batch.clear();
+            notify.send(()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert!(!ready && pending.paused && pending.events.is_empty());
+}
+
+#[test]
+fn copy_checkpoint_retains_rejected_batches_and_preserves_delivery_errors() {
+    // 无键盘租约和会话拒收两种情况都保留事件。发送失败后必须保留原错误并终止。
+    let mut events = EventLoop::<Batch>::try_new().unwrap();
+    let mut pending = Batch::default();
+    pending
+        .events
+        .extend([DirectEvent::Redraw, DirectEvent::Presented]);
+    assert!(
+        pending
+            .copy_checkpoint(&mut events, || true, false, &mut |_| panic!("无租约交付"))
+            .unwrap()
+    );
+    assert!(
+        pending
+            .copy_checkpoint(&mut events, || true, true, &mut |_| Ok(()))
+            .unwrap()
+    );
+    assert!(matches!(
+        pending.events.as_slice(),
+        [DirectEvent::Redraw, DirectEvent::Presented]
+    ));
+    let error = pending
+        .copy_checkpoint(&mut events, || true, true, &mut |batch| {
+            batch.clear();
+            Err(io::Error::from_raw_os_error(Errno::ACCESS.raw_os_error()).into())
+        })
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        Some(Errno::ACCESS.raw_os_error())
+    );
+    assert!(pending.events.is_empty());
+    pending.events.push(DirectEvent::Redraw);
+    assert!(
+        !pending
+            .copy_checkpoint(&mut events, || false, true, &mut |_| panic!("失权后交付"))
+            .unwrap()
+    );
+    assert!(pending.paused);
+}
+
+#[test]
+fn copy_checkpoint_does_not_classify_a_client_error_as_drm_denial() {
+    // 在第二次行检查时模拟客户端发送失败。经过实际复制和错误适配层，
+    // 不触碰 KMS。只有来自输出操作的同一错误码才可进入等待暂停状态。
+    let mut access = SeatAccess::default();
+    let mut checks = 0;
+    let mut dst = [0; 512 * 4];
+    let denied = || io::Error::from_raw_os_error(Errno::ACCESS.raw_os_error());
+    let error = access
+        .submit_checked(
+            || {
+                checks += 1;
+                if checks == 2 {
+                    return Err(denied().into());
+                }
+                Ok(true)
+            },
+            |check| {
+                let complete = copy_rows(&mut dst, 4, &[1; 512 * 4], 4, (1, 512), false, check)?;
+                assert!(!complete, "转发失败后仍完成了扫描缓冲复制");
+                Ok(false)
+            },
+        )
+        .unwrap_err();
+    assert_eq!(checks, 2);
+    assert_eq!((dst[0], dst[dst.len() - 1]), (1, 0));
+    assert_eq!(
+        error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+        denied().raw_os_error()
+    );
+    assert!(access.pending.is_none());
+
+    let result = access
+        .submit_checked(|| Ok(true), |_| Err(denied()))
+        .unwrap();
+    assert_eq!(result, None);
+    assert!(access.pending.is_some());
+}
+
+#[test]
 fn final_submission_checkpoint_must_settle_both_seat_notifications() {
     // 最后一次检查时才到达 libseat fd。即便 seat 已重入，第二跳暂停仍使旧授权失效。
     let mut events = EventLoop::<Batch>::try_new().unwrap();

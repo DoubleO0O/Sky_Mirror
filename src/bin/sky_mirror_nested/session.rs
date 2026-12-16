@@ -152,6 +152,35 @@ impl FrameInput {
                 .all(|key| key.is_some_and(|code| !matches!(code, XKB_KEY_ALT_L | XKB_KEY_ALT_R)))
     }
 
+    /// 栅栏等待和扫描缓冲复制使用同一套整批判定，不能让按键越过抓取或换焦。
+    fn offer_keys(
+        &self,
+        state: &mut NestedCompositor,
+        events: &mut Vec<DirectEvent>,
+    ) -> Result<()> {
+        if EXIT_REQUESTED.load(Ordering::Relaxed)
+            || !self.may_type(
+                state,
+                events.iter().map(|event| match event {
+                    DirectEvent::Input(SmithayInputEvent::Keyboard { event }) => {
+                        Some(event.key_code().raw())
+                    }
+                    _ => None,
+                }),
+            )
+        {
+            return Ok(());
+        }
+        // 绘制借用已结束。不派发客户端请求，不重入绘制，也不摘取帧回调。
+        // 先取走整批再发送，发送失败沿原入口退出，不在下一轮重复按键。
+        for event in events.drain(..) {
+            if let DirectEvent::Input(key) = event {
+                state.handle_input(key);
+            }
+        }
+        state.flush_client_events()
+    }
+
     /// 只为可能换焦的首图再分发一次。持续按键不能无限推迟提交。
     pub(super) fn before_map(&mut self, state: &NestedCompositor) -> bool {
         if self.checked || self.deadline.is_some() {
@@ -317,33 +346,14 @@ fn drive(
             let pixels = offscreen.draw(|renderer, target| {
                 let fence =
                     state.paint_with_fence(renderer, target, size, || backend.poll_devices())?;
-                backend.wait_for_drawing(&fence, |events| {
-                    if EXIT_REQUESTED.load(Ordering::Relaxed)
-                        || !input.may_type(
-                            state,
-                            events.iter().map(|event| match event {
-                                DirectEvent::Input(SmithayInputEvent::Keyboard { event }) => {
-                                    Some(event.key_code().raw())
-                                }
-                                _ => None,
-                            }),
-                        )
-                    {
-                        return Ok(());
-                    }
-                    // 绘制借用已结束。不派发客户端请求，不重入绘制，也不摘取帧回调。
-                    // 先取走整批再发送，发送失败沿原入口退出，不在下一轮重复按键。
-                    for event in events.drain(..) {
-                        if let DirectEvent::Input(key) = event {
-                            state.handle_input(key);
-                        }
-                    }
-                    state.flush_client_events()
-                })
+                backend.wait_for_drawing(&fence, |events| input.offer_keys(state, events))
             })?;
             // 拒绝访问或中断复制均没有提交本帧。保留待绘制状态和回调，
             // 下一轮由后端确认是否撤权，不能把拒绝提交当成已在途的翻页。
-            let accepted = backend.present(pixels.pixels, pixels.stride, pixels.flip_y)?;
+            let accepted =
+                backend.present(pixels.pixels, pixels.stride, pixels.flip_y, |events| {
+                    input.offer_keys(state, events)
+                })?;
             input.submitted(
                 accepted,
                 focus != state.core.compositor.focus.window,

@@ -127,6 +127,32 @@ impl Batch {
                 .any(|event| matches!(event, DirectEvent::Input(InputEvent::DeviceRemoved { .. })))
     }
 
+    /// 复制期间只允许会话接走整个普通键批次。若发生转发，必须重新检查
+    /// 授权，不能让发送期间排队的暂停越过即将执行的复制或翻页。
+    fn copy_checkpoint(
+        &mut self,
+        events: &mut EventLoop<'_, Self>,
+        active: impl Fn() -> bool,
+        keyboard: bool,
+        offer: &mut impl FnMut(&mut Vec<DirectEvent>) -> Result<()>,
+    ) -> Result<bool> {
+        let mut ready = |batch: &mut Self| -> io::Result<bool> {
+            batch.settle(events, Duration::ZERO)?;
+            batch.paused |= !active();
+            Ok(batch.may_submit())
+        };
+        if !ready(self)? {
+            return Ok(false);
+        }
+        if keyboard && !self.events.is_empty() {
+            offer(&mut self.events)?;
+            if self.events.is_empty() {
+                return Ok(ready(self)?);
+            }
+        }
+        Ok(true)
+    }
+
     fn dispatch(events: &mut EventLoop<'_, Self>, timeout: Duration) -> Result<Self> {
         Self::default().finish(events, timeout)
     }
@@ -229,6 +255,27 @@ fn drm_access_denied(error: &io::Error) -> bool {
 }
 
 impl SeatAccess {
+    /// 复制检查点既能发现撤权，也能返回客户端发送错误。先中断输出并取回原错，
+    /// 只把输出层自己的错误交给 DRM 授权判定，避免将客户端 EACCES 当成暂停。
+    fn submit_checked(
+        &mut self,
+        mut checkpoint: impl FnMut() -> Result<bool>,
+        submit: impl FnOnce(&mut dyn FnMut() -> io::Result<bool>) -> io::Result<bool>,
+    ) -> Result<Option<bool>> {
+        let mut checkpoint_error = None;
+        let submitted = submit(&mut || match checkpoint() {
+            Ok(ready) => Ok(ready),
+            Err(error) => {
+                checkpoint_error = Some(error);
+                Ok(false)
+            }
+        });
+        if let Some(error) = checkpoint_error {
+            return Err(error);
+        }
+        Ok(self.observe_drm(submitted, Instant::now())?)
+    }
+
     /// 仅内核返回的 EACCES 与 EPERM 会暂缓判错。None 明确表示这次 DRM 操作未成功，
     /// 不能据此摘取帧回调、开始计时或重试向可能已经失权的旧输出提交。
     fn observe_drm<T>(&mut self, result: io::Result<T>, now: Instant) -> io::Result<Option<T>> {
@@ -776,12 +823,25 @@ impl DirectBackend {
 
     /// true 仅表示 KMS 接受提交。撤权、输出变化或复制中断时保留帧回调，
     /// 由下一轮 dispatch 处理整个批次，不能把部分更新的后备缓冲交给 KMS。
-    pub(crate) fn present(&mut self, pixels: &[u8], stride: usize, flip_y: bool) -> Result<bool> {
-        let batch = &mut self.pending;
-        let mut checkpoint = || -> io::Result<bool> {
-            batch.settle(&mut self.events, Duration::ZERO)?;
-            batch.paused |= !self.session.is_active();
-            Ok(batch.may_submit())
+    pub(crate) fn present(
+        &mut self,
+        pixels: &[u8],
+        stride: usize,
+        flip_y: bool,
+        mut offer: impl FnMut(&mut Vec<DirectEvent>) -> Result<()>,
+    ) -> Result<bool> {
+        // 输出在复制时独占借用。本轮租约本身不会更新，新通知仍逐次检查。
+        let keyboard = self
+            .active
+            .as_ref()
+            .is_some_and(|seat| seat.access.has_keyboard_lease() && seat.output.can_present());
+        let mut checkpoint = || {
+            self.pending.copy_checkpoint(
+                &mut self.events,
+                || self.session.is_active(),
+                keyboard,
+                &mut offer,
+            )
         };
         if !checkpoint()? {
             return Ok(false);
@@ -791,8 +851,9 @@ impl DirectBackend {
             .as_mut()
             .filter(|seat| seat.access.pending.is_none())
             .ok_or("seat 已暂停，拒绝向 DRM 提交")?;
-        let submitted = seat.output.present(pixels, stride, flip_y, checkpoint);
-        match seat.access.observe_drm(submitted, Instant::now())? {
+        match seat.access.submit_checked(checkpoint, |check| {
+            seat.output.present(pixels, stride, flip_y, check)
+        })? {
             Some(accepted) => Ok(accepted),
             None => {
                 seat.freeze();
