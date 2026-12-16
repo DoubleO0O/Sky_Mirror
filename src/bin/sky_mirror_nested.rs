@@ -1850,7 +1850,8 @@ mod linux_nested {
             }
         }
 
-        /// 只在提交成功的同步边界摘取回调。翻页事件到来后不能再读取最新 commit。
+        /// 封存本次绘制的回调。Nested 在再次分发前封存，独立会话在接受提交后
+        /// 封存。只有显示后端确认成功才能交付，不能在翻页完成时摘取新请求。
         fn collect_frame_callbacks(&mut self, batch: &mut FrameBatch) {
             self.collect_popup_frames(batch);
             for managed in self.windows.values_mut().filter(|window| window.mapped) {
@@ -1868,24 +1869,104 @@ mod linux_nested {
                 .map_err(|error| format!("发送 Wayland 事件失败: {error}").into())
         }
 
-        /// Nested 的帧只由宿主窗口提交。提交失败时不能通知客户端已经完成。
-        fn render_frame(
+        /// 只在绘制命令尚未完成时让出线程。等待和分发次数都有上限，
+        /// 到限仍由宿主正常提交。这里既不宣称已经呈现，也不发送帧回调。
+        fn wait_for_nested_drawing(
             &mut self,
-            backend: &mut winit::WinitGraphicsBackend<GlesRenderer>,
+            events: &mut EventLoop<'_, Self>,
+            mut ready: impl FnMut(&Self) -> bool,
         ) -> Result<(), Box<dyn std::error::Error>> {
-            let size = backend.window_size();
-            {
-                let (renderer, mut target) = backend.bind()?;
-                self.paint_scene(renderer, &mut target, size)?;
+            let deadline = Instant::now() + Duration::from_millis(20);
+            for _ in 0..20 {
+                if self.should_quit || ready(self) {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                events.dispatch(remaining.min(Duration::from_micros(500)), self)?;
+                self.flush_client_events()?;
             }
-            backend.submit(Some(&[Rectangle::from_size(size)]))?;
-            let mut batch = FrameBatch::default();
-            self.collect_frame_callbacks(&mut batch);
-            batch.presented(self.start_time.elapsed());
             Ok(())
         }
 
-        /// 共用绘制只写入调用者绑定的目标。提交与翻页完成由各自的显示后端负责。
+        /// 绑定和绘制期间不能重入事件循环。等待开始前先封存这次绘制对应的
+        /// 回调，避免稍后的客户端提交被旧画面提前确认。
+        fn draw_nested(
+            &mut self,
+            backend: &mut winit::WinitGraphicsBackend<GlesRenderer>,
+            size: Size<i32, Physical>,
+            batch: &mut FrameBatch,
+        ) -> Result<SyncPoint, Box<dyn std::error::Error>> {
+            let (renderer, mut target) = backend.bind()?;
+            let fence = self.paint_with_fence(renderer, &mut target, size, || Ok(()))?;
+            self.collect_frame_callbacks(batch);
+            Ok(fence)
+        }
+
+        /// Nested 的帧只由宿主窗口提交。提交失败或宿主已关闭时不确认帧。
+        fn render_frame(
+            &mut self,
+            backend: &mut winit::WinitGraphicsBackend<GlesRenderer>,
+            events: &mut EventLoop<'_, Self>,
+            clock: &mut SceneClock,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            let keyboard = self.seat.get_keyboard();
+            let focus = || keyboard.as_ref().and_then(|kbd| kbd.current_focus());
+            let before = focus();
+            let mut size = backend.window_size();
+            let mut batch = FrameBatch::default();
+            let fence = self.draw_nested(backend, size, &mut batch)?;
+            let painted = focus();
+            let animating = self.anim.is_animating();
+            let mut redraw = false;
+            // 首图导入可能转移焦点。先发出已排队的配置，让客户端准备下一帧。
+            // 不把旧窗口上已就绪的输入交给正在换焦、尚未提交的画面。
+            if before == painted && self.popup_owner().is_none() {
+                self.needs_redraw = false;
+                let changed = |state: &Self| {
+                    backend.window_size() != size
+                        || focus() != painted
+                        || state.anim.is_animating() != animating
+                        || state.popup_owner().is_some()
+                };
+                // 已经需要重新绑定时不再等旧图，下一轮分发留到提交后。
+                self.wait_for_nested_drawing(events, |state| changed(state) || fence.is_reached())?;
+                if self.should_quit {
+                    return Ok(());
+                }
+                if changed(self) {
+                    // 宿主尺寸、焦点或动画起点已经改变。只重画一次，避免持续
+                    // resize 饿死提交。成功提交后按原顺序交付两个批次。
+                    size = backend.window_size();
+                    let _ = self.draw_nested(backend, size, &mut batch)?;
+                } else {
+                    // 等待中新到的 buffer 未参与本帧绘制，不能清空它的重绘请求。
+                    redraw = self.needs_redraw;
+                }
+            } else {
+                self.flush_client_events()?;
+            }
+            backend.submit(Some(&[Rectangle::from_size(size)]))?;
+            self.finish_nested_frame(clock, batch, redraw);
+            Ok(())
+        }
+
+        /// 只在宿主接受提交后归还该帧的回调。等待中新到的重绘仍由下一帧处理。
+        fn finish_nested_frame(
+            &mut self,
+            clock: &mut SceneClock,
+            mut batch: FrameBatch,
+            redraw: bool,
+        ) {
+            clock.submitted(self);
+            self.needs_redraw |= redraw;
+            batch.presented(self.start_time.elapsed());
+        }
+
+        /// 软件离屏测试只读取绘制结果，提交与翻页由各自的显示后端负责。
+        #[cfg(all(test, feature = "smithay-session"))]
         fn paint_scene(
             &mut self,
             renderer: &mut GlesRenderer,
@@ -1897,7 +1978,7 @@ mod linux_nested {
         }
 
         /// 独立会话在耗时步骤之间只收集设备事件，不能重入场景或提前发送帧回调。
-        /// Nested 由宿主负责提交，不等待离屏读回。
+        /// 返回的同步点只表示绘制进度，不能代替显示后端的提交结果。
         fn paint_with_fence(
             &mut self,
             renderer: &mut GlesRenderer,
@@ -2943,10 +3024,12 @@ mod linux_nested {
                 Err(error) => break Err(error),
             };
             if render {
-                if let Err(error) = state.render_frame(&mut backend) {
+                if let Err(error) = state.render_frame(&mut backend, &mut events, &mut clock) {
                     break Err(format!("帧渲染失败: {error}").into());
                 }
-                clock.submitted(&mut state);
+                if state.should_quit {
+                    break Ok(());
+                }
                 if let Err(error) = state.display_handle.flush_clients() {
                     break Err(format!("发送帧回调失败: {error}").into());
                 }
@@ -4252,6 +4335,131 @@ mod linux_nested {
             ));
             gate.submitted(true, false, now);
             assert!(gate.ready(Vec::new(), now).unwrap().is_empty());
+        }
+
+        #[test]
+        fn nested_unfinished_drawing_forwards_ready_keys_without_completing_new_frames() {
+            // 准备一个已经映射的客户端。首图导入由夹具确认，后续走真实 Wayland 连接。
+            let (mut display, mut state) = server();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            client.events.seat.as_ref().unwrap().get_keyboard(&qh, ());
+            let (surface, xdg) = client.xdg_surface();
+            let _top = xdg.get_toplevel(&qh, ());
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            client.attach_buffer(&surface);
+            client.pump_accepted_image(&mut display, &mut state);
+            surface.frame(&qh, 1);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            let mut batch = FrameBatch::default();
+            state.collect_frame_callbacks(&mut batch);
+            assert_eq!(batch.0.len(), 1);
+            state.needs_redraw = false;
+
+            // 等待期间才到达的请求不属于已画出的批次。用同一个事件源确保顺序，
+            // 服务端不额外 flush。旧路径直接进入宿主提交，客户端此时收不到 x。
+            surface.frame(&qh, 2);
+            surface.commit();
+            client.conn.flush().unwrap();
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(b"x").unwrap();
+            let mut events = EventLoop::<NestedCompositor>::try_new().unwrap();
+            events
+                .handle()
+                .insert_source(
+                    Generic::new(reader, Interest::READ, PollMode::Level),
+                    move |_, fd, state| {
+                        let mut cmd = [0];
+                        (&**fd).read_exact(&mut cmd)?;
+                        assert_eq!(cmd, [b'x']);
+                        display.dispatch_clients(state)?;
+                        send_test_x(state);
+                        Ok(PostAction::Remove)
+                    },
+                )
+                .unwrap();
+            let mut ready = false;
+            state
+                .wait_for_nested_drawing(&mut events, |_| std::mem::replace(&mut ready, true))
+                .unwrap();
+            client.receive_pending();
+            assert_eq!(
+                client.events.pressed,
+                [45],
+                "绘制期间可读的首键没有及时送达"
+            );
+            assert!(client.events.frames.is_empty(), "等待不能确认提交");
+            assert!(state.needs_redraw, "新提交的重绘请求丢失");
+
+            // 只模拟宿主已接受提交。用实际收尾和时钟证明迟到的请求能进入下一帧。
+            let mut clock = SceneClock::new();
+            let redraw = state.needs_redraw;
+            state.finish_nested_frame(&mut clock, batch, redraw);
+            state.flush_client_events().unwrap();
+            client.receive_pending();
+            assert_eq!(client.events.frames, [1]);
+            assert!(state.needs_redraw, "旧帧提交清掉了新请求");
+            for _ in 0..10 {
+                state.anim.tick(0.1);
+            }
+            assert!(clock.prepare(&mut state, true).unwrap());
+            let mut next = FrameBatch::default();
+            state.collect_frame_callbacks(&mut next);
+            state.finish_nested_frame(&mut clock, next, false);
+            state.flush_client_events().unwrap();
+            client.receive_pending();
+            assert_eq!(client.events.frames, [1, 2]);
+            assert!(!state.needs_redraw);
+        }
+
+        #[test]
+        fn nested_drawing_wait_obeys_fence_exit_errors_and_dispatch_budget() {
+            // 每次分发只消费一字节。已完成的绘制不能多泵一轮，关闭后不能继续分发。
+            for command in [b'q', b'e', b'x'] {
+                let (_display, mut state) = server();
+                let mut events = EventLoop::<NestedCompositor>::try_new().unwrap();
+                let (reader, mut writer) = UnixStream::pair().unwrap();
+                writer.write_all(&[command; 21]).unwrap();
+                let count = std::rc::Rc::new(std::cell::Cell::new(0));
+                let seen = count.clone();
+                events
+                    .handle()
+                    .insert_source(
+                        Generic::new(reader, Interest::READ, PollMode::Level),
+                        move |_, fd, state| {
+                            let mut buf = [0];
+                            (&**fd).read_exact(&mut buf)?;
+                            seen.set(seen.get() + 1);
+                            match buf[0] {
+                                b'q' => state.should_quit = true,
+                                b'e' => return Err(std::io::Error::other("绘制等待失败")),
+                                _ => {}
+                            }
+                            Ok(PostAction::Continue)
+                        },
+                    )
+                    .unwrap();
+                state
+                    .wait_for_nested_drawing(&mut events, |_| true)
+                    .unwrap();
+                assert_eq!(count.get(), 0);
+                let result = state.wait_for_nested_drawing(&mut events, |_| false);
+                match command {
+                    b'q' => {
+                        result.unwrap();
+                        assert!(state.should_quit);
+                        assert_eq!(count.get(), 1);
+                    }
+                    b'e' => assert!(result.unwrap_err().to_string().contains("绘制等待失败")),
+                    _ => {
+                        result.unwrap();
+                        assert!((1..=20).contains(&count.get()));
+                    }
+                }
+                // 每项独立创建 socket 和事件循环，退出作用域后释放，不共享注册状态。
+            }
         }
 
         /// 用可读的 socket 模拟相邻两个唤醒批次。第二条消息在首批回调内写入，
