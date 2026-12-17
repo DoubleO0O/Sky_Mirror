@@ -63,7 +63,7 @@ mod linux_nested {
             renderer::{
                 Color32F, Frame, ImportMemWl, Renderer, Texture,
                 element::{Id, Kind, texture::TextureRenderElement},
-                gles::{GlesRenderer, GlesTarget, GlesTexture},
+                gles::{GlesError, GlesFrame, GlesRenderer, GlesTarget, GlesTexture, ffi},
                 sync::SyncPoint,
                 utils::draw_render_elements,
             },
@@ -2155,17 +2155,17 @@ mod linux_nested {
                 let bw = self.config.theme.border_width_px.max(1);
 
                 let mut frame = renderer.render(target, output_phys, Transform::Flipped180)?;
-                frame.clear(bg, &[output_damage])?;
+                #[cfg(feature = "smithay-session")]
+                let nested = self.desktop.is_none();
+                #[cfg(not(feature = "smithay-session"))]
+                let nested = true;
+                clear_output(&mut frame, bg, output_damage, nested)?;
 
                 let focused_slot = focused_placement_slot(
                     &placements,
                     self.core.compositor.focus.window,
                     self.core.compositor.focus.slot,
                 );
-                #[cfg(feature = "smithay-session")]
-                let nested = self.desktop.is_none();
-                #[cfg(not(feature = "smithay-session"))]
-                let nested = true;
                 if nested && placements.is_empty() {
                     let panel = empty_desktop_panel(self.output_size);
                     for (rect, alpha) in [
@@ -2334,6 +2334,31 @@ mod linux_nested {
             width: rect.width as f32,
             height: rect.height as f32,
         }
+    }
+
+    /// 仅在新帧刚绑定、裁剪框仍为整个输出时清屏。独立会话沿用原绘制路径。
+    fn clear_output(
+        frame: &mut GlesFrame<'_, '_>,
+        bg: Color32F,
+        full: Rectangle<i32, Physical>,
+        nested: bool,
+    ) -> Result<(), GlesError> {
+        if !nested {
+            return frame.clear(bg, &[full]);
+        }
+        frame.with_context(|gl| {
+            // Smithay 0.7 的 Frame::clear 会绘制整屏矩形。此处用 GLES 的整帧清除，
+            // 沿用 render 设置的全屏裁剪，并归还唯一修改的 GL 状态。
+            let mut previous = [0.0; 4];
+            // SAFETY: with_context 期间本线程独占当前 GLES 帧。COLOR_CLEAR_VALUE 写入
+            // 四个 GLfloat，指针在调用内有效。输入颜色与原绘制路径一样已预乘透明度。
+            unsafe {
+                gl.GetFloatv(ffi::COLOR_CLEAR_VALUE, previous.as_mut_ptr());
+                gl.ClearColor(bg.r(), bg.g(), bg.b(), bg.a());
+                gl.Clear(ffi::COLOR_BUFFER_BIT);
+                gl.ClearColor(previous[0], previous[1], previous[2], previous[3]);
+            }
+        })
     }
 
     fn rgba_to_color32f(c: RgbaColor) -> Color32F {
@@ -5380,6 +5405,68 @@ mod linux_nested {
             fn drop(&mut self) {
                 let _ = std::fs::remove_file(&self.0);
             }
+        }
+
+        #[cfg(feature = "smithay-session")]
+        #[test]
+        fn nested_clear_preserves_gl_state_and_matches_the_composited_image()
+        -> Result<(), Box<dyn std::error::Error>> {
+            use crate::direct::Offscreen;
+
+            Offscreen::test_with_software_egl(|| {
+                // 独立子进程独占上下文。先覆盖旧画面，防止漏清时读回上一轮的正确像素。
+                let size = (7, 5).into();
+                let full = Rectangle::from_size(size);
+                let mut output = Offscreen::new(size)?;
+                for bg in [
+                    Color32F::new(0.0, 0.0, 0.0, 1.0),
+                    Color32F::new(0.125, 0.25, 0.375, 0.5),
+                    Color32F::new(1.0, 0.5, 0.0, 1.0),
+                ] {
+                    let mut render = |native| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+                        let image = output.draw(|renderer, target| {
+                            let mut frame = renderer.render(target, size, Transform::Flipped180)?;
+                            frame.clear(Color32F::new(0.0, 1.0, 1.0, 1.0), &[full])?;
+                            if native {
+                                // 原先的整屏矩形会绑定纯色着色器。清屏不应选择着色器或留下新清屏色。
+                                frame.with_context(|gl| {
+                                    // SAFETY: 本线程仍持有该离屏帧，0 表示解除程序绑定。
+                                    unsafe {
+                                        gl.UseProgram(0);
+                                        gl.ClearColor(0.25, 0.5, 0.75, 1.0);
+                                    }
+                                })?;
+                            }
+                            clear_output(&mut frame, bg, full, native)?;
+                            if native {
+                                frame.with_context(|gl| {
+                                    let mut program = -1;
+                                    let mut color = [0.0; 4];
+                                    // SAFETY: 查询分别写一个整数和四个浮点数，存储只在本次调用内借用。
+                                    unsafe {
+                                        gl.GetIntegerv(ffi::CURRENT_PROGRAM, &mut program);
+                                        gl.GetFloatv(ffi::COLOR_CLEAR_VALUE, color.as_mut_ptr());
+                                    }
+                                    assert_eq!(program, 0, "清屏不应绑定绘制程序");
+                                    assert_eq!(color, [0.25, 0.5, 0.75, 1.0]);
+                                })?;
+                            }
+                            // 用半透明覆盖层同时检查后续混合和没有被覆盖的四周。
+                            let rect = Rectangle::new((1, 1).into(), (4, 2).into());
+                            frame.draw_solid(
+                                rect,
+                                &[Rectangle::from_size(rect.size)],
+                                Color32F::new(0.0, 0.25, 0.0, 0.25),
+                            )?;
+                            let _ = frame.finish()?;
+                            Ok(())
+                        })?;
+                        Ok(image.pixels.to_vec())
+                    };
+                    assert_eq!(render(false)?, render(true)?);
+                }
+                Ok(())
+            })
         }
 
         #[test]
