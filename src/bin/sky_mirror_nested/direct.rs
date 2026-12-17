@@ -3,6 +3,8 @@
 //! 此模块只持有 Linux 资源，将输入和提交结果返回共用的 Wayland 运行循环。
 //! KMS 只接收 XRGB8888 图像，不依赖客户缓冲区、EGL 或物理 GPU 加速。
 
+#[path = "direct/keyboard.rs"]
+mod keyboard;
 #[path = "direct/launcher.rs"]
 mod launcher;
 #[path = "direct/offscreen.rs"]
@@ -174,21 +176,26 @@ fn configure_device(fd: &impl AsFd) -> rustix::io::Result<()> {
 }
 
 /// 保留 Smithay 的 libseat 打开与归还路径，覆盖启动时和后续热插拔申请的每个设备。
-struct PrivateInput(LibinputSessionInterface<LibSeatSession>);
+struct PrivateInput {
+    session: LibinputSessionInterface<LibSeatSession>,
+    keyboards: keyboard::KeyboardMasks,
+}
 
 impl LibinputInterface for PrivateInput {
     fn open_restricted(&mut self, path: &Path, flags: i32) -> std::result::Result<OwnedFd, i32> {
-        let fd = self.0.open_restricted(path, flags)?;
+        let fd = self.session.open_restricted(path, flags)?;
         if let Err(error) = configure_device(&fd) {
             // 不能仅 drop fd，否则 libseat 内仍会保留已失效的设备登记。
-            self.0.close_restricted(fd);
+            self.session.close_restricted(fd);
             return Err(error.raw_os_error());
         }
+        self.keyboards.install(fd.as_fd());
         Ok(fd)
     }
 
     fn close_restricted(&mut self, fd: OwnedFd) {
-        self.0.close_restricted(fd);
+        self.keyboards.restore(fd.as_fd());
+        self.session.close_restricted(fd);
     }
 }
 
@@ -484,7 +491,10 @@ impl ActiveSeat {
         target: Option<OutputTarget>,
         deadline: Instant,
     ) -> Result<Option<Self>> {
-        let mut input = Libinput::new_with_udev(PrivateInput(session.clone().into()));
+        let mut input = Libinput::new_with_udev(PrivateInput {
+            session: session.clone().into(),
+            keyboards: keyboard::KeyboardMasks::default(),
+        });
         if input.udev_assign_seat(&session.seat()).is_err() {
             if !Batch::dispatch(events, Duration::ZERO)?.may_acquire(session.is_active())? {
                 return Ok(None);
