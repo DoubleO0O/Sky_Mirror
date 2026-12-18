@@ -4,7 +4,10 @@ use super::super::{
     Batch, DirectEvent, PAUSE_GRACE, SeatAccess, SeatStep, configure_device, retry_acquisition,
     supports_exit, wait_readable,
 };
-use super::{FLIP_TIMEOUT, FrameState, OutputTarget, copy_rows, mode_millihz};
+use super::{
+    FLIP_TIMEOUT, FrameState, OutputTarget, ScanPages, copy_rows, mode_millihz,
+    retain_scan_mapping, scan_span,
+};
 use smithay::backend::libinput::LibinputSessionInterface;
 use smithay::reexports::{
     calloop::{EventLoop, channel},
@@ -751,4 +754,100 @@ fn stalled_flip_bounds_the_wait_and_cannot_masquerade_as_presented() {
         io::ErrorKind::TimedOut
     );
     assert_eq!(frame.available(), None);
+}
+
+#[test]
+fn scan_pages_belong_to_one_back_buffer_and_one_lease() {
+    // 受控证明：匿名内存代替设备页，只检查复用次数、两面隔离及释放，不证明 KMS 扫描。
+    let mut sides = [ScanPages::default(), ScanPages::default()];
+    let opens = std::cell::Cell::new(0);
+    let create = || {
+        opens.set(opens.get() + 1);
+        memmap2::MmapMut::map_anon(24).map(Some)
+    };
+    // A/B/A 会轮到第一块两次。Red 在第三次重建映射，Green 仅打开两面。
+    for index in [0, 1, 0] {
+        let view = sides[index].writable(create).unwrap().unwrap();
+        view[0] = 10 + index as u8;
+    }
+    assert_eq!(opens.get(), 2, "轮换后重复建立了同一面的映射");
+    for (i, side) in sides.iter_mut().enumerate() {
+        assert_eq!(side.writable(create).unwrap().unwrap()[0], 10 + i as u8);
+        side.release();
+        side.release();
+        assert_eq!(
+            side.writable(create).unwrap().unwrap()[0],
+            0,
+            "释放后仍借用旧映射"
+        );
+    }
+    assert_eq!(opens.get(), 4);
+}
+
+#[test]
+fn scan_pages_keep_access_loss_distinct_from_transient_fallback() {
+    // 权限拒绝必须传播。只有明确不保留映射时才选择临时路径，后续不重复探测。
+    let mut side = ScanPages::default();
+    let err = side
+        .writable(|| Err(io::Error::from_raw_os_error(libc::EACCES)))
+        .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EACCES));
+    assert!(side.writable(|| Ok(None)).unwrap().is_none());
+    side.release();
+    assert!(
+        side.writable(|| panic!("不应重试长期映射"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn scan_mapping_falls_back_only_on_incompatible_mmap() {
+    // 受控错误注入。短映射不兼容时只探测一次，后续由原路径映射完整分配。
+    for code in [libc::EINVAL, libc::EOPNOTSUPP] {
+        let mut side = ScanPages::default();
+        let view = side
+            .writable(|| retain_scan_mapping(Err(io::Error::from_raw_os_error(code))))
+            .expect("短映射不兼容时应退回临时映射");
+        assert!(view.is_none());
+        assert!(
+            side.writable(|| panic!("不能逐帧重新探测"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    // 权限丢失与设备错误不会变成另一条可写路径，也不能误记为不支持。
+    let mut side = ScanPages::default();
+    for code in [
+        libc::EACCES,
+        libc::EPERM,
+        libc::EIO,
+        libc::ENODEV,
+        libc::ENOMEM,
+    ] {
+        let error = side
+            .writable(|| retain_scan_mapping(Err(io::Error::from_raw_os_error(code))))
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(code));
+    }
+}
+
+#[test]
+fn scan_span_accounts_for_pitch_and_excludes_trailing_padding() {
+    // 验证可见行、最后一个有效字节以及乘法溢出，错误尺寸不能触碰设备。
+    assert_eq!(scan_span(2, 2, 12).unwrap(), 20);
+    assert_eq!(scan_span(1, 1, 4096).unwrap(), 4);
+    for (w, h, p) in [
+        (0, 4, 32),
+        (4, 0, 32),
+        (3, 2, 11),
+        (u32::MAX, 1, u32::MAX),
+        (1, u32::MAX, u32::MAX),
+    ] {
+        assert_eq!(
+            scan_span(w, h, p).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
 }

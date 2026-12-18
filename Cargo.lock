@@ -1463,7 +1463,9 @@ version = "0.1.0"
 dependencies = [
  "cairo-rs",
  "calloop 0.13.0",
+ "drm-ffi",
  "libc",
+ "memmap2",
  "serde",
  "serde_json",
  "smithay",

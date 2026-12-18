@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use memmap2::{Advice, MmapMut, MmapOptions};
 use smithay::{
     backend::session::{Session, libseat::LibSeatSession},
     reexports::{
@@ -213,10 +214,106 @@ fn mode_millihz(
     u32::try_from(refresh).ok().filter(|rate| *rate != 0)
 }
 
-/// 每块扫描缓冲只拥有一个 framebuffer。映射仅在复制期间存在，解除映射后才允许提交。
+/// 一块扫描缓冲的 CPU 映射。不能跨缓冲或跨租约复用，更不能把映射当作写权限。
+#[derive(Default)]
+enum ScanPages {
+    #[default]
+    Vacant,
+    Mapped(MmapMut),
+    /// 驱动不支持该映射范围或无法禁止继承、转储时，每次复制后立即解除临时映射。
+    Transient,
+}
+
+impl ScanPages {
+    /// 只有后备面能借出可写切片。建立映射的权限错误必须交回原撤权路径。
+    fn writable(
+        &mut self,
+        open: impl FnOnce() -> io::Result<Option<MmapMut>>,
+    ) -> io::Result<Option<&mut [u8]>> {
+        if matches!(self, Self::Vacant) {
+            *self = match open()? {
+                Some(view) => Self::Mapped(view),
+                None => Self::Transient,
+            };
+        }
+        match self {
+            Self::Mapped(view) => Ok(Some(view)),
+            _ => Ok(None),
+        }
+    }
+
+    /// 只解除当前映射。驱动不支持长期保留的结论随本块缓冲失效。
+    fn release(&mut self) {
+        if matches!(self, Self::Mapped(_)) {
+            *self = Self::Vacant;
+        }
+    }
+}
+
+/// 只映射可见像素和中间的行填充，不把设备 fd 的文件长度当作平面容量。
+fn scan_span(width: u32, height: u32, pitch: u32) -> io::Result<usize> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "无效的 DRM 映射跨度");
+    let row = width
+        .checked_mul(4)
+        .filter(|&n| n != 0 && n <= pitch)
+        .ok_or_else(invalid)?;
+    (height.checked_sub(1).ok_or_else(invalid)? as usize)
+        .checked_mul(pitch as usize)
+        .and_then(|n| n.checked_add(row as usize))
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(invalid)
+}
+
+/// 使用与 drm-rs 临时映射相同的 MAP_DUMB。映射独立拥有，避免延长句柄借用。
+fn map_scan_pages(card: &Card<'_>, pixels: &DumbBuffer) -> io::Result<Option<MmapMut>> {
+    let (width, height) = pixels.size();
+    let span = scan_span(width, height, pixels.pitch())?;
+    let info = drm_ffi::mode::dumbbuffer::map(card.as_fd(), pixels.handle().into(), 0, 0)?;
+    // SAFETY: sysconf 只查询常量，不接收指针。拒绝隐式向前取整的设备偏移。
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page <= 0
+        || !info.offset.is_multiple_of(page as u64)
+        || info
+            .offset
+            .checked_add(span as u64)
+            .is_none_or(|end| end > i64::MAX as u64)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "无效的 DRM 映射偏移",
+        ));
+    }
+    // SAFETY: 长度和偏移属于同一租约创建的私有缓冲。不会另建可写别名或交给
+    // 外部写者，仅在无在途翻页时借用后备面。销毁缓冲或关闭设备前解除映射。
+    let mapping = unsafe {
+        MmapOptions::new()
+            .offset(info.offset)
+            .len(span)
+            .map_mut(&card.as_fd())
+    };
+    retain_scan_mapping(mapping)
+}
+
+/// 有的驱动只接受按完整分配长度映射。仅在 mmap 报参数或能力不兼容时
+/// 回到 drm-rs 的完整映射。MAP_DUMB、授权和设备故障仍沿原错误路径传播。
+fn retain_scan_mapping(mapping: io::Result<MmapMut>) -> io::Result<Option<MmapMut>> {
+    let view = match mapping {
+        Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => {
+            return Ok(None);
+        }
+        result => result?,
+    };
+    if view.advise(Advice::DontFork).is_err() || view.advise(Advice::DontDump).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(view))
+}
+
+/// 每块缓冲独占一个 framebuffer 和可选映射。可写切片只存在于后备面复制期间。
 struct ScanBuffer {
     lease: Rc<Lease>,
     pixels: DumbBuffer,
+    pages: ScanPages,
     fb: framebuffer::Handle,
 }
 
@@ -238,6 +335,7 @@ impl ScanBuffer {
         Ok(Self {
             lease: Rc::clone(lease),
             pixels,
+            pages: ScanPages::default(),
             fb,
         })
     }
@@ -252,9 +350,20 @@ impl ScanBuffer {
         let card = self.lease.card()?;
         let (width, height) = self.pixels.size();
         let pitch = self.pixels.pitch() as usize;
-        let mut map = card.map_dumb_buffer(&mut self.pixels)?;
+        // 即使命中缓存也已经经过 lease.card()。临时与常驻映射不能重叠。
+        let mut transient;
+        let dst = match self
+            .pages
+            .writable(|| map_scan_pages(&card, &self.pixels))?
+        {
+            Some(view) => view,
+            None => {
+                transient = self.lease.card()?.map_dumb_buffer(&mut self.pixels)?;
+                &mut transient[..]
+            }
+        };
         copy_rows(
-            &mut map,
+            dst,
             pitch,
             src,
             stride,
@@ -267,6 +376,7 @@ impl ScanBuffer {
 
 impl Drop for ScanBuffer {
     fn drop(&mut self) {
+        self.pages.release();
         // 授权已收回时不再执行 ioctl；最后关闭 fd 由内核收回该文件的 framebuffer 和 GEM 对象。
         let Ok(card) = self.lease.card() else { return };
         if let Err(error) = card.destroy_framebuffer(self.fb) {
@@ -490,10 +600,19 @@ impl Output {
     /// 旧租约永久失效。即使同一批事件内马上重获 seat，也不得再通过旧 fd 操作显示器。
     pub(super) fn revoke(&mut self) {
         self.lease.revoked.set(true);
+        self.release_pages();
+    }
+
+    /// 冻结、撤权或中断复制时立即解除两面的映射，不等待下次 modeset。
+    fn release_pages(&mut self) {
+        for buffer in &mut self.buffers {
+            buffer.pages.release();
+        }
     }
 
     /// 事件源持有 dup fd。冻结期间先停止接收旧翻页，最终是否还原由租约授权决定。
     pub(super) fn stop_events(&mut self) {
+        self.release_pages();
         if let Some(token) = self.token.take() {
             self.handle.remove(token);
         }
@@ -511,10 +630,14 @@ impl Output {
             .frame
             .available()
             .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "上一帧尚未完成"))?;
-        let buffer = &mut self.buffers[index];
-        if !buffer.copy(src, stride, flip_y, &mut checkpoint)? || !checkpoint()? {
-            return Ok(false);
+        let copied = self.buffers[index]
+            .copy(src, stride, flip_y, &mut checkpoint)
+            .and_then(|done| if done { checkpoint() } else { Ok(false) });
+        if !matches!(copied, Ok(true)) {
+            self.release_pages();
+            return copied;
         }
+        let buffer = &self.buffers[index];
         let card = self.lease.card()?;
         let crtc = self.route.previous.handle();
         if matches!(self.frame, FrameState::Cold) {
