@@ -69,15 +69,34 @@ impl Offscreen {
         })
     }
 
-    /// 在同一 GL 上下文中先绘制再读回。回调需完成 frame.finish()，失败则不返回旧帧。
+    /// 测试只检查是否实际创建了本轮 PBO，不持有或复制像素。
+    #[cfg(test)]
+    pub(crate) fn has_readback(&self) -> bool {
+        self.mapping.is_some()
+    }
+
+    /// 原有软件 EGL 验证也走相同路径，无需让出提交时始终允许读回。
+    #[cfg(test)]
     pub(crate) fn draw(
         &mut self,
         paint: impl FnOnce(&mut GlesRenderer, &mut GlesTarget<'_>) -> Result<()>,
     ) -> Result<Readback<'_>> {
+        self.draw_checked(|r, t| paint(r, t).map(|_| true))?
+            .ok_or_else(|| "测试帧意外放弃读回".into())
+    }
+
+    /// finish 和正常 fence 处理之后才可返回 false。此时没有本轮 PBO，
+    /// 不返回上帧像素，扫描后端也没有收到新的提交。
+    pub(crate) fn draw_checked(
+        &mut self,
+        paint: impl FnOnce(&mut GlesRenderer, &mut GlesTarget<'_>) -> Result<bool>,
+    ) -> Result<Option<Readback<'_>>> {
         // 在本帧 finish 清理队列前归还上一帧的 PBO。借用规则保证调用方已读完。
         drop(self.mapping.take());
         let mut target = self.renderer.bind(&mut self.target)?;
-        paint(&mut self.renderer, &mut target)?;
+        if !paint(&mut self.renderer, &mut target)? {
+            return Ok(None);
+        }
         let mapping = match self
             .renderer
             .copy_framebuffer(&target, self.region, self.format)
@@ -110,11 +129,11 @@ impl Offscreen {
             }
             _ => return Err("离屏读回返回了不支持的像素格式".into()),
         };
-        Ok(Readback {
+        Ok(Some(Readback {
             pixels,
             stride,
             flip_y,
-        })
+        }))
     }
 }
 

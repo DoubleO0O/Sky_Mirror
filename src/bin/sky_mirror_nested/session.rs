@@ -137,6 +137,104 @@ impl FrameInput {
         self.last_target = state.typing_surface();
     }
 
+    /// 只记录本轮确实要首次导入的唯一根窗口。提交被打断不能产生完成凭据。
+    pub(super) fn first_import(&self, state: &NestedCompositor) -> Option<WindowId> {
+        if !self.checked || state.windows.len() != 1 || state.pending_imports.len() != 1 {
+            return None;
+        }
+        let id = *state.pending_imports.front()?;
+        let window = state.windows.get(&id)?;
+        (window.views.current.is_none() && window.pending_buffer.is_some()).then_some(id)
+    }
+
+    /// 只由已接受帧的 Presented 消费。空批、失效回调、其它窗口或弹层都不适用。
+    pub(super) fn first_presented(
+        flight: &mut Option<WindowId>,
+        batch: &FrameBatch,
+    ) -> Option<WindowId> {
+        flight.take().filter(|id| {
+            !batch.0.is_empty()
+                && batch
+                    .0
+                    .iter()
+                    .all(|(owner, cb)| *owner == Some(*id) && cb.is_alive())
+        })
+    }
+
+    /// 绘制前和 fence 后都要验证。导入会清空 pending_imports，不能只做事后判断。
+    pub(super) fn plain_redraw(
+        &self,
+        state: &NestedCompositor,
+        clock: &SceneClock,
+        id: WindowId,
+    ) -> bool {
+        state.needs_redraw
+            && !state.should_quit
+            && !EXIT_REQUESTED.load(Ordering::Relaxed)
+            && clock.last_frame.is_none()
+            && state.core.compositor.focus.window == Some(id)
+            && state.windows.len() == 1
+            && state.pending_imports.is_empty()
+            && state.windows.get(&id).is_some_and(|window| {
+                window.pending_buffer.is_none()
+                    && window.pending_callbacks.is_empty()
+                    && window.last_buffer_error.is_none()
+            })
+            && state.xdg_shell_state.popup_surfaces().is_empty()
+            && !state.dragging_divider
+            && state.forwarded_buttons.is_empty()
+            && state.seat.get_pointer().is_none_or(|p| !p.is_grabbed())
+            && state
+                .desktop
+                .as_ref()
+                .is_some_and(|desktop| desktop.pointer_idle())
+            && self.may_type(state, std::iter::empty())
+    }
+
+    /// Display 的可读标记覆盖所有客户。仅限已核对的键盘目标独占连接时使用；
+    /// backend 在枚举时持锁，闭包只能比较已取得的连接 ID，不能回调协议接口。
+    fn only_target_client(&self, display: &Display<NestedCompositor>) -> bool {
+        let Some(client) = self
+            .last_target
+            .as_ref()
+            .and_then(|surface| surface.client())
+        else {
+            return false;
+        };
+        let target = client.id();
+        let mut found = false;
+        let mut foreign = false;
+        display.handle().backend_handle().with_all_clients(|id| {
+            if id == target {
+                found = true;
+            } else {
+                foreign = true;
+            }
+        });
+        found && !foreign
+    }
+
+    /// 设备轮询与 fence 等待已经结束。超时不等于 fence 成功，仍走同步读回。
+    /// 可读只表示值得回原循环检查；是否有新内容要由下一轮按原序分发后才知道。
+    pub(super) fn readback_allowed(
+        &self,
+        state: &NestedCompositor,
+        clock: &SceneClock,
+        display: &Display<NestedCompositor>,
+        candidate: Option<WindowId>,
+        fence: &SyncPoint,
+    ) -> Result<bool> {
+        if let Some(id) = candidate
+            && self.plain_redraw(state, clock, id)
+            && crate::direct::display_readable(display)?
+            && self.only_target_client(display)
+            && fence.is_reached()
+        {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// 一次检查整个批次。非键盘事件对应 None，不能让键盘越过指针或设备通知。
     pub(super) fn may_type(
         &self,
@@ -307,6 +405,7 @@ fn drive(
     let size = backend.size();
     let mut batch = FrameBatch::default();
     let mut submitted = false;
+    let mut first_in_flight = None;
     let mut presented = false;
     let mut input = FrameInput::default();
     while !EXIT_REQUESTED.load(Ordering::Relaxed) {
@@ -322,14 +421,20 @@ fn drive(
             };
             backend.dispatch_with_clients(wait, display, listener)?
         };
+        // 首图的这个机会不跨事件循环迭代。原迭代没有绘制也不能顺延。
+        let mut first_done = None;
         for event in input.ready(events, Instant::now())? {
             match event {
                 DirectEvent::Pause => {
+                    first_in_flight = None;
+                    first_done = None;
                     submitted = false;
                     clock.last_frame = None;
                     state.pause_seat();
                 }
                 DirectEvent::Resume => {
+                    first_in_flight = None;
+                    first_done = None;
                     clock.sync_direct_mode(state, backend.refresh_millihz());
                     state.restore_host_focus();
                 }
@@ -337,6 +442,7 @@ fn drive(
                 DirectEvent::Input(input) if state.host_focused => state.handle_input(input),
                 DirectEvent::Input(_) => {}
                 DirectEvent::Presented if submitted => {
+                    first_done = FrameInput::first_presented(&mut first_in_flight, &batch);
                     batch.presented(state.start_time.elapsed());
                     presented = true;
                     submitted = false;
@@ -379,17 +485,26 @@ fn drive(
                     continue;
                 }
             }
-            let pixels = offscreen.draw(|renderer, target| {
+            let first = input.first_import(state);
+            let candidate = first_done.filter(|id| input.plain_redraw(state, clock, *id));
+            let pixels = offscreen.draw_checked(|renderer, target| {
                 let fence =
                     state.paint_with_fence(renderer, target, size, || backend.poll_devices())?;
-                backend.wait_for_drawing(&fence, |events| input.offer_keys(state, events))
+                backend.wait_for_drawing(&fence, |events| input.offer_keys(state, events))?;
+                input.readback_allowed(state, clock, display, candidate, &fence)
             })?;
             // 拒绝访问或中断复制均没有提交本帧。保留待绘制状态和回调，
             // 下一轮由后端确认是否撤权，不能把拒绝提交当成已在途的翻页。
-            let accepted =
-                backend.present(pixels.pixels, pixels.stride, pixels.flip_y, |events| {
-                    input.offer_keys(state, events)
-                })?;
+            // 放弃读回沿用未提交路径。脏标记保留、无动画时钟，下一轮等待为零。
+            // 仍按原序处理设备和客户端，不能拿新请求补确认旧的画面。
+            let accepted = match pixels {
+                Some(pixels) => {
+                    backend.present(pixels.pixels, pixels.stride, pixels.flip_y, |events| {
+                        input.offer_keys(state, events)
+                    })?
+                }
+                None => false,
+            };
             input.submitted(
                 accepted,
                 focus != state.core.compositor.focus.window,
@@ -400,6 +515,7 @@ fn drive(
             } else {
                 input.remember_target(state);
                 state.collect_frame_callbacks(&mut batch);
+                first_in_flight = first;
                 submitted = true;
                 clock.submitted(state);
             }

@@ -376,3 +376,251 @@ fn simultaneous_images_follow_commit_order_and_cancel_stale_roles()
         Ok(())
     })
 }
+
+/// 真实单客户可读时可让出一次，下一轮必须取到新图，旧回调不能被重复发送。
+#[test]
+fn direct_first_redraw_replaces_only_the_unsubmitted_readback()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_first_redraw(Request::NewBuffer)
+}
+
+/// 第二个客户没有窗口，单纯 sync 也会让整个 Display 可读。不能据此跳过当前客户的绘制结果。
+#[test]
+fn direct_first_redraw_retains_frame_for_an_unrelated_sync()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_first_redraw(Request::ForeignSync)
+}
+
+/// 同一连接只发 sync 时也可读。只能让出一轮，不能等下一次提交才重画。
+#[test]
+fn direct_first_redraw_retries_after_own_sync_without_another_commit()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_first_redraw(Request::OwnSync)
+}
+
+/// 让 Display 可读的来源。仅 NewBuffer 确实替换像素。
+#[derive(Clone, Copy)]
+enum Request {
+    NewBuffer,
+    OwnSync,
+    ForeignSync,
+}
+
+fn check_first_redraw(request: Request) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::direct::display_readable;
+    use smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
+
+    Offscreen::test_with_software_egl(|| {
+        // 真实连接、SHM 与软件 EGL；仅 KMS 接受与 Presented 由夹具明确推进。
+        let (mut display, mut state) = server();
+        state.desktop = Some(desktop::Desktop::default());
+        state.config.animation.enabled = false;
+        state
+            .core
+            .compositor
+            .current_workspace_mut()
+            .unwrap()
+            .layout = LayoutMode::Fullscreen;
+        let size = (320, 200).into();
+        state.resize_host(size);
+        let mut output = Offscreen::new(size)?;
+        let mut client = TestClient::connect(&mut display, &mut state);
+        let qh = client.queue.handle();
+        client.events.seat.as_ref().unwrap().get_keyboard(&qh, ());
+        let (root, xdg) = client.xdg_surface();
+        let _top = xdg.get_toplevel(&qh, ());
+        root.commit();
+        client.pump(&mut display, &mut state);
+        root.frame(&qh, 1);
+        let _old = client.attach_shm(&root, 8, 8);
+        client.pump(&mut display, &mut state);
+        let mut gate = session::FrameInput::default();
+        let mut clock = SceneClock::new();
+        let mut batch = FrameBatch::default();
+        assert!(gate.before_map(&state));
+        let mut flight = gate.first_import(&state);
+        let id = flight.expect("首图未进入导入队列");
+        output.draw(|r, t| state.paint_scene(r, t, size))?;
+        assert!(output.has_readback());
+        gate.submitted(true, true, Instant::now());
+        gate.remember_target(&state);
+        state.collect_frame_callbacks(&mut batch);
+        clock.submitted(&mut state);
+        let mut empty = flight;
+        assert!(session::FrameInput::first_presented(&mut empty, &FrameBatch::default()).is_none());
+        let first = session::FrameInput::first_presented(&mut flight, &batch);
+        assert_eq!(first, Some(id));
+        assert!(session::FrameInput::first_presented(&mut flight, &batch).is_none());
+        batch.presented(state.start_time.elapsed());
+        state.flush_client_events()?;
+        client.receive_pending();
+        assert_eq!(client.events.frames, [1]);
+
+        // 已有图像的空提交只请求重绘。普通键仍由 prepare 正常刷出。
+        root.commit();
+        client.pump(&mut display, &mut state);
+        send_test_x(&mut state);
+        assert!(clock.prepare(&mut state, true)?);
+        client.receive_pending();
+        assert_eq!(client.events.pressed, [45]);
+        assert!(!display_readable(&display)?);
+        let candidate = first.filter(|id| gate.plain_redraw(&state, &clock, *id));
+        assert_eq!(candidate, Some(id));
+        let mut second = matches!(request, Request::ForeignSync)
+            .then(|| TestClient::connect(&mut display, &mut state));
+        let mut green = None;
+        let stale = output.draw_checked(|renderer, target| {
+            let fence = state.paint_with_fence(renderer, target, size, || Ok(()))?;
+            let start = Instant::now();
+            while !fence.is_reached() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(1),
+                    "测试 fence 未就绪"
+                );
+                thread::yield_now();
+            }
+            // 空 fd 不得拦截。完成绘制之后再由同一客户送入绿色新图，不驱动服务端。
+            assert!(gate.readback_allowed(&state, &clock, &display, candidate, &fence)?);
+            if let Some(other) = &second {
+                let _sync = other.conn.display().sync(&other.queue.handle(), 3_u32);
+                other.conn.flush().unwrap();
+                assert!(display_readable(&display)?);
+                return gate.readback_allowed(&state, &clock, &display, candidate, &fence);
+            }
+            if matches!(request, Request::OwnSync) {
+                let _sync = client.conn.display().sync(&qh, 3_u32);
+                client.conn.flush().unwrap();
+                assert!(display_readable(&display)?);
+                return gate.readback_allowed(&state, &clock, &display, candidate, &fence);
+            }
+            let fd = memfd_create(c"sky-checkpoint-pixel", MemfdFlags::CLOEXEC)?;
+            let mut file = std::fs::File::from(fd);
+            file.write_all(&[0, 255, 0, 255])?;
+            let pool = client
+                .events
+                .shm
+                .as_ref()
+                .unwrap()
+                .create_pool(file.as_fd(), 4, &qh, ());
+            green = Some(pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Xrgb8888, &qh, ()));
+            pool.destroy();
+            root.attach(green.as_ref(), 0, 0);
+            root.damage_buffer(0, 0, 1, 1);
+            root.commit();
+            client.conn.flush().unwrap();
+            assert!(display_readable(&display)?);
+            assert!(gate.readback_allowed(&state, &clock, &display, None, &fence)?);
+            state.help_visible = true;
+            assert!(gate.readback_allowed(&state, &clock, &display, candidate, &fence)?);
+            // 面板拥有的右键要等到释放。关闭面板不能改变这次按压的归属。
+            assert!(state.launcher_button(0x111, ButtonState::Pressed));
+            state.help_visible = false;
+            assert!(gate.readback_allowed(&state, &clock, &display, candidate, &fence)?);
+            assert!(state.launcher_button(0x111, ButtonState::Released));
+            assert!(!gate.readback_allowed(&state, &clock, &display, candidate, &fence)?);
+            // 通过实际的按钮处理建立再释放 Smithay 抓取。
+            state.move_pointer((100., 100.).into(), 10);
+            let pointer = state.seat.get_pointer().unwrap();
+            assert_eq!(
+                pointer.current_focus().unwrap().client().unwrap().id(),
+                client.server_id
+            );
+            for (button_state, time) in [(ButtonState::Pressed, 11), (ButtonState::Released, 12)] {
+                state.forward_pointer_button(ButtonEvent {
+                    button: BTN_LEFT,
+                    state: button_state,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                });
+                let pressed = button_state == ButtonState::Pressed;
+                assert_eq!(pointer.is_grabbed(), pressed);
+                assert_eq!(state.forwarded_buttons.contains(&BTN_LEFT), pressed);
+                assert_eq!(
+                    gate.readback_allowed(&state, &clock, &display, candidate, &fence)?,
+                    pressed
+                );
+            }
+            state.dragging_divider = true;
+            assert!(gate.readback_allowed(&state, &clock, &display, candidate, &fence)?);
+            state.dragging_divider = false;
+            let allow = gate.readback_allowed(&state, &clock, &display, candidate, &fence)?;
+            assert!(!allow, "本轮首图回调和真实可读请求必须命中检查点");
+            Ok(allow)
+        })?;
+        if let Some(other) = &mut second {
+            assert!(stale.is_some(), "无窗口客户的同步请求不能取消当前重绘");
+            assert!(display_readable(&display)? && batch.0.is_empty());
+            clock.submitted(&mut state);
+            other.pump(&mut display, &mut state);
+            client.receive_pending();
+            assert_eq!(other.events.frames, [3]);
+            assert_eq!(client.events.frames, [1]);
+            assert!(!display_readable(&display)?);
+            return Ok(());
+        }
+        assert!(stale.is_none(), "可读请求到达后仍读回首图后的旧重绘");
+        assert!(!output.has_readback());
+        assert!(display_readable(&display)?);
+        assert!(state.pending_imports.is_empty() && batch.0.is_empty());
+        assert!(state.needs_redraw);
+        gate.submitted(false, false, Instant::now());
+        assert_eq!(clock.timeout(&state, true), Duration::ZERO);
+        assert_eq!(client.events.frames, [1]);
+
+        // 到下一轮才消费协议请求，不能把 sync 当作新图。
+        display.dispatch_clients(&mut state)?;
+        if matches!(request, Request::OwnSync) {
+            assert!(state.pending_imports.is_empty() && state.needs_redraw);
+            assert!(clock.prepare(&mut state, true)?);
+            client.receive_pending();
+            assert_eq!(client.events.frames, [1, 3]);
+            assert!(!display_readable(&display)?);
+            let retry = output
+                .draw_checked(|r, t| {
+                    let fence = state.paint_with_fence(r, t, size, || Ok(()))?;
+                    gate.readback_allowed(&state, &clock, &display, None, &fence)
+                })?
+                .expect("纯同步后未重新读回");
+            // attach_shm 的 XRGB 缓冲由零初始化，内容区仍应是黑色。
+            let row = if retry.flip_y { 199 - 70 } else { 70 };
+            let offset = row * retry.stride + 100 * 4;
+            assert_eq!(&retry.pixels[offset..offset + 3], &[0, 0, 0]);
+            state.collect_frame_callbacks(&mut batch);
+            assert!(batch.0.is_empty());
+            clock.submitted(&mut state);
+            assert!(!state.needs_redraw);
+            return Ok(());
+        }
+        // 新图和仅请求回调的提交都不得走放弃路径。
+        assert_eq!(state.pending_imports.front(), Some(&id));
+        assert!(!gate.plain_redraw(&state, &clock, id));
+        assert!(clock.prepare(&mut state, true)?);
+        let next = output
+            .draw_checked(|r, t| {
+                let fence = state.paint_with_fence(r, t, size, || Ok(()))?;
+                gate.readback_allowed(&state, &clock, &display, None, &fence)
+            })?
+            .expect("下一轮未读回新画面");
+        let row = if next.flip_y { 199 - 70 } else { 70 };
+        let offset = row * next.stride + 100 * 4;
+        assert_eq!(&next.pixels[offset..offset + 3], &[0, 255, 0]);
+        assert!(state.pending_imports.is_empty());
+        clock.submitted(&mut state);
+        root.frame(&qh, 2);
+        root.commit();
+        client.pump(&mut display, &mut state);
+        assert!(state.pending_imports.is_empty() && state.needs_redraw);
+        assert!(!gate.plain_redraw(&state, &clock, id));
+        output.draw(|r, t| state.paint_scene(r, t, size))?;
+        state.collect_frame_callbacks(&mut batch);
+        assert_eq!(batch.0.len(), 1);
+        assert_eq!(client.events.frames, [1]);
+        batch.presented(state.start_time.elapsed());
+        state.flush_client_events()?;
+        client.receive_pending();
+        assert_eq!(client.events.frames, [1, 2]);
+        // 连接、客户端缓冲与离屏对象归各自所有者，子进程由父测试限时回收。
+        drop(green);
+        Ok(())
+    })
+}

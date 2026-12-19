@@ -217,6 +217,13 @@ fn wait_readable(sources: &mut [PollFd<'_>], timeout: Duration) -> Result<()> {
     }
 }
 
+/// 只看现有客户端是否已就绪，不读取请求、不分发，也不延长 fd 生命周期。
+pub(crate) fn display_readable<D: 'static>(display: &Display<D>) -> Result<bool> {
+    let mut source = [PollFd::new(display, PollFlags::IN)];
+    wait_readable(&mut source, Duration::ZERO)?;
+    Ok(source[0].revents().contains(PollFlags::IN))
+}
+
 /// libinput 的能力查询使用 Linux evdev 键码，没有 XKB 的 +8 偏移。
 /// 电源键、媒体键等也可声明 Keyboard，须在同一设备上具备完整退出组合键。
 fn supports_exit(has: impl Fn(u32) -> bool) -> bool {

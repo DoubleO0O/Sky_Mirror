@@ -162,6 +162,11 @@ impl Desktop {
         true
     }
 
+    /// 未配对的按压或已取消但仍应接收释放的按钮都要求原帧正常读回。
+    pub(super) fn pointer_idle(&self) -> bool {
+        matches!(self.press, Press::None) && self.held_buttons.is_empty()
+    }
+
     /// 取消操作但保留释放事件的归属。
     pub(super) fn cancel_press(&mut self) {
         if matches!(self.press, Press::Button(_)) {
@@ -423,9 +428,14 @@ mod tests {
         assert_eq!(desktop.press.update(Released, files), (false, None));
         assert_eq!(desktop.press.update(Pressed, terminal), (true, None));
         assert_eq!(desktop.press.update(Released, files), (true, None));
+        assert!(desktop.pointer_idle());
         desktop.press.update(Pressed, terminal);
+        assert!(!desktop.pointer_idle());
         desktop.cancel_press();
+        // 取消启动操作后仍欠一次释放，不能让检查点越过它。
+        assert!(!desktop.pointer_idle());
         assert_eq!(desktop.press.update(Released, terminal), (true, None));
+        assert!(desktop.pointer_idle());
         desktop.press.update(Pressed, files);
         assert_eq!(desktop.press.update(Released, files), (true, files));
         assert_eq!(desktop.press.update(Released, files), (false, None));
