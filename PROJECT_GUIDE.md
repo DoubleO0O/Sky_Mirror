@@ -33,6 +33,8 @@ MockRenderer、DummyRenderer、InputSimulator、source guard、回调计数、�
 
 WSLg 和 Arch 虚拟机的受控验证覆盖了多个独立终端、窗口高亮和键盘实际接收者。分屏只显示前两格。新焦点可见时使用它，否则保留仍可见的旧目标，再按布局顺序回退。没有可见窗口时撤销键盘焦点。切换布局也会重新命中静止指针。可用 `cargo test --locked --features smithay-linux --bin sky_mirror_nested linux_nested::protocol_tests` 复核协议分发。截图与真实客户端收键仍需在图形会话里同时确认。
 
+在按住鼠标期间，合成器保留原窗口的隐式抓取。顶层关闭、弹窗角色销毁或弹窗不再映射时，撤销相应抓取并按当前布局重新命中指针。普通松开、拖放结束及原窗口关闭各有独立的协议测试。可用 `cargo test --locked --features smithay-session --bin sky_mirror_nested protocol_tests::click_grab` 检查。这些受控测试使用真实客户端连接，顶层图像接受由测试模拟。
+
 该入口使用 Winit 宿主窗口、GLES 和独立的 Wayland 监听器。输入、连接与客户端请求可以唤醒事件循环。动画以 60 Hz 为目标，帧回调在成功提交后发送。下文的 R2、有限批次驱动和默认 main 的限制各自适用于对应入口。上述证据属于 controlled proof，未覆盖物理显卡、屏幕实际呈现时刻或长时间桌面可靠性。
 
 宿主可能分批发送布局快捷键和紧随的普通按键。Nested 在分发后检测到动画即将绘制首帧时，先刷出已有客户端消息，再以零超时额外分发一次就绪事件。这个上限只约束分发次数。客户端处理时间和屏幕呈现时刻仍需单独测量。可用 `cargo test --locked --features smithay-linux --bin sky_mirror_nested nested_animation_handles_the_next_ready_input_before_paint` 检查隐藏第三窗后的收键目标、下一批关闭和分发错误。

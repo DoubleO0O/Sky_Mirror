@@ -903,8 +903,8 @@ mod linux_nested {
             }
         }
 
-        /// 已经不可见的顶层不能继续用隐式按下抓取拦截移动或按钮。
-        /// 只释放此类抓取，弹窗和拖放仍由各自的 owner 负责。
+        /// 只有仍可见的顶层或弹窗树能保留按下时的隐式抓取。角色销毁时
+        /// wl_surface 可能仍存活。显式的弹窗抓取和拖放仍由各自的 owner 收尾。
         fn cancel_hidden_click(&mut self) {
             let Some(pointer) = self.seat.get_pointer() else {
                 return;
@@ -916,14 +916,7 @@ mod linux_nested {
                 let Some((owner, _)) = pointer.grab_start_data().and_then(|data| data.focus) else {
                     return;
                 };
-                let Some(id) = self.surface_to_window.get(&owner.id()) else {
-                    return;
-                };
-                if self
-                    .current_placements()
-                    .iter()
-                    .any(|(_, window, _)| window == id)
-                {
+                if owner.is_alive() && self.click_owner_visible(&owner) {
                     return;
                 }
             }
@@ -959,19 +952,27 @@ mod linux_nested {
 
         fn send_pointer_motion(&mut self, time: u32) {
             let location = self.pointer_location;
-            let offset = self.click_offset(location);
-            let under = self
-                .host_focused
-                .then(|| self.surface_under(location))
-                .flatten()
-                .map(|(surface, origin)| (surface, origin + offset));
             if let Some(pointer) = self.seat.get_pointer() {
+                // ClickGrab 将移动交给起点。不要把拖过的相邻窗口存作临时焦点，
+                // 否则撤销抓取会先恢复它，清理按钮时又离开它。正常松开和撤销
+                // 都在按钮归属处理完毕后按当时布局重新命中一次。
+                let (under, location) =
+                    if pointer.with_grab(|_, grab| grab.is::<ClickGrab<Self>>()) == Some(true) {
+                        (None, location + self.click_offset(location))
+                    } else {
+                        (
+                            self.host_focused
+                                .then(|| self.surface_under(location))
+                                .flatten(),
+                            location,
+                        )
+                    };
                 let serial = SERIAL_COUNTER.next_serial();
                 pointer.motion(
                     self,
                     under,
                     &MotionEvent {
-                        location: location + offset,
+                        location,
                         serial,
                         time,
                     },
@@ -1589,6 +1590,35 @@ mod linux_nested {
             self.sync_layout_and_configure();
         }
 
+        /// 只接收未被面板或分隔条消费的按钮。释放必须与送入 seat 的按下配对。
+        fn forward_pointer_button(&mut self, event: ButtonEvent) {
+            let Some(pointer) = self.seat.get_pointer() else {
+                return;
+            };
+            if event.state == ButtonState::Pressed {
+                self.forwarded_buttons.insert(event.button);
+                self.remember_press(event.serial, pointer.current_focus());
+            } else if !self.forwarded_buttons.remove(&event.button) {
+                return;
+            }
+            // 延后发起拖放时，原有 ClickGrab 已抑制了过渡焦点。如果之后没有
+            // motion，Smithay 在拖放结束时可能无焦点可恢复。仅此时补一次命中，
+            // 有后续移动的拖放仍沿用其已恢复的目标，不能干涉显式菜单抓取。
+            let (click, drag) = if event.state == ButtonState::Released {
+                use smithay::wayland::selection::data_device::DnDGrab;
+                pointer
+                    .with_grab(|_, g| (g.is::<ClickGrab<Self>>(), g.is::<DnDGrab<Self>>()))
+                    .unwrap_or_default()
+            } else {
+                (false, false)
+            };
+            pointer.button(self, &event);
+            pointer.frame(self);
+            if (click || (drag && pointer.current_focus().is_none())) && !pointer.is_grabbed() {
+                self.send_pointer_motion(event.time);
+            }
+        }
+
         /// Winit 和 libinput 在 Smithay 层均已转为 XKB 键码，不能再加一次偏移。
         fn handle_input<B: InputBackend>(&mut self, event: SmithayInputEvent<B>) {
             match event {
@@ -1654,31 +1684,12 @@ mod linux_nested {
                         }
                     }
                     if !divider_owned {
-                        if let Some(pointer) = self.seat.get_pointer() {
-                            if event.state() == ButtonState::Pressed {
-                                self.forwarded_buttons.insert(event.button_code());
-                                self.remember_press(serial, pointer.current_focus());
-                            } else if !self.forwarded_buttons.remove(&event.button_code()) {
-                                return;
-                            }
-                            let end_click = event.state() == ButtonState::Released
-                                && pointer.with_grab(|_, grab| grab.is::<ClickGrab<Self>>())
-                                    == Some(true);
-                            pointer.button(
-                                self,
-                                &ButtonEvent {
-                                    button: event.button_code(),
-                                    state: event.state(),
-                                    serial,
-                                    time: event.time_msec(),
-                                },
-                            );
-                            pointer.frame(self);
-                            if end_click && !pointer.is_grabbed() {
-                                // 隐式抓取结束，恢复真实输出坐标和当前光标下的目标。
-                                self.send_pointer_motion(event.time_msec());
-                            }
-                        }
+                        self.forward_pointer_button(ButtonEvent {
+                            button: event.button_code(),
+                            state: event.state(),
+                            serial,
+                            time: event.time_msec(),
+                        });
                     }
                 }
                 SmithayInputEvent::PointerAxis { event } => {
@@ -3191,6 +3202,10 @@ mod linux_nested {
             selection: Option<wl_data_offer::WlDataOffer>,
             enter_serial: Option<u32>,
             pressed: Vec<u32>,
+            pointer_enter: Option<u32>,
+            pointer_enters: usize,
+            pointer_leaves: usize,
+            pointer_releases: usize,
             pointer_presses: usize,
             pointer_motions: usize,
             pointer_position: Option<(f64, f64)>,
@@ -3229,27 +3244,38 @@ mod linux_nested {
                 _: &Connection,
                 _: &QueueHandle<Self>,
             ) {
-                if matches!(event, wl_pointer::Event::Motion { .. }) {
-                    state.pointer_motions += 1;
-                }
                 match event {
                     wl_pointer::Event::Enter {
-                        surface_x,
-                        surface_y,
-                        ..
-                    }
-                    | wl_pointer::Event::Motion {
+                        serial,
                         surface_x,
                         surface_y,
                         ..
                     } => {
+                        state.pointer_enter = Some(serial);
+                        state.pointer_enters += 1;
                         state.pointer_position = Some((surface_x, surface_y));
                     }
-                    wl_pointer::Event::Leave { .. } => state.pointer_position = None,
+                    wl_pointer::Event::Motion {
+                        surface_x,
+                        surface_y,
+                        ..
+                    } => {
+                        state.pointer_motions += 1;
+                        state.pointer_position = Some((surface_x, surface_y));
+                    }
+                    wl_pointer::Event::Leave { .. } => {
+                        state.pointer_leaves += 1;
+                        state.pointer_enter = None;
+                        state.pointer_position = None;
+                    }
                     wl_pointer::Event::Button {
                         state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed),
                         ..
                     } => state.pointer_presses += 1,
+                    wl_pointer::Event::Button {
+                        state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Released),
+                        ..
+                    } => state.pointer_releases += 1,
                     _ => {}
                 }
             }
@@ -3861,6 +3887,8 @@ mod linux_nested {
 
         #[cfg(feature = "smithay-session")]
         mod first_image;
+
+        mod click_grab;
 
         #[cfg(feature = "smithay-session")]
         mod desktop_bar;

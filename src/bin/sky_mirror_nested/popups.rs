@@ -354,6 +354,37 @@ impl NestedCompositor {
         visible
     }
 
+    /// 按下后即使指针滑出原表面，隐式抓取仍然有效。核对起点是否还在
+    /// 可见布局或弹窗树中，不能仅按当前指针位置判定，也不能把子表面当作顶层。
+    pub(super) fn click_owner_visible(&self, owner: &WlSurface) -> bool {
+        #[cfg(feature = "smithay-session")]
+        if self.desktop.is_some() && self.help_visible {
+            return false;
+        }
+        if let Some(id) = self.surface_to_window.get(&owner.id()) {
+            return self
+                .current_placements()
+                .iter()
+                .any(|(_, win, _)| win == id);
+        }
+        // 弹窗可以只提交空缓冲区而保留角色。起点到弹窗根之间每一级
+        // 都必须仍有已映射的内容，不能只检查角色是否存活。
+        use smithay::backend::renderer::utils::with_renderer_surface_state;
+        let mut root = owner.clone();
+        loop {
+            if with_renderer_surface_state(&root, |state| state.view().is_some()) != Some(true) {
+                return false;
+            }
+            let Some(parent) = get_parent(&root) else {
+                break;
+            };
+            root = parent;
+        }
+        self.popup_surfaces()
+            .into_iter()
+            .any(|(surface, _)| surface == root)
+    }
+
     pub(super) fn popup_under(
         &self,
         pos: Point<f64, Logical>,
