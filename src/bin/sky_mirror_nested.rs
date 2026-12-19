@@ -37,6 +37,8 @@ mod linux_nested {
     #[cfg(feature = "smithay-session")]
     mod clients;
     #[cfg(feature = "smithay-session")]
+    mod cursor_shape;
+    #[cfg(feature = "smithay-session")]
     mod desktop;
     mod popups;
     #[cfg(feature = "smithay-session")]
@@ -1569,7 +1571,7 @@ mod linux_nested {
         fn clear_input_state(&mut self) {
             #[cfg(feature = "smithay-session")]
             if let Some(desktop) = &mut self.desktop {
-                desktop.reset_press();
+                desktop.reset_input();
                 self.help_visible = false;
             }
             clear_input_state_values(&mut self.modifiers, &mut self.consumed_shortcuts);
@@ -2325,7 +2327,7 @@ mod linux_nested {
                     )?;
                 }
                 #[cfg(feature = "smithay-session")]
-                if let Some((cursor, _)) = overlay {
+                if let Some((Some(cursor), _)) = overlay {
                     draw_render_elements::<GlesRenderer, _, _>(
                         &mut frame,
                         1.0,
@@ -2655,8 +2657,17 @@ mod linux_nested {
         fn cursor_image(
             &mut self,
             _seat: &Seat<Self>,
-            _image: smithay::input::pointer::CursorImageStatus,
+            image: smithay::input::pointer::CursorImageStatus,
         ) {
+            #[cfg(not(feature = "smithay-session"))]
+            let _ = image;
+            // Smithay 在指针离开时可能仍持有内部锁。这里只更新绘制状态，不回查 seat。
+            #[cfg(feature = "smithay-session")]
+            if let Some(desktop) = &mut self.desktop
+                && desktop.set_cursor(image)
+            {
+                self.needs_redraw = true;
+            }
         }
     }
 
@@ -2679,6 +2690,7 @@ mod linux_nested {
     smithay::delegate_shm!(NestedCompositor);
     smithay::delegate_xdg_shell!(NestedCompositor);
     smithay::delegate_xdg_decoration!(NestedCompositor);
+    #[cfg(not(feature = "smithay-session"))]
     smithay::delegate_seat!(NestedCompositor);
     smithay::delegate_data_device!(NestedCompositor);
     smithay::delegate_output!(NestedCompositor);
@@ -3184,6 +3196,10 @@ mod linux_nested {
                 wl_shm, wl_shm_pool, wl_surface,
             },
         };
+        #[cfg(feature = "smithay-session")]
+        use wayland_protocols::wp::cursor_shape::v1::client::{
+            wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
+        };
         use wayland_protocols::xdg::{
             decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
             shell::client::{xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base},
@@ -3201,6 +3217,10 @@ mod linux_nested {
             manager: Option<wl_data_device_manager::WlDataDeviceManager>,
             selection: Option<wl_data_offer::WlDataOffer>,
             enter_serial: Option<u32>,
+            #[cfg(feature = "smithay-session")]
+            shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
+            #[cfg(feature = "smithay-session")]
+            shape_registry: Option<(wl_registry::WlRegistry, u32)>,
             pressed: Vec<u32>,
             pointer_enter: Option<u32>,
             pointer_enters: usize,
@@ -3309,6 +3329,11 @@ mod linux_nested {
                             state.decorations = Some(registry.bind(name, 1, qh, ()))
                         }
                         "wl_seat" => state.seat = Some(registry.bind(name, 1, qh, ())),
+                        #[cfg(feature = "smithay-session")]
+                        "wp_cursor_shape_manager_v1" => {
+                            state.shape_registry = Some((registry.clone(), name));
+                            state.shape_manager = Some(registry.bind(name, version.min(2), qh, ()))
+                        }
                         "wl_data_device_manager" => {
                             state.manager = Some(registry.bind(name, 1, qh, ()))
                         }
@@ -3338,6 +3363,10 @@ mod linux_nested {
         wayland_client::delegate_noop!(ClientEvents: ignore wl_surface::WlSurface);
         wayland_client::delegate_noop!(ClientEvents: ignore xdg_wm_base::XdgWmBase);
         wayland_client::delegate_noop!(ClientEvents: ignore wl_seat::WlSeat);
+        #[cfg(feature = "smithay-session")]
+        wayland_client::delegate_noop!(ClientEvents: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
+        #[cfg(feature = "smithay-session")]
+        wayland_client::delegate_noop!(ClientEvents: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
         wayland_client::delegate_noop!(ClientEvents: ignore wl_data_device_manager::WlDataDeviceManager);
         wayland_client::delegate_noop!(ClientEvents: ignore wl_data_offer::WlDataOffer);
 
@@ -3892,6 +3921,9 @@ mod linux_nested {
 
         #[cfg(feature = "smithay-session")]
         mod desktop_bar;
+
+        #[cfg(feature = "smithay-session")]
+        mod cursor_shape;
 
         #[test]
         fn xdg_labels_do_not_survive_unmap_or_revive_on_single_field_updates() {

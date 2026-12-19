@@ -434,7 +434,7 @@ pub(super) fn run() -> Result<()> {
         "Single-output KMS",
     )?;
     clock.sync_direct_mode(&state, backend.refresh_millihz());
-    state.desktop = Some(desktop::Desktop::default());
+    state.desktop = Some(desktop::Desktop::on_display(&state.display_handle));
     state.pointer_location = (f64::from(size.w) * 0.5, f64::from(size.h) * 0.5).into();
     let path = session_path();
     let restored = state.load_session_from_path(&path);

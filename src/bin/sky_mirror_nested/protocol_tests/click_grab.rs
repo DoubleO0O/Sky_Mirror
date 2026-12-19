@@ -33,11 +33,11 @@ fn click_grab_ends_when_popup_is_unmapped_but_role_lives() {
 fn close_popup_during_click(destroy: bool) {
     // 仅模拟顶层图像导入。弹窗通过真实 SHM 树命中，不请求显式 popup grab。
     let (mut display, mut state) = server();
-    state.desktop = Some(desktop::Desktop::default());
+    state.desktop = Some(desktop::Desktop::on_display(&state.display_handle));
     state.config.animation.enabled = false;
     let mut client = TestClient::connect(&mut display, &mut state);
     let qh = client.queue.handle();
-    let _mouse = client.events.seat.as_ref().unwrap().get_pointer(&qh, ());
+    let mouse = client.events.seat.as_ref().unwrap().get_pointer(&qh, ());
     let (root, parent) = client.xdg_surface();
     let _top = parent.get_toplevel(&qh, ());
     root.commit();
@@ -69,6 +69,10 @@ fn close_popup_during_click(destroy: bool) {
     assert!(state.popup_owner().is_none());
     assert_eq!(pointer.current_focus().as_ref(), Some(&owner));
     let old = client.events.pointer_enter.unwrap();
+    state.needs_redraw = false;
+    mouse.set_cursor(old, None, 0, 0);
+    client.pump(&mut display, &mut state);
+    assert!(state.needs_redraw, "弹窗未能隐藏光标");
 
     hold_left_click(&mut state);
     state.move_pointer((100., 100.).into(), 12);
@@ -92,8 +96,16 @@ fn close_popup_during_click(destroy: bool) {
     assert_ne!(under, owner);
     assert_eq!(pointer.current_focus(), Some(under));
 
-    // 旧弹窗和父窗口属于同一个客户端，也必须收到新的进入序号。
-    assert_ne!(client.events.pointer_enter.unwrap(), old);
+    // 父窗口应收到新的 enter，不能继承原来的隐藏状态或接受旧序号。
+    let fresh = client.events.pointer_enter.unwrap();
+    assert_ne!(fresh, old);
+    state.needs_redraw = false;
+    mouse.set_cursor(old, None, 0, 0);
+    client.pump(&mut display, &mut state);
+    assert!(!state.needs_redraw);
+    mouse.set_cursor(fresh, None, 0, 0);
+    client.pump(&mut display, &mut state);
+    assert!(state.needs_redraw, "父窗口继承了弹窗隐藏的光标");
 }
 
 #[cfg(feature = "smithay-session")]
@@ -126,7 +138,7 @@ enum End {
 fn cross_window(end: End) {
     // 两个独立客户端分别位于左上、右上格。只统计第二条连接实际收到的边界事件。
     let (mut display, mut state) = server();
-    state.desktop = Some(desktop::Desktop::default());
+    state.desktop = Some(desktop::Desktop::on_display(&state.display_handle));
     state.config.animation.enabled = false;
     alt(&mut state, XKB_KEY_G);
     let mut a = TestClient::connect(&mut display, &mut state);

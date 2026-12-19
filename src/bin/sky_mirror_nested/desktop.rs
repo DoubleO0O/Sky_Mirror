@@ -6,6 +6,10 @@ use crate::{
     direct::{Control, LaunchAction, Launcher, StatusBar},
 };
 use smithay::backend::{allocator::Fourcc, renderer::ImportMem};
+use smithay::input::pointer::{CursorIcon, CursorImageStatus};
+use smithay::wayland::cursor_shape::CursorShapeManagerState;
+
+mod cursor;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Element = TextureRenderElement<GlesTexture>;
@@ -50,19 +54,114 @@ impl Press {
     }
 }
 
+/// 该输出仅在收到形状请求后创建对应纹理。客户端可以隐藏指针，
+/// 但不能让合成器自己的面板继承隐藏状态。光标纹理随本次上下文释放。
+struct Cursor {
+    icon: Option<CursorIcon>,
+    textures: HashMap<CursorIcon, GlesTexture>,
+}
+
+impl Default for Cursor {
+    fn default() -> Self {
+        Self {
+            icon: Some(CursorIcon::Default),
+            textures: HashMap::new(),
+        }
+    }
+}
+
+impl Cursor {
+    fn texture(&mut self, renderer: &mut GlesRenderer, icon: CursorIcon) -> Result<GlesTexture> {
+        let slot = match self.textures.entry(icon) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(renderer.import_memory(
+                    &cursor::pixels(icon)?,
+                    Fourcc::Argb8888,
+                    (CURSOR_W, CURSOR_H).into(),
+                    false,
+                )?)
+            }
+        };
+        Ok(slot.clone())
+    }
+
+    /// 新图案栅格化或导入失败时仍复用默认箭头，热点必须与实际纹理一致。
+    /// 只有默认箭头本身也无法创建才向原有绘制路径传播错误。
+    fn element(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        pos: Point<f64, Logical>,
+        show_panel: bool,
+    ) -> Result<Option<Element>> {
+        let icon = if show_panel {
+            Some(CursorIcon::Default)
+        } else {
+            self.icon
+        };
+        let Some(icon) = icon else { return Ok(None) };
+        let (texture, actual) = match self.texture(renderer, icon) {
+            Ok(texture) => (texture, icon),
+            Err(error) if icon == CursorIcon::Default => return Err(error),
+            Err(_) => (
+                self.texture(renderer, CursorIcon::Default)?,
+                CursorIcon::Default,
+            ),
+        };
+        let (hot_x, hot_y) = cursor::hotspot(actual);
+        Ok(Some(TextureRenderElement::from_static_texture(
+            Id::new(),
+            renderer.context_id(),
+            (pos.x.floor() - hot_x, pos.y.floor() - hot_y),
+            texture,
+            1,
+            Transform::Normal,
+            None,
+            None,
+            None,
+            None,
+            Kind::Cursor,
+        )))
+    }
+}
+
 /// 只有直接登录会话持有此对象。纹理始终留在创建它们的 GLES 上下文内。
 #[derive(Default)]
 pub(super) struct Desktop {
     pub(super) clients: SessionClients,
     panels: HashMap<Option<LaunchAction>, GlesTexture>,
     bar: Option<(StatusBar, GlesTexture)>,
-    cursor: Option<GlesTexture>,
+    _cursor_shapes: Option<CursorShapeManagerState>,
+    cursor: Cursor,
     press: Press,
     // 面板期间按下的其它按钮在面板关闭后也要配对吞掉释放。
     held_buttons: HashSet<u32>,
 }
 
 impl Desktop {
+    /// 每个独立会话的 Display 只注册一次，随 Display 销毁。普通嵌套输出不注册。
+    pub(super) fn on_display(display: &DisplayHandle) -> Self {
+        Self {
+            _cursor_shapes: Some(CursorShapeManagerState::new::<NestedCompositor>(display)),
+            ..Self::default()
+        }
+    }
+
+    /// 请求已由分发入口校验。这里只变更绘制状态，不能从回调重入指针锁。
+    /// 位图内容仍走原有箭头回退，不能沿用上一个命名形状或隐藏状态。
+    pub(super) fn set_cursor(&mut self, image: CursorImageStatus) -> bool {
+        let next = match image {
+            CursorImageStatus::Named(icon) => Some(icon),
+            CursorImageStatus::Hidden => None,
+            CursorImageStatus::Surface(_) => Some(CursorIcon::Default),
+        };
+        if self.cursor.icon == next {
+            return false;
+        }
+        self.cursor.icon = next;
+        true
+    }
+
     /// 取消操作但保留释放事件的归属。
     pub(super) fn cancel_press(&mut self) {
         if matches!(self.press, Press::Button(_)) {
@@ -70,8 +169,10 @@ impl Desktop {
         }
     }
 
-    pub(super) fn reset_press(&mut self) {
+    /// 宿主失焦时清除按下状态和客户端光标。重新进入窗口后由该客户端重新指定图案。
+    pub(super) fn reset_input(&mut self) {
         self.press = Press::None;
+        self.cursor.icon = Some(CursorIcon::Default);
         self.held_buttons.clear();
     }
 
@@ -83,30 +184,9 @@ impl Desktop {
         pos: Point<f64, Logical>,
         show_panel: bool,
         status: Option<StatusBar>,
-    ) -> Result<(Element, Vec<Element>)> {
+    ) -> Result<(Option<Element>, Vec<Element>)> {
         let mut result = Vec::with_capacity(2);
-        if self.cursor.is_none() {
-            self.cursor = Some(renderer.import_memory(
-                &cursor_pixels()?,
-                Fourcc::Argb8888,
-                (CURSOR_W, CURSOR_H).into(),
-                false,
-            )?);
-        }
-        let cursor = self.cursor.as_ref().ok_or("未能创建光标纹理")?;
-        let cursor = TextureRenderElement::from_static_texture(
-            Id::new(),
-            renderer.context_id(),
-            (pos.x.floor() - 2., pos.y.floor() - 2.),
-            cursor.clone(),
-            1,
-            Transform::Normal,
-            None,
-            None,
-            None,
-            None,
-            Kind::Cursor,
-        );
+        let cursor = self.cursor.element(renderer, pos, show_panel)?;
         if let Some(status) = status {
             // 单项缓存。普通移动和应用重绘复用 GPU 纹理，标题、焦点或悬停变化时替换。
             if self.bar.as_ref().is_none_or(|(old, _)| *old != status) {
@@ -328,39 +408,6 @@ impl NestedCompositor {
 const CURSOR_W: i32 = 24;
 const CURSOR_H: i32 = 28;
 
-/// 与面板相同的预乘 BGRA8 纹理。深色轮廓在浅色文件管理器上仍可见。
-fn cursor_pixels() -> Result<Vec<u8>> {
-    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, CURSOR_W, CURSOR_H)?;
-    {
-        let ctx = cairo::Context::new(&surface)?;
-        ctx.move_to(2., 2.);
-        for (x, y) in [
-            (2., 22.),
-            (7.4, 16.8),
-            (12., 26.),
-            (16.1, 24.),
-            (11.5, 15.),
-            (19.3, 15.),
-        ] {
-            ctx.line_to(x, y);
-        }
-        ctx.close_path();
-        ctx.set_line_join(cairo::LineJoin::Round);
-        ctx.set_line_width(2.2);
-        ctx.set_source_rgb(0.04, 0.07, 0.12);
-        ctx.stroke_preserve()?;
-        ctx.set_source_rgb(0.96, 0.99, 1.);
-        ctx.fill()?;
-    }
-    let mut bytes = surface.take_data()?.to_vec();
-    if cfg!(target_endian = "big") {
-        for px in bytes.as_chunks_mut::<4>().0 {
-            px.reverse();
-        }
-    }
-    Ok(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,9 +430,23 @@ mod tests {
         assert_eq!(desktop.press.update(Released, files), (true, files));
         assert_eq!(desktop.press.update(Released, files), (false, None));
     }
+
+    #[test]
+    fn named_cursor_state_resets_without_allocating_for_unused_shapes() {
+        // 请求只改变绘制选择。未绘制的形状不能留下纹理或在失焦后复活。
+        let mut desktop = Desktop::default();
+        assert!(!desktop.set_cursor(CursorImageStatus::Named(CursorIcon::Default)));
+        assert!(desktop.set_cursor(CursorImageStatus::Named(CursorIcon::Wait)));
+        assert!(desktop.set_cursor(CursorImageStatus::Hidden));
+        assert!(!desktop.set_cursor(CursorImageStatus::Hidden));
+        desktop.reset_input();
+        assert_eq!(desktop.cursor.icon, Some(CursorIcon::Default));
+        assert!(desktop.cursor.textures.is_empty());
+    }
+
     #[test]
     fn cursor_has_clear_background_and_a_visible_tip() {
-        let pixels = cursor_pixels().unwrap();
+        let pixels = cursor::pixels(CursorIcon::Default).unwrap();
         assert_eq!(pixels.len(), (CURSOR_W * CURSOR_H * 4) as usize);
         assert_eq!(pixels[3], 0);
         assert_eq!(pixels[((2 * CURSOR_W + 2) * 4 + 3) as usize], 255);
