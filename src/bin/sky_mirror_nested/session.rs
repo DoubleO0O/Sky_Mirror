@@ -282,7 +282,7 @@ impl FrameInput {
         }
     }
 
-    /// 栅栏等待和扫描缓冲复制使用同一套整批判定，不能让按键越过抓取或换焦。
+    /// 渲染前、栅栏等待和扫描缓冲复制共用整批判定，不能让按键越过抓取或换焦。
     fn offer_keys(
         &self,
         state: &mut NestedCompositor,
@@ -293,7 +293,7 @@ impl FrameInput {
         {
             return Ok(());
         }
-        // 绘制借用已结束。不派发客户端请求，不重入绘制，也不摘取帧回调。
+        // 此处没有活动的渲染帧。不派发客户端请求，不重入绘制，也不摘取帧回调。
         // 先取走整批再发送，发送失败沿原入口退出，不在下一轮重复按键。
         for event in events.drain(..) {
             if let DirectEvent::Input(key) = event {
@@ -488,8 +488,9 @@ fn drive(
             let first = input.first_import(state);
             let candidate = first_done.filter(|id| input.plain_redraw(state, clock, *id));
             let pixels = offscreen.draw_checked(|renderer, target| {
-                let fence =
-                    state.paint_with_fence(renderer, target, size, || backend.poll_devices())?;
+                let fence = state.paint_with_fence(renderer, target, size, |state| {
+                    backend.poll_for_paint(|events| input.offer_keys(state, events))
+                })?;
                 backend.wait_for_drawing(&fence, |events| input.offer_keys(state, events))?;
                 input.readback_allowed(state, clock, display, candidate, &fence)
             })?;

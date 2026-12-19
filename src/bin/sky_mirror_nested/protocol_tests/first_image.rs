@@ -470,7 +470,7 @@ fn check_first_redraw(request: Request) -> Result<(), Box<dyn std::error::Error>
             .then(|| TestClient::connect(&mut display, &mut state));
         let mut green = None;
         let stale = output.draw_checked(|renderer, target| {
-            let fence = state.paint_with_fence(renderer, target, size, || Ok(()))?;
+            let fence = state.paint_with_fence(renderer, target, size, |_| Ok(()))?;
             let start = Instant::now();
             while !fence.is_reached() {
                 assert!(
@@ -577,7 +577,7 @@ fn check_first_redraw(request: Request) -> Result<(), Box<dyn std::error::Error>
             assert!(!display_readable(&display)?);
             let retry = output
                 .draw_checked(|r, t| {
-                    let fence = state.paint_with_fence(r, t, size, || Ok(()))?;
+                    let fence = state.paint_with_fence(r, t, size, |_| Ok(()))?;
                     gate.readback_allowed(&state, &clock, &display, None, &fence)
                 })?
                 .expect("纯同步后未重新读回");
@@ -597,7 +597,7 @@ fn check_first_redraw(request: Request) -> Result<(), Box<dyn std::error::Error>
         assert!(clock.prepare(&mut state, true)?);
         let next = output
             .draw_checked(|r, t| {
-                let fence = state.paint_with_fence(r, t, size, || Ok(()))?;
+                let fence = state.paint_with_fence(r, t, size, |_| Ok(()))?;
                 gate.readback_allowed(&state, &clock, &display, None, &fence)
             })?
             .expect("下一轮未读回新画面");
@@ -621,6 +621,76 @@ fn check_first_redraw(request: Request) -> Result<(), Box<dyn std::error::Error>
         assert_eq!(client.events.frames, [1, 2]);
         // 连接、客户端缓冲与离屏对象归各自所有者，子进程由父测试限时回收。
         drop(green);
+        Ok(())
+    })
+}
+
+/// 真实 Seat、软件 EGL 和客户端。夹具代替设备轮询与翻页，分别在两个检查点送入按放。
+/// 客户端在绘制中应收齐一次，帧回调要等模拟的 Presented。实际 libinput 接线须在会话中验收。
+#[test]
+fn direct_paint_checks_focus_and_delivers_before_render() -> Result<(), Box<dyn std::error::Error>>
+{
+    Offscreen::test_with_software_egl(|| {
+        let (mut display, mut state) = server();
+        state.config.animation.enabled = false;
+        let size = (320, 200).into();
+        state.resize_host(size);
+        let mut output = Offscreen::new(size)?;
+        let mut client = TestClient::connect(&mut display, &mut state);
+        let qh = client.queue.handle();
+        client.events.seat.as_ref().unwrap().get_keyboard(&qh, ());
+        let (root, xdg) = client.xdg_surface();
+        let _top = xdg.get_toplevel(&qh, ());
+        root.commit();
+        client.pump(&mut display, &mut state);
+        let _buffer = client.attach_shm(&root, 8, 8);
+        client.pump(&mut display, &mut state);
+        let mut gate = session::FrameInput::default();
+        assert!(!gate.may_type(&state, [Some(53)]));
+        output.draw(|r, t| state.paint_scene(r, t, size))?;
+        gate.remember_target(&state);
+
+        let pair = [
+            (45, wl_keyboard::KeyState::Pressed),
+            (45, wl_keyboard::KeyState::Released),
+        ];
+        for checkpoint in 1..=2 {
+            root.frame(&qh, checkpoint);
+            root.commit();
+            client.pump(&mut display, &mut state);
+            client.events.key_edges.clear();
+            let mut passes = 0;
+            output.draw(|r, t| {
+                let _ = state.paint_with_fence(r, t, size, |state| {
+                    passes += 1;
+                    assert!(gate.may_type(state, [Some(53), Some(53)]));
+                    assert!(!gate.may_type(state, [Some(53), None]));
+                    assert!(!gate.may_type(state, [Some(XKB_KEY_ALT_L)]));
+                    if passes == checkpoint {
+                        send_test_x(state);
+                        state.flush_client_events()?;
+                    }
+                    client.receive_pending();
+                    if passes < checkpoint {
+                        assert!(client.events.key_edges.is_empty());
+                    } else {
+                        assert_eq!(client.events.key_edges, pair);
+                    }
+                    assert!(!client.events.frames.contains(&checkpoint));
+                    Ok(())
+                })?;
+                Ok(())
+            })?;
+            assert_eq!(passes, 2);
+            let mut batch = FrameBatch::default();
+            state.collect_frame_callbacks(&mut batch);
+            batch.presented(state.start_time.elapsed());
+            state.flush_client_events()?;
+            client.receive_pending();
+            assert_eq!(client.events.key_edges, pair);
+            assert_eq!(client.events.frames.last(), Some(&checkpoint));
+        }
+        assert_eq!(client.events.frames, [1, 2]);
         Ok(())
     })
 }

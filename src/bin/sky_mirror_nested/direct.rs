@@ -695,7 +695,7 @@ impl DirectBackend {
                 .is_some_and(|seat| seat.access.pending.is_none() && seat.output.can_present())
     }
 
-    /// 只借用仍获授权的待分发批次来决定是否延后绘制，不在这里交付输入。
+    /// 只借用仍获授权的待分发批次。让出绘制与渲染前交付都须先通过此检查。
     pub(crate) fn ready_inputs(&self) -> Option<&[DirectEvent]> {
         (!self.pending.events.is_empty()
             && self.pending.may_submit()
@@ -711,6 +711,19 @@ impl DirectBackend {
     pub(crate) fn poll_devices(&mut self) -> Result<()> {
         // 后续导入或绘制也可能失败，退出前不能只消耗 libseat 的第一跳。
         self.pending.settle(&mut self.events, Duration::ZERO)?;
+        Ok(())
+    }
+
+    /// 两次设备分发结束后复查整批通知和键盘租约。窗口能否收键仍由会话判定。
+    /// 不移动未接收的批次；若转发失败，沿原会话错误路径退出，不重放已发按键。
+    pub(crate) fn poll_for_paint(
+        &mut self,
+        offer: impl FnOnce(&mut Vec<DirectEvent>) -> Result<()>,
+    ) -> Result<()> {
+        self.poll_devices()?;
+        if self.ready_inputs().is_some() {
+            offer(&mut self.pending.events)?;
+        }
         Ok(())
     }
 

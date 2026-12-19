@@ -1935,7 +1935,7 @@ mod linux_nested {
             batch: &mut FrameBatch,
         ) -> Result<SyncPoint, Box<dyn std::error::Error>> {
             let (renderer, mut target) = backend.bind()?;
-            let fence = self.paint_with_fence(renderer, &mut target, size, || Ok(()))?;
+            let fence = self.paint_with_fence(renderer, &mut target, size, |_| Ok(()))?;
             self.collect_frame_callbacks(batch);
             Ok(fence)
         }
@@ -2054,24 +2054,24 @@ mod linux_nested {
             target: &mut GlesTarget<'_>,
             output_phys: Size<i32, Physical>,
         ) -> Result<(), Box<dyn std::error::Error>> {
-            self.paint_with_fence(renderer, target, output_phys, || Ok(()))
+            self.paint_with_fence(renderer, target, output_phys, |_| Ok(()))
                 .map(drop)
         }
 
-        /// 独立会话在耗时步骤之间只收集设备事件，不能重入场景或提前发送帧回调。
+        /// 独立会话在导入后和开始渲染前检查设备。仅交付获准的普通键，不重入场景或发送帧回调。
         /// 返回的同步点只表示绘制进度，不能代替显示后端的提交结果。
         fn paint_with_fence(
             &mut self,
             renderer: &mut GlesRenderer,
             target: &mut GlesTarget<'_>,
             output_phys: Size<i32, Physical>,
-            mut poll_devices: impl FnMut() -> Result<(), Box<dyn std::error::Error>>,
+            mut poll_devices: impl FnMut(&mut Self) -> Result<(), Box<dyn std::error::Error>>,
         ) -> Result<SyncPoint, Box<dyn std::error::Error>> {
             let output_damage = Rectangle::from_size(output_phys);
             // 成功导入可能首次分配槽位，必须在读取布局和焦点前完成这一批导入。
             self.import_pending_buffers(renderer);
             self.configure_waiting_popups();
-            poll_devices()?;
+            poll_devices(self)?;
             let placements = self.current_placements();
             let summaries = self.core.slot_stack_summaries();
 
@@ -2094,7 +2094,7 @@ mod linux_nested {
                     })
                     .transpose()?;
 
-                poll_devices()?;
+                poll_devices(self)?;
                 // 按 z_order 收集需要绘制的卡片纹理元素。
                 let mut draw_cards = Vec::new();
                 for (slot, active_win, raw_rect) in &placements {
@@ -3222,6 +3222,8 @@ mod linux_nested {
             #[cfg(feature = "smithay-session")]
             shape_registry: Option<(wl_registry::WlRegistry, u32)>,
             pressed: Vec<u32>,
+            // 记录客户端实收顺序，不能由一次按下推断释放也已到达。
+            key_edges: Vec<(u32, wl_keyboard::KeyState)>,
             pointer_enter: Option<u32>,
             pointer_enters: usize,
             pointer_leaves: usize,
@@ -3467,9 +3469,14 @@ mod linux_nested {
                     wl_keyboard::Event::Leave { .. } => state.enter_serial = None,
                     wl_keyboard::Event::Key {
                         key,
-                        state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed),
+                        state: wayland_client::WEnum::Value(edge),
                         ..
-                    } => state.pressed.push(key),
+                    } => {
+                        state.key_edges.push((key, edge));
+                        if edge == wl_keyboard::KeyState::Pressed {
+                            state.pressed.push(key);
+                        }
+                    }
                     _ => {}
                 }
             }
