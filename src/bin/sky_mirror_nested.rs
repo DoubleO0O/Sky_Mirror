@@ -3071,18 +3071,18 @@ mod linux_nested {
             timeout = first.limit_wait(timeout, Instant::now());
         }
         dispatch(timeout, state)?;
-        if state.should_quit {
-            return Ok(false);
-        }
         // 宿主可能将快捷键和紧随的普通键分批送达。先发出首批已有事件，避免
         // 下一批关闭或出错时丢失它们，再给所有已就绪事件源一次首帧前的机会。
         // 零超时只限制等待。不能循环排空，否则持续输入会推迟绘制。
-        if clock.last_frame.is_none() && state.anim.is_animating() {
+        if !state.should_quit && clock.last_frame.is_none() && state.anim.is_animating() {
             state.flush_client_events()?;
             dispatch(Duration::ZERO, state)?;
-            if state.should_quit {
-                return Ok(false);
-            }
+        }
+        if state.should_quit {
+            // 宿主先交付同批输入，再通知关闭。退出会跳过常规帧准备，
+            // 两批都要在这里刷出最后排队的事件，不等待客户端处理。
+            state.flush_client_events()?;
+            return Ok(false);
         }
         // 没有替换图也不能丢掉宿主的重绘请求。无人请求时到期不产生额外帧。
         if let Some(first) = &state.first_refresh
@@ -4407,19 +4407,22 @@ mod linux_nested {
             state.handle_compositor_shortcut(XKB_KEY_ALT_L, KeyState::Released);
         }
 
-        /// 通过实际 Seat 发送 x 的按下和释放，接收端另行检查。
-        fn send_test_x(state: &mut NestedCompositor) {
+        /// 通过实际 Seat 发送 x 的一次按下或释放，允许跨事件批次检查客户端实收。
+        fn send_test_x_edge(state: &mut NestedCompositor, edge: KeyState) {
             let keyboard = state.seat.get_keyboard().unwrap();
-            for key_state in [KeyState::Pressed, KeyState::Released] {
-                keyboard.input::<(), _>(
-                    state,
-                    (45_u32 + 8).into(),
-                    key_state,
-                    SERIAL_COUNTER.next_serial(),
-                    0,
-                    |_, _, _| FilterResult::Forward,
-                );
-            }
+            keyboard.input::<(), _>(
+                state,
+                (45_u32 + 8).into(),
+                edge,
+                SERIAL_COUNTER.next_serial(),
+                0,
+                |_, _, _| FilterResult::Forward,
+            );
+        }
+
+        fn send_test_x(state: &mut NestedCompositor) {
+            send_test_x_edge(state, KeyState::Pressed);
+            send_test_x_edge(state, KeyState::Released);
         }
 
         /// 逐条独立连接收取真实 wl_keyboard、xdg_toplevel 事件。按键从 Seat 送入，
@@ -4976,6 +4979,42 @@ mod linux_nested {
             }
         }
 
+        #[test]
+        fn nested_close_flushes_the_last_key_release() {
+            // 准备真实连接，先确认客户端已经收到按下。
+            let (mut display, mut state) = server();
+            let mut clock = SceneClock::new();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            client.events.seat.as_ref().unwrap().get_keyboard(&qh, ());
+            let _window = client.open_window(&mut display, &mut state);
+            send_test_x_edge(&mut state, KeyState::Pressed);
+            client.pump(&mut display, &mut state);
+            assert_eq!(
+                client.events.key_edges,
+                [(45, wl_keyboard::KeyState::Pressed)]
+            );
+
+            // 模拟宿主在同一批里先转发释放再通知关闭。不能为此多画一帧。
+            let mut events = EventLoop::<NestedCompositor>::try_new().unwrap();
+            events.handle().insert_idle(|state| {
+                send_test_x_edge(state, KeyState::Released);
+                state.handle_host_event(WinitEvent::CloseRequested);
+            });
+            assert!(!prepare_nested_frame(&mut events, &mut clock, &mut state).unwrap());
+            assert!(state.should_quit && clock.last_frame.is_none());
+
+            // 只读客户端。若服务端直接退出，此处只能看到按下。各端随作用域释放。
+            client.receive_pending();
+            assert_eq!(
+                client.events.key_edges,
+                [
+                    (45, wl_keyboard::KeyState::Pressed),
+                    (45, wl_keyboard::KeyState::Released),
+                ]
+            );
+        }
+
         /// 用可读的 socket 模拟相邻两个唤醒批次。第二条消息在首批回调内写入，
         /// 无需计时或睡眠。实际走 Nested 事件循环、Seat 和三个 wl_keyboard。
         #[test]
@@ -5026,13 +5065,18 @@ mod linux_nested {
                                 b's' => {
                                     alt(state, XKB_KEY_S);
                                     assert!(state.anim.is_animating());
-                                    if follow_up != b'x' {
+                                    if follow_up == b'q' {
+                                        send_test_x_edge(state, KeyState::Pressed);
+                                    } else if follow_up == b'e' {
                                         send_test_x(state);
                                     }
                                     writer.write_all(&[follow_up, b'!'])?;
                                 }
                                 b'x' => send_test_x(state),
-                                b'q' => state.should_quit = true,
+                                b'q' => {
+                                    send_test_x_edge(state, KeyState::Released);
+                                    state.handle_host_event(WinitEvent::CloseRequested);
+                                }
                                 b'e' => return Err(std::io::Error::other("第二批错误")),
                                 _ => panic!("不能为排空输入而无限推迟绘制"),
                             }
@@ -5051,11 +5095,18 @@ mod linux_nested {
                 for (index, client) in clients.iter_mut().enumerate() {
                     client.receive_pending();
                     let focused = index == 0;
-                    let expected: &[u32] = if focused { &[45] } else { &[] };
+                    let expected: &[(u32, wl_keyboard::KeyState)] = if focused {
+                        &[
+                            (45, wl_keyboard::KeyState::Pressed),
+                            (45, wl_keyboard::KeyState::Released),
+                        ]
+                    } else {
+                        &[]
+                    };
                     assert_eq!(client.events.enter_serial.is_some(), focused);
                     assert_eq!(client.events.activated, focused);
                     assert_eq!(
-                        client.events.pressed,
+                        client.events.key_edges,
                         expected,
                         "第二批事件 {}，客户端 {index}",
                         char::from(follow_up)
