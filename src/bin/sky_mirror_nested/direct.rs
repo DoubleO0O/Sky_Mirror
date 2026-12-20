@@ -3,6 +3,8 @@
 //! 此模块只持有 Linux 资源，将输入和提交结果返回共用的 Wayland 运行循环。
 //! KMS 只接收 XRGB8888 图像，不依赖客户缓冲区、EGL 或物理 GPU 加速。
 
+#[path = "direct/intake.rs"]
+mod intake;
 #[path = "direct/keyboard.rs"]
 mod keyboard;
 #[path = "direct/launcher.rs"]
@@ -74,6 +76,7 @@ pub(crate) enum DirectEvent {
 /// 在同一次 dispatch 内，暂停与拔出优先于输入、翻页，防止旧设备的回调跨越重入。
 #[derive(Default)]
 struct Batch {
+    intake: intake::Intake,
     events: Vec<DirectEvent>,
     paused: bool,
     flipped: bool,
@@ -101,14 +104,13 @@ impl Batch {
         self.output_error = None;
     }
 
-    /// 这里只从设备读取。完成两次轮询并检查授权之前，不能分发到窗口。
+    /// 这里只从设备读取。完成本批轮询并检查授权之前，不能分发到窗口。
     fn pump(&mut self, events: &mut EventLoop<'_, Self>, timeout: Duration) -> io::Result<()> {
         events.dispatch(timeout, self).map_err(io::Error::other)
     }
 
-    /// libseat 的 fd 先唤醒 notifier，再由独立 channel 交付暂停。
-    /// 最终提交与通常的设备分发都必须取到第二跳，也不能丢掉此前已读的通知。
-    fn settle(&mut self, events: &mut EventLoop<'_, Self>, timeout: Duration) -> io::Result<()> {
+    /// libseat 先分发设备 fd，再通过独立 channel 交付暂停。只有第一轮可以等待。
+    fn pump_pair(&mut self, events: &mut EventLoop<'_, Self>, timeout: Duration) -> io::Result<()> {
         self.pump(events, timeout)?;
         self.pump(events, Duration::ZERO)
     }
@@ -535,14 +537,11 @@ impl ActiveSeat {
         if batch.changed && !output.connected()? {
             return Err("申请期间原 DRM 连接器已断开".into());
         }
-        let input_token = handle
-            .insert_source(
-                LibinputInputBackend::new(input.clone()),
-                |event, _, batch| {
-                    batch.events.push(DirectEvent::Input(event));
-                },
-            )
-            .map_err(|e| e.error)?;
+        let input_token = intake::register(
+            &handle,
+            LibinputInputBackend::new(input.clone()),
+            |event, _, queue| queue.push(DirectEvent::Input(event)),
+        )?;
         Ok(Some(Self {
             output,
             access: keyboards,
@@ -714,7 +713,7 @@ impl DirectBackend {
         Ok(())
     }
 
-    /// 两次设备分发结束后复查整批通知和键盘租约。窗口能否收键仍由会话判定。
+    /// 设备分发结束后复查整批通知和键盘租约。窗口能否收键仍由会话判定。
     /// 不移动未接收的批次；若转发失败，沿原会话错误路径退出，不重放已发按键。
     pub(crate) fn poll_for_paint(
         &mut self,
