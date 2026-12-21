@@ -1034,3 +1034,5 @@ fn ime_switching_windows_while_alt_is_grabbed_resets_the_new_clients_modifiers()
     assert_eq!(first.app.events.key_edges, X_EDGES);
     assert_eq!(first.app.events.keyboard_mods.last(), Some(&(0, 0, 0, 0)));
 }
+
+mod returns;

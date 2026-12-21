@@ -17,6 +17,9 @@ use smithay::{
     },
 };
 
+/// 输入法可能只消费、不回送。对仍需配对的释放优先保留一条历史。
+const RETURN_HISTORY_LIMIT: usize = 4096;
+
 /// 这条通路只接收当前代次由专线退回的物理按键。窗口切换时丢弃待退回的
 /// 旧边沿。IME 已消费字符时也可能只退回释放，不能发给应用孤立的 key-up。
 #[derive(Default)]
@@ -25,7 +28,10 @@ pub(super) struct Routing {
     pressed: HashSet<u32>,
     revoked: HashSet<u32>,
     pending: VecDeque<(u32, u32, u32)>,
-    delivered: HashSet<u32>,
+    // 同一输入法可以创建多个设备。按实际回送按下的资源记账，不能用客户端
+    // 或可被复用的协议数字 ID 代替 ObjectId，否则销毁时会误放另一个设备的键。
+    delivered: HashMap<u32, ObjectId>,
+    modifier_owner: Option<ObjectId>,
     modifiers: Option<SerializedMods>,
     pending_modifiers: VecDeque<SerializedMods>,
 }
@@ -36,11 +42,13 @@ impl Routing {
         self.pending.clear();
         self.pending_modifiers.clear();
         self.modifiers = None;
+        self.modifier_owner = None;
     }
 
     /// 键盘目标已通过 leave 释放全部按键，不可再向旧目标补发 release。
     pub(super) fn leave(&mut self) {
         self.delivered.clear();
+        self.modifier_owner = None;
         self.pending_modifiers.clear();
     }
 
@@ -67,14 +75,40 @@ impl Routing {
                 mods.layout_effective,
             );
             self.modifiers = Some(mods);
-            if self.pending_modifiers.len() == 4096 {
+            if self.pending_modifiers.len() == RETURN_HISTORY_LIMIT {
                 self.pending_modifiers.pop_front();
             }
             self.pending_modifiers.push_back(mods);
         }
     }
 
-    fn accept_return(&mut self, time: u32, key: u32, state: u32) -> bool {
+    fn remember_edge(&mut self, edge: (u32, u32, u32)) {
+        if self.pending.len() == RETURN_HISTORY_LIMIT {
+            // 若按下已交付，逐出其首个真实释放会让应用一直认为该键仍被按住。
+            // 仅在历史满时检查队首。每个键最多保护一次，重复敲击不能挤满历史。
+            let mut protected = HashSet::new();
+            let Some(index) = self.pending.iter().position(|&(_, key, state)| {
+                state != 0 || !self.delivered.contains_key(&key) || !protected.insert(key)
+            }) else {
+                // 达到上限的不同按键全部已有待交付释放。宁可不授权新的回送，
+                // 也不让输入法借此增加历史上限或挤掉配对所需的边沿。
+                return;
+            };
+            self.pending.remove(index);
+        }
+        self.pending.push_back(edge);
+    }
+
+    fn accept_return(
+        &mut self,
+        owner: ObjectId,
+        time: u32,
+        key: u32,
+        state: u32,
+        mut release: impl FnMut(u32, u32),
+    ) -> bool {
+        use std::collections::hash_map::Entry;
+
         let Some(index) = self
             .pending
             .iter()
@@ -82,12 +116,23 @@ impl Routing {
         else {
             return false;
         };
-        // 后一个边沿返回代表其前面的事件已被输入法消费。按序退休，
-        // 避免只退回释放的拼音输入长期积攒可被重复使用的按下。
-        self.pending.drain(..=index);
-        match state {
-            1 => self.delivered.insert(key),
-            0 => self.delivered.remove(&key),
+        // 输入法可以消费前缀，但不能让已交付的按下悬空。在下一个回包前
+        // 按物理顺序补齐释放，迟到的旧包因历史退休而无法再次交付。
+        for (at, code, edge) in self.pending.drain(..index) {
+            if edge == 0 && self.delivered.remove(&code).is_some() {
+                release(at, code);
+            }
+        }
+        self.pending.pop_front();
+        match (state, self.delivered.entry(key)) {
+            (1, Entry::Vacant(slot)) => {
+                slot.insert(owner);
+                true
+            }
+            (0, Entry::Occupied(slot)) => {
+                slot.remove();
+                true
+            }
             _ => false,
         }
     }
@@ -128,15 +173,9 @@ impl InputMethod {
             }
             KeyState::Released => {}
         }
-        // 消费掉的字符没有按下回包，限制历史长度避免长期输入导致常驻内存增长。
-        // 历史只用于拒绝不相干的虚拟输入，不推迟本次物理按键。
-        if self.keys.pending.len() == 4096 {
-            self.keys.pending.pop_front();
-        }
-        self.keys
-            .pending
-            .push_back((time, key, u32::from(edge == KeyState::Pressed)));
         grab.key(serial.into(), time, key, edge.into());
+        self.keys
+            .remember_edge((time, key, u32::from(edge == KeyState::Pressed)));
         self.keys.modifiers(mods.serialized, serial);
         true
     }
@@ -147,7 +186,24 @@ impl NestedCompositor {
     /// 后续物理 up 仍由旧抓取吸收。真正的焦点离开另走 wl_keyboard.leave，
     /// 不能把补发交给新窗口。这里不重新输入物理键，也不重入 Seat 的键盘锁。
     pub(super) fn balance_ime_keys(&mut self) {
-        let pending = std::mem::take(&mut self.ime.keys.delivered);
+        self.balance_returned_keys(None);
+    }
+
+    /// 抓取结束时清算全部按下。单独销毁某台虚拟键盘时仅清算其回送的键，
+    /// 并且只在它持有应用最后收到的修饰掩码时，才替它同步在途的修饰变化。
+    fn balance_returned_keys(&mut self, device: Option<&ObjectId>) {
+        let keys = &mut self.ime.keys;
+        let pending: Vec<_> = keys
+            .delivered
+            .extract_if(|_, owner| device.is_none_or(|id| id == &*owner))
+            .map(|(key, _)| key)
+            .collect();
+        let owns_modifiers = device.is_none() || device == keys.modifier_owner.as_ref();
+        if owns_modifiers {
+            keys.modifier_owner = None;
+        } else if pending.is_empty() {
+            return;
+        }
         let Some(client) = self.ime.focus.as_ref().and_then(Resource::client) else {
             return;
         };
@@ -162,9 +218,12 @@ impl NestedCompositor {
             }
         }
         // 当实际释放已经在途中时，应用的最后一份修饰状态仍可能是非零。
-        if !self.ime.keys.pending_modifiers.is_empty()
-            && let Some(mods) = self.ime.keys.modifiers
+        if owns_modifiers
+            && !keys.pending_modifiers.is_empty()
+            && let Some(mods) = keys.modifiers
         {
+            // 最新的真实状态已经交付，其他设备不能再回送更旧的掩码。
+            keys.pending_modifiers.clear();
             let serial = SERIAL_COUNTER.next_serial().into();
             for target in keyboard.client_keyboards(&client) {
                 target.modifiers(
@@ -386,7 +445,16 @@ impl Dispatch<VirtualKeyboard, Device> for NestedCompositor {
                 key,
                 state: edge,
             } => {
-                if !state.ime.keys.accept_return(time, key, edge) {
+                if !state
+                    .ime
+                    .keys
+                    .accept_return(resource.id(), time, key, edge, |at, code| {
+                        let serial = SERIAL_COUNTER.next_serial().into();
+                        for kbd in keyboard.client_keyboards(&target) {
+                            kbd.key(serial, at, code, KeyState::Released.into());
+                        }
+                    })
+                {
                     return;
                 }
                 // 应用用实收的按下序号申请菜单。登记和投递必须共用同一个序号，
@@ -416,6 +484,7 @@ impl Dispatch<VirtualKeyboard, Device> for NestedCompositor {
                     return;
                 };
                 history.drain(..=index);
+                state.ime.keys.modifier_owner = Some(resource.id());
                 let serial = SERIAL_COUNTER.next_serial().into();
                 for kbd in keyboard.client_keyboards(&target) {
                     kbd.modifiers(serial, mods_depressed, mods_latched, mods_locked, group);
@@ -423,5 +492,9 @@ impl Dispatch<VirtualKeyboard, Device> for NestedCompositor {
             }
             _ => {}
         }
+    }
+
+    fn destroyed(state: &mut Self, _: WlClientId, resource: &VirtualKeyboard, _: &Device) {
+        state.balance_returned_keys(Some(&resource.id()));
     }
 }
