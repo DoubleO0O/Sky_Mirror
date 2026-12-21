@@ -197,6 +197,8 @@ Wayland socket 测试必须使用短、存在且权限为 0700 的 XDG_RUNTIME_D
 
 `smithay-probe` 的六项 `core_and_backend_do_not_depend_on_` 测试按职责分别检查 `src/core` 与 `src/backend`，各自一次读取每个 Rust 文件。发现禁用引用、目录项不可读或源码不能按 UTF-8 读取时会报告相关路径并失败。它们检查源码文本，无法证明运行时行为或完整的类型依赖关系。
 
+Linux 的 `nested_runtime_loop_stop_when_idle_resumes_prequeued_admissions_fifo` 在没有新客户端回调时，向同一协调器预先加入两个请求。第一批只消费队首并按预算退出，第二批消费余项后再确认空闲。测试核对映射、剩余队列、状态校验和套接字释放后重绑。它和原有双窗、取消映射用例共同检查提前退出，取代对局部变量及布尔表达式写法的检查。此受控验证不涉及桌面输入或显示性能。
+
 历史基线（此前某轮）：default 352 tests、smithay-probe 634 tests。
 
 readmit-close 回归轮的新鲜结果：回归矩阵（/tmp/sm-rrc-PJcOrI/）default 353 passed、smithay-probe 635 passed、smithay-linux 913 passed、0 failed、1 ignored（该 ignored 项仍是 Winit 必须在进程主线程创建的 unit test；controlled_winit、bounded_session_runner、session_probe_client 三个辅助 test binary 均为 0 tests，0 tests 不是功能验收；watchdog child 复跑输出不重复计数）。定向进程验收（/tmp/sm-rc-gaqBne/）：readmit-close 正向实测 A=(1,1,4)、B=(2,2,5)、batches=8、pumps=1600，Stopped 且清理成功；B 保持连接的负向因“仍 alive”非零，无第二次断连成功行（首次正向曾因 harness 解包错误失败，修正 harness 后通过，该失败非生产行为失败）；旧 readmit（finish）、disconnect、admission、双 sync、默认无参定向验收均通过。ID 与计数是本次实测，不是硬编码成功条件。两处日志均为临时目录证据，不保证永久保留。all-features 本轮未重跑，不得引用旧 all-features 数字作为本轮结论（此前某轮 all-features 908 tests／907 passed／1 ignored、clippy 退出码 0 附 113 条既有非致命 warning 仍为历史记录）。readmit-close 扩展尚未提交、推送或取得对应 CI。

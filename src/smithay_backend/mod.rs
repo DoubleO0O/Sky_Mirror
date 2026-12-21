@@ -1540,9 +1540,8 @@ mod nested_socket_probe_gate_tests {
             "NestedRuntimeLiveUnmapRunSummary",
             "live_unmap",
             "from_live_admission_unmap",
-            "let live_unmap_has_progress = observed_report.live_unmap.has_progress();",
-            "&& !live_admission_has_progress",
-            "&& !live_unmap_has_progress",
+            // 保留原双窗与 unmap 的验证入口。独立消费进展、退出原因和剩余队列由 Linux 行为测试核对。
+            "nested_runtime_loop_stop_when_idle_drains_live_admission_backlog",
             "nested_runtime_loop_drains_live_toplevel_unmap",
             "nested_runtime_loop_stop_when_idle_counts_live_unmap_progress",
         ] {
@@ -2080,29 +2079,6 @@ mod nested_socket_probe_gate_tests {
             assert!(
                 coordinator_source.contains(required),
                 "Phase 53H coordinator 缺少 FIFO observation pump 证据项: {required}"
-            );
-        }
-    }
-
-    /// Phase 53I 的 bounded loop idle 判断必须把 live admission progress 计入非 idle。
-    #[test]
-    fn nested_runtime_loop_idle_source_accounts_for_live_admission_progress() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let loop_source =
-            std::fs::read_to_string(root.join("src/smithay_backend/nested_runtime_loop.rs"))
-                .expect("Nested runtime loop 必须存在");
-
-        for required in [
-            "fn has_progress(&self) -> bool",
-            "let live_admission_has_progress = observed_report.live_admission.has_progress();",
-            "let live_unmap_has_progress = observed_report.live_unmap.has_progress();",
-            "&& !live_admission_has_progress",
-            "&& !live_unmap_has_progress",
-            "nested_runtime_loop_stop_when_idle_drains_live_admission_backlog",
-        ] {
-            assert!(
-                loop_source.contains(required),
-                "Phase 53I loop idle/backlog seam 缺少证据项: {required}"
             );
         }
     }

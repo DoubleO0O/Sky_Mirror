@@ -8462,6 +8462,90 @@ mod tests {
         assert!(state.validate().is_clean());
     }
 
+    /// Phase 53I。没有新回调时，跨批次消费既有 admission 仍然是进展。
+    #[test]
+    fn nested_runtime_loop_stop_when_idle_resumes_prequeued_admissions_fifo() {
+        use crate::smithay_backend::{
+            linux_toplevel_admission_bridge::PendingXdgToplevelAdmission,
+            surface_xdg_admission::{AdapterSurfaceId, AdapterToplevelId, ProtocolObjectId},
+        };
+
+        // 准备：经真实 coordinator 排队，不连接客户端，避免新建或销毁回调掩盖误判。
+        assert_runtime_dir();
+        let socket_name = unique_socket_name("loop-prequeued");
+        let mut runtime_loop = NestedRuntimeLoop::with_socket_name(&socket_name)
+            .expect("bounded loop 必须绑定测试 socket");
+        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").expect("必须有测试运行目录");
+        let socket_path = Path::new(&runtime_dir).join(&socket_name);
+        assert!(socket_path.exists());
+        let mut state = State::new();
+        let [first, second] = [1, 2].map(|seq| {
+            PendingXdgToplevelAdmission::new(
+                AdapterSurfaceId::new(ProtocolObjectId::new(70 + seq).expect("非零 surface ID")),
+                AdapterToplevelId::new(ProtocolObjectId::new(80 + seq).expect("非零 toplevel ID")),
+                Some(seq),
+            )
+        });
+        for pending in [first, second] {
+            let enqueue = runtime_loop
+                .coordinator
+                .enqueue_pending_toplevel_admission(pending);
+            assert!(enqueue.pending_admission_enqueued);
+        }
+
+        let mappings = |runtime_loop: &NestedRuntimeLoop| {
+            [first, second].map(|p| {
+                runtime_loop
+                    .coordinator
+                    .admission_surface_mapping(p.adapter_surface_id)
+            })
+        };
+
+        // 首批只给一轮预算。若忽略独立的消费进展，这里会提前报告 Idle。
+        let bounded = NestedRuntimeLoopConfig {
+            stop_when_idle: true,
+            ..config(1)
+        };
+        let first_batch = runtime_loop.run_for_iterations(&mut state, bounded);
+        assert!(first_batch.is_successful());
+        assert_eq!(
+            first_batch.exit_reason,
+            NestedRuntimeLoopExitReason::MaxIterationsReached
+        );
+        assert_eq!(first_batch.iterations_run, 1);
+        assert_eq!(first_batch.live_admission.enqueue_invocations, 0);
+        assert_eq!(first_batch.live_admission.admissions_consumed, 1);
+        assert_eq!(first_batch.live_admission.pending_admissions_after, 1);
+        assert_eq!(runtime_loop.coordinator.admission_pending_count(), 1);
+        assert_eq!(mappings(&runtime_loop), [Some(1), None]);
+
+        // 次批必须先交付余项，下一轮确实空闲才退出。不能把上批累计量当本轮进展。
+        let resumed = runtime_loop.run_for_iterations(
+            &mut state,
+            NestedRuntimeLoopConfig {
+                max_iterations: 3,
+                ..bounded
+            },
+        );
+        assert!(resumed.is_successful());
+        assert_eq!(resumed.exit_reason, NestedRuntimeLoopExitReason::Idle);
+        assert_eq!(resumed.iterations_run, 2);
+        assert_eq!(resumed.live_admission.enqueue_invocations, 0);
+        assert_eq!(resumed.live_admission.admissions_consumed, 1);
+        assert_eq!(resumed.live_admission.pending_admissions_after, 0);
+        assert_eq!(runtime_loop.coordinator.admission_pending_count(), 0);
+        assert_eq!(mappings(&runtime_loop), [Some(1), Some(2)]);
+        assert_eq!(state.surfaces.records().len(), 2);
+        assert!(state.validate().is_clean());
+
+        // 退出批次仍由同一 owner 持有 socket，只有释放 loop 后才允许复用名字。
+        assert!(socket_path.exists());
+        drop(runtime_loop);
+        assert!(!socket_path.exists());
+        drop(NestedRuntimeLoop::with_socket_name(&socket_name).expect("必须可重新绑定同名 socket"));
+        assert!(!socket_path.exists());
+    }
+
     /// Linux-only proof：stop_when_idle 不能在 live admission backlog 仍有进展时提前退出。
     #[test]
     fn nested_runtime_loop_stop_when_idle_drains_live_admission_backlog() {
