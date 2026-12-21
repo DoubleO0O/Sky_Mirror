@@ -2302,34 +2302,6 @@ mod nested_socket_probe_gate_tests {
         }
     }
 
-    /// 验证 insertion queue 提供只消费 Connected、保留 Disconnected 的窄接口。
-    #[test]
-    fn client_insert_queue_exposes_connected_only_drain() {
-        let source = include_str!("client_insert.rs");
-        let production = source
-            .split_once("#[cfg(test)]")
-            .map_or(source, |(production, _)| production);
-
-        // Phase 51I-C 只能推进 connected；真实 disconnect 必须留给 Phase 51J-A。
-        assert!(production.contains("pub fn drain_connected"));
-        assert!(production.contains("NestedClientSessionEvent::Connected"));
-        assert!(production.contains("deferred.push_back(event)"));
-    }
-
-    /// 验证 insertion queue 提供只消费 Disconnected、保留 Connected 的窄接口。
-    #[test]
-    fn client_insert_queue_exposes_disconnected_only_drain() {
-        let source = include_str!("client_insert.rs");
-        let production = source
-            .split_once("#[cfg(test)]")
-            .map_or(source, |(production, _)| production);
-
-        // disconnect coordinator 只能取走 Disconnected，不能吞掉稍后仍需注册的 Connected。
-        assert!(production.contains("pub fn drain_disconnected"));
-        assert!(production.contains("NestedClientSessionEvent::Disconnected"));
-        assert!(production.contains("connected.push_back(event)"));
-    }
-
     /// 验证 inserted-client 编译边界的模块声明与公共导出都保持 Linux-only。
     #[test]
     fn client_insert_compile_boundary_is_linux_only() {
@@ -2372,6 +2344,9 @@ mod nested_socket_probe_gate_tests {
             "impl ClientData for NestedClientDataOwner",
             "DisplayHandle",
             ".insert_client(stream, owner)",
+            // 非 Linux 构建仍需守住公开接口；取出和保留的顺序由 Linux 队列行为测试验证。
+            "pub fn drain_connected",
+            "pub fn drain_disconnected",
             "NestedClientSessionEvent::Connected",
             "NestedClientSessionEvent::Disconnected",
             "display_handle_available: true",
