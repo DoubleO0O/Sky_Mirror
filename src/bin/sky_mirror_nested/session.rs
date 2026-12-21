@@ -53,21 +53,9 @@ fn validate_runtime(path: &Path, uid: u32) -> Result<()> {
 
 impl NestedCompositor {
     /// 设备重建不会补发暂停期间的释放事件。先撤销焦点，再清空 seat 内的按键状态。
-    fn pause_seat(&mut self) {
+    pub(super) fn pause_seat(&mut self) {
         self.clear_host_focus();
         let time = self.start_time.elapsed().as_millis() as u32;
-        if let Some(keyboard) = self.seat.get_keyboard() {
-            for key in keyboard.pressed_keys() {
-                keyboard.input::<(), _>(
-                    self,
-                    key,
-                    KeyState::Released,
-                    SERIAL_COUNTER.next_serial(),
-                    time,
-                    |_, _, _| FilterResult::Forward,
-                );
-            }
-        }
         if let Some(pointer) = self.seat.get_pointer() {
             for button in std::mem::take(&mut self.forwarded_buttons) {
                 pointer.button(

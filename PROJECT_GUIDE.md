@@ -37,6 +37,10 @@ WSLg 和 Arch 虚拟机的受控验证覆盖了多个独立终端、窗口高亮
 
 该入口使用 Winit 宿主窗口、GLES 和独立的 Wayland 监听器。输入、连接与客户端请求可以唤醒事件循环。动画以 60 Hz 为目标，帧回调在成功提交后发送。下文的 R2、有限批次驱动和默认 main 的限制各自适用于对应入口。上述证据属于 controlled proof，未覆盖物理显卡、屏幕实际呈现时刻或长时间桌面可靠性。
 
+Nested 和独立会话都先区分桌面快捷键、应用组合键与单独点按。未交付的 Alt 前缀等到组合动作或松键时决定归属，不使用固定延时。桌面操作不能让编辑器只收到 Alt 按放，应用组合仍按顺序交付。焦点切换撤销旧前缀，宿主失焦或席位暂停时清理已按键。普通字符不进入前缀队列。
+
+用 `cargo test --locked --features smithay-session --bin sky_mirror_nested -- protocol_tests::alt_shortcuts` 运行受控协议回归。用例核对客户端实际收到的按键、修饰状态与指针事件，图像接受使用测试替身。浏览器菜单、真实设备突发完整性和 VT 往返仍需独立验收。
+
 宿主可能分批发送布局快捷键和紧随的普通按键。Nested 在首批事件后仍需运行且动画即将绘制首帧时，先刷出已有客户端消息，再以零超时额外分发一次就绪事件。任一批次收到正常关闭请求时，退出前会尝试刷出同批排队的按键等事件，不再绘制。刷出成功不能证明客户端已处理或画面已更新。
 
 用 `cargo test --locked --features smithay-linux --bin sky_mirror_nested -- nested_close_flushes_the_last_key_release nested_animation_handles_the_next_ready_input_before_paint` 可检查首批关闭、动画第二批关闭、隐藏第三窗后的收键目标和分发错误。两项测试通过真实 Wayland 客户端核对按下与释放，宿主事件由测试驱动。
