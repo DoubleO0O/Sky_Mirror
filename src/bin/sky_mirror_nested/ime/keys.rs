@@ -76,6 +76,9 @@ pub(super) struct Routing {
     modifier_owner: Option<ObjectId>,
     modifiers: Option<SerializedMods>,
     pending_modifiers: VecDeque<ModifierChange>,
+    // 仅是避免普通键扫描整份历史的提示。确认写入时置位，只有完整查找未命中
+    // 才复位。销毁、失焦或清空队列留下的旧 true 最多多查一次，不赋予交付权。
+    may_have_modifier_ack: bool,
 }
 
 impl Routing {
@@ -535,12 +538,16 @@ impl NestedCompositor {
         target: &Client,
     ) -> bool {
         let keys = &mut self.ime.keys;
+        if !keys.may_have_modifier_ack {
+            return false;
+        }
         let Some((index, owner)) = keys
             .pending_modifiers
             .iter()
             .enumerate()
             .find_map(|(i, change)| change.confirmed_by.clone().map(|id| (i, id)))
         else {
+            keys.may_have_modifier_ack = false;
             return false;
         };
         // 按下的掩码也不能越过已确认但在等另一台设备的按键。若服务只回送
@@ -869,6 +876,7 @@ impl Dispatch<VirtualKeyboard, Device> for NestedCompositor {
                     return;
                 }
                 keys.pending_modifiers[index].confirmed_by = Some(owner);
+                keys.may_have_modifier_ack = true;
             }
             _ => return,
         }
