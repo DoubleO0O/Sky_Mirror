@@ -17,8 +17,8 @@ pub(super) struct Editor {
     current: Change,
 }
 
-/// 没有更新时沿用已提交的上下文。非法更新则在 commit 时撤销旧上下文，
-/// 避免把先前的空串当作当前字段仍无选区的依据。
+/// 没有更新时沿用已提交的上下文。非法更新在 commit 时撤销旧上下文，
+/// 不能把先前的光标位置当作当前字段仍无选区的依据。
 #[derive(Clone, Default)]
 enum Surrounding {
     #[default]
@@ -268,8 +268,10 @@ impl NestedCompositor {
         if editor.current.sensitive() {
             editor.current.surrounding = Surrounding::Unset;
         }
-        // 一旦正文、选区或未知上下文已生效，同代迟到的响应也不能再被当成默认状态。
-        editor.initial &= matches!(&editor.current.surrounding, Surrounding::Known(text, 0, 0) if text.is_empty());
+        // 预编辑的初值不依赖正文是否为空。浏览器重新聚焦时即使还有选中内容，
+        // 也可能只报告选区起点。此时多发空预编辑会替换那段文字。
+        // 一旦应用明确报告选区、上下文失效或发生实质编辑，本轮不再复用初值。
+        editor.initial &= matches!(&editor.current.surrounding, Surrounding::Known(_, cursor, anchor) if cursor == anchor);
         self.update_method(false);
         self.ime.texts.get_mut(&id).unwrap().pending = Change::default();
     }

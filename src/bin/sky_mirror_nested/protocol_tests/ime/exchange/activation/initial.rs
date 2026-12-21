@@ -1,8 +1,9 @@
-//! 真实 v2/v3 双端回执。空文档的引擎启动响应不能凭空启动客户端组合输入，
+//! 真实 v2/v3 双端回执。引擎启动响应不能凭空启动客户端组合输入，
 //! 也不能吞掉正文、删除、选区替换、真实的预编辑取消或激活握手。
 use super::*;
 
 mod choice;
+mod selection;
 
 fn enable(x: &mut Exchange, editor: &mut Editor, context: Option<(&str, i32, i32)>) -> u32 {
     editor.input.enable();
@@ -76,8 +77,8 @@ fn preserve_clear_after_preedit_until_next_enable() {
 }
 
 #[test]
-fn unknown_text_selection_and_nonempty_context_keep_the_explicit_preedit() {
-    for context in [None, Some(("中文", 3, 0)), Some(("有", 3, 3))] {
+fn unknown_context_and_reported_selection_keep_the_explicit_preedit() {
+    for context in [None, Some(("中文", 3, 0)), Some(("中文", 0, 3))] {
         let mut x = Exchange::new();
         let mut app = x.editor();
         let serial = enable(&mut x, &mut app, context);
