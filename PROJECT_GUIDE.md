@@ -37,6 +37,8 @@ WSLg 和 Arch 虚拟机的受控验证覆盖了多个独立终端、窗口高亮
 
 该入口使用 Winit 宿主窗口、GLES 和独立的 Wayland 监听器。输入、连接与客户端请求可以唤醒事件循环。动画以 60 Hz 为目标，帧回调在成功提交后发送。下文的 R2、有限批次驱动和默认 main 的限制各自适用于对应入口。上述证据属于 controlled proof，未覆盖物理显卡、屏幕实际呈现时刻或长时间桌面可靠性。
 
+Nested 和独立会话的共用绘制循环按格位借用 `CardAnimationEngine::frame_cards` 的单层或双层结果。翻卡时每个窗口沿用自己的布局，未登记的退场卡跟随活动卡当前的插值矩形。停用动画时只画原始格位中的活动卡。`sample_slot_cards` 保留原有的 `Vec` 接口。可用 `cargo test --locked --features smithay-linux --bin sky_mirror_nested core::card_animation::tests` 检查层序与几何。逐格采样省去的临时分配不代表整帧无分配，也不能据此判断输入和显示延迟。
+
 宿主可能分批发送布局快捷键和紧随的普通按键。Nested 在首批事件后仍需运行且动画即将绘制首帧时，先刷出已有客户端消息，再以零超时额外分发一次就绪事件。任一批次收到正常关闭请求时，退出前会尝试刷出同批排队的按键等事件，不再绘制。刷出成功不能证明客户端已处理或画面已更新。
 
 用 `cargo test --locked --features smithay-linux --bin sky_mirror_nested -- nested_close_flushes_the_last_key_release nested_animation_handles_the_next_ready_input_before_paint` 可检查首批关闭、动画第二批关闭、隐藏第三窗后的收键目标和分发错误。两项测试通过真实 Wayland 客户端核对按下与释放，宿主事件由测试驱动。

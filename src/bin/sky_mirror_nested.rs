@@ -2098,28 +2098,13 @@ mod linux_nested {
                 // 按 z_order 收集需要绘制的卡片纹理元素。
                 let mut draw_cards = Vec::new();
                 for (slot, active_win, raw_rect) in &placements {
-                    let target_rect = if self.config.animation.enabled {
-                        self.anim
-                            .sample_window_rect(*active_win, rect_to_anim(*raw_rect))
-                    } else {
-                        rect_to_anim(*raw_rect)
-                    };
-
-                    let cards = if self.config.animation.enabled {
-                        self.anim.sample_slot_cards(*slot, *active_win, target_rect)
-                    } else {
-                        vec![crate::core::card_animation::CardLayerTransform {
-                            window_id: *active_win,
-                            rect: target_rect,
-                            offset_x: 0.0,
-                            offset_y: 0.0,
-                            scale: 1.0,
-                            opacity: 1.0,
-                            z_order: 1,
-                        }]
-                    };
-
-                    for card in cards {
+                    let cards = self.anim.frame_cards(
+                        *slot,
+                        *active_win,
+                        rect_to_anim(*raw_rect),
+                        self.config.animation.enabled,
+                    );
+                    for card in cards.as_slice() {
                         if let Some(managed) = self.windows.get(&card.window_id) {
                             if let (Some(tex), Some(view)) =
                                 (managed.texture.clone(), managed.views.current)
