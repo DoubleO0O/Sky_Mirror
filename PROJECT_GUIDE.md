@@ -41,6 +41,10 @@ WSLg 和 Arch 虚拟机的受控验证覆盖了多个独立终端、窗口高亮
 
 Nested 和独立会话的共用绘制循环按格位借用 `CardAnimationEngine::frame_cards` 的单层或双层结果。翻卡时每个窗口沿用自己的布局，未登记的退场卡跟随活动卡当前的插值矩形。停用动画时只画原始格位中的活动卡。`sample_slot_cards` 保留原有的 `Vec` 接口。可用 `cargo test --locked --features smithay-linux --bin sky_mirror_nested core::card_animation::tests` 检查层序与几何。逐格采样省去的临时分配不代表整帧无分配，也不能据此判断输入和显示延迟。
 
+Nested 和独立会话都先区分桌面快捷键、应用组合键与单独点按。未交付的 Alt 前缀等到组合动作或松键时决定归属，不使用固定延时。桌面操作不能让编辑器只收到 Alt 按放，应用组合仍按顺序交付。焦点切换撤销旧前缀，宿主失焦或席位暂停时清理已按键。普通字符不进入前缀队列。
+
+用 `cargo test --locked --features smithay-session --bin sky_mirror_nested -- protocol_tests::alt_shortcuts` 运行受控协议回归。用例核对客户端实际收到的按键、修饰状态与指针事件，图像接受使用测试替身。浏览器菜单、真实设备突发完整性和 VT 往返仍需独立验收。
+
 宿主可能分批发送布局快捷键和紧随的普通按键。Nested 在首批事件后仍需运行且动画即将绘制首帧时，先刷出已有客户端消息，再以零超时额外分发一次就绪事件。任一批次收到正常关闭请求时，退出前会尝试刷出同批排队的按键等事件，不再绘制。刷出成功不能证明客户端已处理或画面已更新。
 
 用 `cargo test --locked --features smithay-linux --bin sky_mirror_nested -- nested_close_flushes_the_last_key_release nested_animation_handles_the_next_ready_input_before_paint` 可检查首批关闭、动画第二批关闭、隐藏第三窗后的收键目标和分发错误。两项测试通过真实 Wayland 客户端核对按下与释放，宿主事件由测试驱动。

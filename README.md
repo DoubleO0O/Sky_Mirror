@@ -2,9 +2,7 @@
 
 Sky Mirror 是一个卡片式 Wayland 合成器：X/Y 平面上的四个槽位决定窗口放在哪里，每个槽位沿 Z 轴叠放卡片，不切换布局也能翻到下一扇窗口。
 
-第一次体验建议用 **Nested 模式**。Sky Mirror 在现有 Linux Wayland 桌面或 WSLg 中打开一个窗口，关闭窗口即可回到宿主。
-
-另有一个用于可回滚 Arch 测试机的[独立会话候选版](packaging/arch/README.md)。同一个程序通过 `--session` 接管单个输出和输入设备，登录器提供单独的 Sky Mirror 选项。请保留原会话和快照，先在测试机上验证。
+目前可体验的是 **Nested 模式**：Sky Mirror 作为现有 Linux Wayland 桌面或 WSLg 中的一个窗口运行，不接管登录界面，也不替换宿主桌面。
 
 ## 现在能做什么
 
@@ -48,7 +46,7 @@ cargo build --locked --release --features smithay-linux --bin sky_mirror_nested
 
 默认配置目录是 `~/.config/sky-mirror/`，设置 `XDG_CONFIG_HOME` 时则使用该目录下的 `sky-mirror/`。`./scripts/run_sky_mirror.sh --init-config` 只初始化 `config.json` 并退出，不覆盖已有文件。运行中若配置无效，保留上一次有效设置。
 
-正常退出后，Nested 将布局保存到 `session.json`，独立登录保存到 `session-kms.json`。原文件无法读取或会话运行失败时，保留原内容。恢复只涉及工作区和布局等数据，**不会重新启动应用或恢复旧的 Wayland 连接**。
+`session.json` 在正常退出时保存工作区、布局和焦点快照。**不会重启应用，也不会跨进程恢复窗口或 Wayland surface**；重启后，没有活跃窗口的槽位就是空槽。
 
 ## 验证
 
@@ -63,4 +61,4 @@ cargo test --locked --features smithay-linux --bin sky_mirror_nested
 
 ## 后续目标与当前限制
 
-客户端缓冲区验证覆盖 SHM。受控 GTK 3 用例检查了窗口四角、点击位置和菜单抓取，仍缺少更多工具包、缩放比例和拖放组合的实测。独立会话只面向单输出测试环境，走 GLES 离屏绘制和 CPU 拷贝到 KMS 扫描缓冲。尚未验证物理 GPU、休眠恢复、多屏和长期日用。当前没有 XWayland 或锁屏支持。
+Nested 输出依赖宿主窗口，客户端缓冲区验证只覆盖 SHM 路径。没有验证所有工具包、缩放比例或拖放与菜单交互的组合。XWayland、独立登录、DRM/KMS 直接输出、锁屏、休眠恢复、多屏与连续日用仍需在目标系统实现和验证。
