@@ -185,3 +185,6 @@ fn ime_full_history_preserves_an_outstanding_physical_release() {
     x.pump(&mut editor);
     assert_eq!(editor.app.events.key_edges, X_EDGES);
 }
+
+/// 用真实抓取与虚拟键盘对照按放顺序。这里模拟服务的选择性回送，不推断外部引擎行为。
+mod modifier_ack;

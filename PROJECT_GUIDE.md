@@ -31,6 +31,8 @@ MockRenderer、DummyRenderer、InputSimulator、source guard、回调计数、�
 
 可选原生输入法的启动约定见 [RUN_NESTED.md](RUN_NESTED.md)。专用连接持有输入法与虚拟键盘权限。普通程序只能为当前文本焦点提交编辑状态。键盘路由、预编辑、候选窗和回送按键由 Linux 入口管理，Core 不保存协议资源。执行 `cargo test --locked --features smithay-session --bin sky_mirror_nested protocol_tests::ime` 可复核同代响应、失焦、按放配对、点击顺序和敏感字段撤权。该组属于 controlled proof，不能代替外部引擎、真实应用、VT 或设备突发输入的验收。
 
+输入法可以消费切换键，只回送修饰状态。当前抓取中，已交付的按下可由对应设备确认的真实松键配平。按键与修饰历史各保留至多 4096 条，只有该代已抓取的边沿能用于回送。多台虚拟键盘的确认按物理顺序交付，失焦或设备撤销后不能沿用旧确认。`exchange::returns::modifier_ack` 用真实协议连接与模拟服务验证这些条件。它不证明实际引擎时延或设备突发输入完整性。
+
 独立登录支持在布局文件旁用 [input-method](packaging/arch/README.md#在独立登录中选择中文输入法) 显式选择 Fcitx5 或 IBus。配置只选择固定前台程序和首次激活策略，不能写命令行。默认关闭，显式环境路径仍优先。Nested 不读取独立登录预设。`ime_launcher::profile_tests` 只验证选择、文件边界和启动参数。登录器、引擎和真实应用须分别实测。
 
 当编辑器自本次启用起始终明确报告空文本和零偏移，且尚无实质编辑时，输入法单独发来的空串与零光标等于 text-input-v3 初始值。合成器只发本批 `done`，保留本代启动应答。上下文未知、无效或已有选区，发生删除、提交、隐藏光标、真实预编辑或取消时，仍须转发显式编辑。受控协议回归入口为 `exchange::activation::initial`。浏览器组合事件与最终文本需要分别复核。
