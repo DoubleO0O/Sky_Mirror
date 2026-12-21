@@ -77,7 +77,7 @@ mod linux_nested {
         },
         input::{
             Seat, SeatHandler, SeatState,
-            keyboard::XkbConfig,
+            keyboard::{FilterResult, XkbConfig},
             pointer::{AxisFrame, ButtonEvent, ClickGrab, MotionEvent},
         },
         output::{Mode, Output, PhysicalProperties, Subpixel},
@@ -119,9 +119,6 @@ mod linux_nested {
             shm::{ShmHandler, ShmState},
         },
     };
-
-    #[cfg(any(test, feature = "smithay-session"))]
-    use smithay::input::keyboard::FilterResult;
 
     use crate::core::{
         action::{Action, StackCycleDirection},
