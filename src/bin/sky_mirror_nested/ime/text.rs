@@ -6,11 +6,22 @@ use super::*;
 pub(super) struct Editor {
     pub(super) object: Text,
     serial: u32,
+    /// 只在本轮 enable 后、第一次实质编辑前允许合并 v3 的默认预编辑。
+    initial: bool,
     pending: Change,
     current: Change,
 }
 
-type Surrounding = (String, u32, u32);
+/// 没有更新时沿用已提交的上下文。非法更新则在 commit 时撤销旧上下文，
+/// 避免把先前的空串当作当前字段仍无选区的依据。
+#[derive(Clone, Default)]
+enum Surrounding {
+    #[default]
+    Unset,
+    Invalid,
+    Known(String, u32, u32),
+}
+
 type Purpose = (ti::ContentHint, ti::ContentPurpose);
 
 #[derive(Default)]
@@ -18,15 +29,25 @@ struct Change {
     enabled: Option<bool>,
     content: Option<Purpose>,
     invalid_content: bool,
-    surrounding: Option<Surrounding>,
+    surrounding: Surrounding,
     cause: Option<ti::ChangeCause>,
     cursor: Option<(i32, i32, i32, i32)>,
 }
 
 impl Editor {
     pub(super) fn reset(&mut self) {
+        self.initial = false;
         self.pending = Change::default();
         self.current = Change::default();
+    }
+
+    /// v3 的初始预编辑是空串和两个零偏移。显式发送会让一些客户端建立空的
+    /// 组合输入，甚至替换选区。上下文未知、有其它编辑或已开始组合时必须原样转发。
+    fn initial_preedit(&self, edits: &Edits) -> bool {
+        self.initial
+            && edits.delete.is_none()
+            && edits.commit.is_none()
+            && matches!(&edits.preedit, Some((text, 0, 0)) if text.is_empty())
     }
 }
 
@@ -67,7 +88,8 @@ impl InputMethod {
         }
     }
 
-    /// 只有本代已交付的预编辑状态才能作为显式 preedit 模式的响应。
+    /// 只接受本激活代的服务响应。初始预编辑即使等于 v3 默认值也须结束该批，
+    /// 并让显式 preedit 策略知道服务已回应。没有预编辑的空事务仍不算响应。
     pub(super) fn commit_edits(&mut self, serial: u32) -> bool {
         let edits = std::mem::take(&mut self.edits);
         let Some(first) = self.activation else {
@@ -78,10 +100,14 @@ impl InputMethod {
         if serial.wrapping_sub(first) > self.serial.wrapping_sub(first) {
             return false;
         }
-        let Some(editor) = self.active.as_ref().and_then(|id| self.texts.get(id)) else {
+        let Some(editor) = self.active.as_ref().and_then(|id| self.texts.get_mut(id)) else {
             return false;
         };
         let preedit = edits.preedit.is_some();
+        let reuse_initial = editor.initial_preedit(&edits);
+        if !reuse_initial && (preedit || edits.delete.is_some() || edits.commit.is_some()) {
+            editor.initial = false;
+        }
         let target = &editor.object;
         if let Some((before, after)) = edits.delete {
             target.delete_surrounding_text(before, after);
@@ -89,7 +115,7 @@ impl InputMethod {
         if let Some(value) = edits.commit {
             target.commit_string(Some(value));
         }
-        if let Some((value, start, end)) = edits.preedit {
+        if !reuse_initial && let Some((value, start, end)) = edits.preedit {
             target.preedit_string(Some(value), start, end);
         }
         target.done(editor.serial);
@@ -136,7 +162,7 @@ impl NestedCompositor {
         };
         if editor.current.sensitive() {
             // 敏感属性即使在同一提交的 surrounding 之后到达，也不能泄露文本。
-            editor.current.surrounding = None;
+            editor.current.surrounding = Surrounding::Unset;
             self.deactivate_method();
             return;
         }
@@ -150,7 +176,7 @@ impl NestedCompositor {
         } else {
             &editor.pending
         };
-        if let Some((text, cursor, anchor)) = &changes.surrounding {
+        if let Surrounding::Known(text, cursor, anchor) = &changes.surrounding {
             method.surrounding_text(text.clone(), *cursor, *anchor);
         }
         if let Some(cause) = changes.cause {
@@ -192,19 +218,22 @@ impl NestedCompositor {
         if enable == Some(true) {
             self.deactivate_method();
             self.ime.active = Some(id.clone());
-            self.ime.texts.get_mut(&id).unwrap().current = Change::default();
         } else if self.ime.active.is_none() {
             self.ime.texts.get_mut(&id).unwrap().pending = Change::default();
             return;
         }
         let editor = self.ime.texts.get_mut(&id).unwrap();
+        if enable == Some(true) {
+            editor.current = Change::default();
+            editor.initial = true;
+        }
         let pending = &editor.pending;
         let current = &mut editor.current;
         if pending.content.is_some() || pending.invalid_content {
             current.content = pending.content;
             current.invalid_content = pending.invalid_content;
         }
-        if pending.surrounding.is_some() {
+        if !matches!(pending.surrounding, Surrounding::Unset) {
             current.surrounding.clone_from(&pending.surrounding);
         }
         if pending.cursor.is_some() {
@@ -212,8 +241,10 @@ impl NestedCompositor {
         }
         current.cause = pending.cause;
         if editor.current.sensitive() {
-            editor.current.surrounding = None;
+            editor.current.surrounding = Surrounding::Unset;
         }
+        // 一旦正文、选区或未知上下文已生效，同代迟到的响应也不能再被当成默认状态。
+        editor.initial &= matches!(&editor.current.surrounding, Surrounding::Known(text, 0, 0) if text.is_empty());
         self.update_method(false);
         self.ime.texts.get_mut(&id).unwrap().pending = Change::default();
     }
@@ -258,6 +289,7 @@ impl Dispatch<TextManager, ()> for NestedCompositor {
                 Editor {
                     object,
                     serial: 0,
+                    initial: false,
                     pending: Change::default(),
                     current: Change::default(),
                 },
@@ -320,12 +352,14 @@ impl Dispatch<Text, ()> for NestedCompositor {
                 anchor,
             } => {
                 // v3 用 UTF-8 字节偏移。越界或位于码点中段的下标不能强转后透传。
-                if text.len() <= 4000
+                pending.surrounding = if text.len() <= 4000
                     && text.is_char_boundary(cursor as usize)
                     && text.is_char_boundary(anchor as usize)
                 {
-                    pending.surrounding = Some((text, cursor as u32, anchor as u32));
-                }
+                    Surrounding::Known(text, cursor as u32, anchor as u32)
+                } else {
+                    Surrounding::Invalid
+                };
             }
             ti::Request::Commit => state.commit_text(object.id()),
             _ => {}

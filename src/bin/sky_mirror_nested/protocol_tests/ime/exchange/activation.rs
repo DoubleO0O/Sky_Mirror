@@ -1,6 +1,7 @@
 //! 激活时抓取尚未到达的受控协议回归。应用和输入法各有真实 Wayland 连接。
 use super::*;
 mod generation;
+mod initial;
 mod pointer;
 
 /// 与 IBus、Fcitx5 一样先绑定回送接口，等编辑器启用后才请求抓取。
