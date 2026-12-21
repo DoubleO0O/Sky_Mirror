@@ -155,11 +155,14 @@ impl NestedCompositor {
             self.needs_redraw = true;
             self.sync_pointer_focus();
         }
-        if self.ime.activation.take().is_some()
-            && let Some(method) = &self.ime.method
-        {
-            method.deactivate();
-            self.ime.done();
+        if self.ime.activation.take().is_some() {
+            // 同一表面也会禁用、切换字段或变为敏感输入，未必发生键盘 leave。
+            // 服务断连时 method 可能已经消失，仍须收回未送达的修饰前缀。
+            self.alt.revoke();
+            if let Some(method) = &self.ime.method {
+                method.deactivate();
+                self.ime.done();
+            }
         }
     }
 
@@ -188,6 +191,8 @@ impl NestedCompositor {
         }
         let activate = self.ime.activation.is_none();
         if activate {
+            // 新获授权的编辑器不能继承启用之前的键，普通光标和上下文更新不换代。
+            self.alt.revoke();
             method.activate();
             self.ime.activation = Some(self.ime.serial.wrapping_add(1));
         }

@@ -308,6 +308,7 @@ fn relay(vk: &ZwpVirtualKeyboardV1) {
 }
 
 mod activation;
+mod alt_prefix;
 
 #[test]
 fn ime_preedit_and_commit_are_atomic_and_use_the_editors_serial() {

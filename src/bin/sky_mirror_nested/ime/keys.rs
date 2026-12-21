@@ -327,6 +327,10 @@ impl NestedCompositor {
             return;
         }
         self.expire_activation(Instant::now());
+        if self.ime.live() {
+            // 只有当前编辑器成功建立抓取时才形成新的收键边界。
+            self.alt.revoke();
+        }
         self.ime.keys.unconfirmed_grab = None;
         self.ime.keys.grab = Some(grab);
         self.sync_ime_modifiers();
@@ -355,6 +359,10 @@ impl Dispatch<Grab, ()> for NestedCompositor {
                 state.ime.keys.clear_grab_state();
                 state.ime.keys.grab = None;
                 return;
+            }
+            if state.ime.live() {
+                // 旧代尚未确认的对象已经在上面处理，不能影响本代的输入。
+                state.alt.revoke();
             }
             state.forward_unclaimed_keys();
             state.balance_ime_keys();
@@ -416,6 +424,17 @@ struct Device {
 }
 
 impl NestedCompositor {
+    /// 已验证的虚拟键盘换掉当前键图或退出时，只有仍在为当前编辑器
+    /// 服务的通道可以结束未交付的组合键。未激活设备不影响普通输入。
+    fn retire_virtual_prefix(&mut self, client: &WlClientId) {
+        if self.ime.live()
+            && self.ime.channel.as_ref().is_some_and(|c| &c.id == client)
+            && self.ime.keys.active_grab().is_some()
+        {
+            self.alt.revoke();
+        }
+    }
+
     fn matches_seat_keymap(&mut self, fd: std::os::fd::OwnedFd, size: u32) -> bool {
         use std::os::unix::fs::FileExt;
         let Some(keyboard) = self.seat.get_keyboard() else {
@@ -452,10 +471,10 @@ impl Dispatch<VirtualKeyboard, Device> for NestedCompositor {
             return;
         }
         if let vk::Request::Keymap { format, fd, size } = request {
-            data.same_map.store(
-                format == KeymapFormat::XkbV1 as u32 && state.matches_seat_keymap(fd, size),
-                Ordering::Relaxed,
-            );
+            let valid = format == KeymapFormat::XkbV1 as u32 && state.matches_seat_keymap(fd, size);
+            if data.same_map.swap(valid, Ordering::Relaxed) && !valid {
+                state.retire_virtual_prefix(&client.id());
+            }
             return;
         }
         if matches!(request, vk::Request::Destroy)
@@ -533,8 +552,13 @@ impl Dispatch<VirtualKeyboard, Device> for NestedCompositor {
         }
     }
 
-    fn destroyed(state: &mut Self, _: WlClientId, resource: &VirtualKeyboard, _: &Device) {
+    fn destroyed(state: &mut Self, client: WlClientId, resource: &VirtualKeyboard, data: &Device) {
         state.ime.finish_choice();
+        // 只有仍有回送权的设备退出才构成边界。过期连接、错误席位和未验证
+        // 键图不能借销毁资源干预当前输入。已交付的按下仍由原设备单独结清。
+        if data.valid_seat && data.same_map.load(Ordering::Relaxed) {
+            state.retire_virtual_prefix(&client);
+        }
         state.balance_returned_keys(Some(&resource.id()));
     }
 }

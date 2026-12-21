@@ -34,6 +34,7 @@ mod direct;
 #[cfg(feature = "smithay-linux")]
 #[path = "sky_mirror_nested"]
 mod linux_nested {
+    mod alt;
     #[cfg(feature = "smithay-session")]
     mod clients;
     #[cfg(feature = "smithay-session")]
@@ -586,6 +587,7 @@ mod linux_nested {
         output_size: OutputSize,
         pointer_location: Point<f64, Logical>,
         modifiers: ModifierState,
+        alt: alt::ShortcutPrefix,
         consumed_shortcuts: HashSet<u32>,
         /// 仅追踪经由 seat 发送的按钮。取消隐式抓取后吞掉迟到的物理释放。
         forwarded_buttons: HashSet<u32>,
@@ -714,6 +716,7 @@ mod linux_nested {
                 output_size: initial_size,
                 pointer_location: (0.0, 0.0).into(),
                 modifiers: ModifierState::default(),
+                alt: alt::ShortcutPrefix::default(),
                 consumed_shortcuts: HashSet::new(),
                 forwarded_buttons: HashSet::new(),
                 help_visible: false,
@@ -926,6 +929,7 @@ mod linux_nested {
                 keyboard.set_focus(self, target_surface, serial);
                 // Smithay 0.7 的 leave 分支没有 focus_changed(None) 回调。
                 if keyboard.current_focus().is_none() {
+                    self.alt.revoke();
                     set_data_device_focus(&self.display_handle, &self.seat, None);
                     self.sync_text_focus(None);
                 }
@@ -1351,17 +1355,7 @@ mod linux_nested {
 
         /// 处理合成器级快捷键；若消费了按键返回 `true`，否则继续转发给客户端。
         fn handle_compositor_shortcut(&mut self, keycode: u32, state: KeyState) -> bool {
-            let is_modifier = matches!(
-                keycode,
-                XKB_KEY_ALT_L
-                    | XKB_KEY_ALT_R
-                    | XKB_KEY_SHIFT_L
-                    | XKB_KEY_SHIFT_R
-                    | XKB_KEY_CTRL_L
-                    | XKB_KEY_CTRL_R
-                    | XKB_KEY_SUPER_L
-                    | XKB_KEY_SUPER_R
-            );
+            let is_modifier = alt::is_modifier(keycode);
             self.modifiers.update(keycode, state);
 
             if state == KeyState::Released
@@ -1600,6 +1594,8 @@ mod linux_nested {
         }
 
         fn clear_input_state(&mut self) {
+            self.alt.revoke();
+            self.alt.retire(&self.consumed_shortcuts);
             #[cfg(feature = "smithay-session")]
             if let Some(desktop) = &mut self.desktop {
                 desktop.reset_input();
@@ -1615,6 +1611,7 @@ mod linux_nested {
             self.clear_input_state();
             self.host_focused = false;
             self.sync_layout_and_configure();
+            self.release_unfocused_keys();
         }
 
         /// 宿主窗口恢复焦点时恢复 Activated、keyboard focus 和 pointer focus。
@@ -1701,16 +1698,10 @@ mod linux_nested {
             }
         }
 
-        /// Winit 和 libinput 在 Smithay 层均已转为 XKB 键码，不能再加一次偏移。
         fn handle_input<B: InputBackend>(&mut self, event: SmithayInputEvent<B>) {
             match event {
                 SmithayInputEvent::Keyboard { event } => {
-                    let keycode = event.key_code();
-                    let state = event.state();
-                    if self.handle_compositor_shortcut(keycode.raw(), state) {
-                        return;
-                    }
-                    self.dispatch_key(keycode, state, event.time_msec());
+                    self.handle_key_edge(event.key_code(), event.state(), event.time_msec());
                 }
                 SmithayInputEvent::PointerMotionAbsolute { event } => {
                     let size = (
@@ -1726,9 +1717,9 @@ mod linux_nested {
                 SmithayInputEvent::PointerButton { event } => {
                     #[cfg(feature = "smithay-session")]
                     if self.launcher_button(event.button_code(), event.state()) {
+                        self.consume_alt();
                         return;
                     }
-                    let serial = SERIAL_COUNTER.next_serial();
                     // 点击另一个窗口时按正常点击顺序转移键盘焦点，布局同步会先撤销
                     // 原有菜单抓取。命中跨槽的菜单本身则绝不向下穿透。
                     let menu = self.popup_under(self.pointer_location).is_some();
@@ -1756,7 +1747,18 @@ mod linux_nested {
                             self.sync_layout_and_configure();
                         }
                     }
-                    if !divider_owned {
+                    if divider_owned {
+                        // 释放只结束本次抓取，不能吞掉最后一次移动后新按的修饰键。
+                        if event.state() == ButtonState::Pressed {
+                            self.consume_alt();
+                        }
+                    } else {
+                        // 换焦已经撤销旧前缀。同一目标的 Alt 点击须先收到修饰键，
+                        // 再为按钮分配序号，保持菜单抓取凭据的实际交付顺序。
+                        if event.state() == ButtonState::Pressed {
+                            self.forward_pointer_alt();
+                        }
+                        let serial = SERIAL_COUNTER.next_serial();
                         self.forward_pointer_button(ButtonEvent {
                             button: event.button_code(),
                             state: event.state(),
@@ -1768,6 +1770,16 @@ mod linux_nested {
                 SmithayInputEvent::PointerAxis { event } => {
                     #[cfg(feature = "smithay-session")]
                     if self.desktop.is_some() && self.help_visible {
+                        // 面板截住了滚动，不能让底下的编辑器只收到 Alt 点按。
+                        // 没有位移的停止事件不代表一次新组合。
+                        if self.modifiers.alt()
+                            && [Axis::Horizontal, Axis::Vertical].into_iter().any(|axis| {
+                                event.amount(axis).is_some_and(|v| v != 0.0)
+                                    || event.amount_v120(axis).is_some_and(|v| v != 0.0)
+                            })
+                        {
+                            self.consume_alt();
+                        }
                         return;
                     }
                     let vertical = event
@@ -1776,6 +1788,7 @@ mod linux_nested {
                         .or_else(|| event.amount(Axis::Vertical))
                         .unwrap_or_default();
                     if let Some(dir) = scroll_flip_direction(self.modifiers.alt(), vertical) {
+                        self.consume_alt();
                         let cooldown = Duration::from_millis(u64::from(
                             self.config.animation.scroll_cooldown_ms,
                         ));
@@ -1792,6 +1805,7 @@ mod linux_nested {
                     }
 
                     if let Some(pointer) = self.seat.get_pointer() {
+                        // 一次 Alt 翻卡之后的零位移停止通知不能把 Alt 当成新按键送出。
                         let mut frame = AxisFrame::new(event.time_msec()).source(event.source());
                         for axis in [Axis::Horizontal, Axis::Vertical] {
                             frame = with_pointer_axis(
@@ -1800,6 +1814,9 @@ mod linux_nested {
                                 event.amount(axis),
                                 event.amount_v120(axis),
                             );
+                        }
+                        if frame.axis != (0.0, 0.0) || frame.v120.is_some_and(|v| v != (0, 0)) {
+                            self.forward_pointer_alt();
                         }
                         pointer.axis(self, frame);
                         pointer.frame(self);
@@ -1876,6 +1893,8 @@ mod linux_nested {
             if (next - self.current_split_ratio()).abs() < 0.002 {
                 return;
             }
+            // 开始抓取后才按住的 Alt 也归这次实际改变比例的拖动。
+            self.consume_alt();
             self.core.adjust_split_ratio(next);
             self.sync_layout_and_configure();
             self.needs_redraw = true;
@@ -2743,6 +2762,8 @@ mod linux_nested {
         }
 
         fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+            // 回调已持有键盘锁。只撤销旧目标未获交付的前缀，不能回查 Seat。
+            self.alt.revoke();
             self.sync_text_focus(focused);
             // 跟随实际键盘焦点，把 selection offer 交给该 surface 所属客户端。
             set_data_device_focus(
@@ -4057,6 +4078,7 @@ mod linux_nested {
         mod first_image;
         mod ime;
 
+        mod alt_shortcuts;
         mod click_grab;
 
         #[cfg(feature = "smithay-session")]

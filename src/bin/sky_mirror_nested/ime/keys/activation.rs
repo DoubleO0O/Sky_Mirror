@@ -153,6 +153,8 @@ impl NestedCompositor {
         // 先按到达时仍有效的权限结算逾期键，迟到的应答只能作用于后续输入。
         self.expire_activation(Instant::now());
         if self.ime.keys.unconfirmed_grab.take().is_some() {
+            // 保留的抓取到这一代预编辑应答后才重新有权收键。
+            self.alt.revoke();
             self.sync_ime_modifiers();
         }
         if let Some(wait) = &mut self.ime.keys.activation {
