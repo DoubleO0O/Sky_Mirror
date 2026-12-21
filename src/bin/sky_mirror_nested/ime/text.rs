@@ -2,12 +2,17 @@
 //! 决定是否允许输入法，再传上下文。旧预编辑不能跨编辑器、密码框或 VT。
 use super::*;
 
+mod choice;
+pub(super) use choice::Choice;
+
 /// 一项编辑器资源有独立的 commit 计数；离焦只清空上下文，不能归零这个计数。
 pub(super) struct Editor {
     pub(super) object: Text,
     serial: u32,
     /// 只在本轮 enable 后、第一次实质编辑前允许合并 v3 的默认预编辑。
     initial: bool,
+    /// 该编辑器最近一次已交付的 v3 批次带有非空预编辑。
+    composing: bool,
     pending: Change,
     current: Change,
 }
@@ -37,6 +42,7 @@ struct Change {
 impl Editor {
     pub(super) fn reset(&mut self) {
         self.initial = false;
+        self.composing = false;
         self.pending = Change::default();
         self.current = Change::default();
     }
@@ -44,10 +50,7 @@ impl Editor {
     /// v3 的初始预编辑是空串和两个零偏移。显式发送会让一些客户端建立空的
     /// 组合输入，甚至替换选区。上下文未知、有其它编辑或已开始组合时必须原样转发。
     fn initial_preedit(&self, edits: &Edits) -> bool {
-        self.initial
-            && edits.delete.is_none()
-            && edits.commit.is_none()
-            && matches!(&edits.preedit, Some((text, 0, 0)) if text.is_empty())
+        self.initial && edits.is_clear()
     }
 }
 
@@ -69,6 +72,7 @@ impl Change {
 pub(super) struct Edits {
     pub(super) preedit: Option<(String, i32, i32)>,
     pub(super) commit: Option<String>,
+    pub(super) replaced_commit: bool,
     pub(super) delete: Option<(u32, u32)>,
 }
 
@@ -91,7 +95,7 @@ impl InputMethod {
     /// 只接受本激活代的服务响应。初始预编辑即使等于 v3 默认值也须结束该批，
     /// 并让显式 preedit 策略知道服务已回应。没有预编辑的空事务仍不算响应。
     pub(super) fn commit_edits(&mut self, serial: u32) -> bool {
-        let edits = std::mem::take(&mut self.edits);
+        let mut edits = std::mem::take(&mut self.edits);
         let Some(first) = self.activation else {
             return false;
         };
@@ -103,6 +107,16 @@ impl InputMethod {
         let Some(editor) = self.active.as_ref().and_then(|id| self.texts.get_mut(id)) else {
             return false;
         };
+        if let Some(choice) = self.choice.take()
+            && choice.finish(editor, serial == self.serial && edits.is_clear())
+        {
+            return true;
+        }
+        self.choice = editor.take_choice(&mut edits, serial == self.serial);
+        editor.composing = matches!(&edits.preedit, Some((value, _, _)) if !value.is_empty());
+        if self.choice.is_some() {
+            return false;
+        }
         let preedit = edits.preedit.is_some();
         let reuse_initial = editor.initial_preedit(&edits);
         if !reuse_initial && (preedit || edits.delete.is_some() || edits.commit.is_some()) {
@@ -126,6 +140,12 @@ impl InputMethod {
 impl NestedCompositor {
     /// 先撤下可见候选和本代键盘通路，随后才允许激活下一编辑器。
     pub(super) fn deactivate_method(&mut self) {
+        self.ime.finish_choice();
+        if let Some(id) = &self.ime.active
+            && let Some(editor) = self.ime.texts.get_mut(id)
+        {
+            editor.composing = false;
+        }
         self.ime.edits = Edits::default();
         self.balance_ime_keys();
         self.ime.keys.revoke();
@@ -274,6 +294,7 @@ impl Dispatch<TextManager, ()> for NestedCompositor {
         init: &mut DataInit<'_, Self>,
     ) {
         if let text_manager::Request::GetTextInput { id, seat } = request {
+            state.ime.finish_choice();
             let object = init.init(id, ());
             if !state.seat.owns(&seat) || state.ime.channel.is_none() {
                 return;
@@ -290,6 +311,7 @@ impl Dispatch<TextManager, ()> for NestedCompositor {
                     object,
                     serial: 0,
                     initial: false,
+                    composing: false,
                     pending: Change::default(),
                     current: Change::default(),
                 },
@@ -308,6 +330,7 @@ impl Dispatch<Text, ()> for NestedCompositor {
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
+        state.ime.finish_choice();
         let Some(editor) = state.ime.texts.get_mut(&object.id()) else {
             return;
         };
@@ -367,6 +390,7 @@ impl Dispatch<Text, ()> for NestedCompositor {
     }
 
     fn destroyed(state: &mut Self, _: WlClientId, object: &Text, _: &()) {
+        state.ime.finish_choice();
         if state.ime.active.as_ref() == Some(&object.id()) {
             // 文本对象可能比 wl_keyboard 更早退出。只允许回退给仍存活的原焦点。
             state.forward_unclaimed_keys();

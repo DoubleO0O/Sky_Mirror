@@ -148,7 +148,7 @@ fn ime_wrong_keymap_size_cancels_the_previous_valid_mapping() {
     vk.keymap(*format, fd.as_fd(), *size + 2);
     vk.key(77, 45, 1);
     x.panel.conn.flush().unwrap();
-    x.display.dispatch_clients(&mut x.state).unwrap();
+    x.state.dispatch_clients(&mut x.display).unwrap();
     let reason = owner
         .downcast_ref::<NestedClientData>()
         .unwrap()

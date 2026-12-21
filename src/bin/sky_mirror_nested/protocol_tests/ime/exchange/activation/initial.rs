@@ -2,6 +2,8 @@
 //! 也不能吞掉正文、删除、选区替换、真实的预编辑取消或激活握手。
 use super::*;
 
+mod choice;
+
 fn enable(x: &mut Exchange, editor: &mut Editor, context: Option<(&str, i32, i32)>) -> u32 {
     editor.input.enable();
     if let Some((value, cursor, anchor)) = context {

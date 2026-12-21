@@ -93,7 +93,7 @@ fn ime_ordinary_clients_cannot_bind_the_private_managers_by_name() {
             ("zwp_input_method_manager_v2", name)
         };
         app.conn.flush().unwrap();
-        display.dispatch_clients(&mut state).unwrap();
+        state.dispatch_clients(&mut display).unwrap();
         // 客户端驱动可能把 display.invalid_object 翻译成 EINVAL。用服务端
         // 同一 ClientData 的断开原因核对被拒绝的管理器、版本和全局名。
         let reason = owner

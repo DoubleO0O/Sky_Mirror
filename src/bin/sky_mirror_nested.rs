@@ -2477,6 +2477,7 @@ mod linux_nested {
         }
 
         fn commit(&mut self, surface: &WlSurface) {
+            self.ime.finish_choice();
             let sid = surface.id();
             let Some(&win_id) = self.surface_to_window.get(&sid) else {
                 if !self.commit_content_child(surface) && !self.commit_candidate(surface) {
@@ -3238,7 +3239,7 @@ mod linux_nested {
                 Generic::new(display, Interest::READ, PollMode::Level),
                 |_, display, state| {
                     // SAFETY: 仅分发协议请求，不移动、替换或释放已向 calloop 注册的 Display。
-                    unsafe { display.get_mut() }.dispatch_clients(state)?;
+                    state.dispatch_clients(unsafe { display.get_mut() })?;
                     Ok(PostAction::Continue)
                 },
             )
@@ -3685,7 +3686,7 @@ mod linux_nested {
                 state: &mut NestedCompositor,
             ) {
                 self.conn.flush().unwrap();
-                display.dispatch_clients(state).unwrap();
+                state.dispatch_clients(display).unwrap();
                 // 逐客户端 flush 才能保留底层 socket 的写入错误。
                 display
                     .backend()
@@ -4455,7 +4456,7 @@ mod linux_nested {
                 .unwrap()
                 .shutdown(std::net::Shutdown::Both)
                 .unwrap();
-            display.dispatch_clients(&mut state).unwrap();
+            state.dispatch_clients(&mut display).unwrap();
             assert!(!batch.0[0].1.is_alive());
             batch.presented(state.start_time.elapsed());
             assert!(batch.0.is_empty());
@@ -5025,7 +5026,7 @@ mod linux_nested {
                         let mut cmd = [0];
                         (&**fd).read_exact(&mut cmd)?;
                         assert_eq!(cmd, [b'x']);
-                        display.dispatch_clients(state)?;
+                        state.dispatch_clients(&mut display)?;
                         send_test_x(state);
                         Ok(PostAction::Remove)
                     },

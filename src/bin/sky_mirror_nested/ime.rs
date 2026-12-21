@@ -81,6 +81,8 @@ pub(super) struct InputMethod {
     // 本次 activate 对应的首个 done。跨焦点的结果不能混入下一编辑器。
     activation: Option<u32>,
     edits: text::Edits,
+    // 只能在当前 Display 分发期间存活，绑定原编辑器，不能跨越焦点或服务代次。
+    choice: Option<text::Choice>,
     keys: keys::Routing,
     popup: Option<popup::Candidate>,
 }
@@ -108,6 +110,14 @@ impl InputMethod {
 }
 
 impl NestedCompositor {
+    /// 两个后端共用同一协议边界。先结清本次已接受的上屏，再把分发错误
+    /// 交给调用方。不得把未配对的上屏拖到下一轮事件、绘制或等待之后。
+    pub(super) fn dispatch_clients(&mut self, display: &mut Display<Self>) -> io::Result<usize> {
+        let result = display.dispatch_clients(self);
+        self.ime.finish_choice();
+        result
+    }
+
     /// 仅显式配置才启动服务。启动失败保留原键盘路径及桌面退出能力。
     pub(super) fn start_input_method(&mut self) {
         let result = ImeLauncher::from_env().and_then(|configured| {
@@ -181,6 +191,7 @@ impl NestedCompositor {
     }
 
     pub(super) fn stop_input_method(&mut self) {
+        self.ime.finish_choice();
         if self.ime.channel.is_none() {
             return;
         }
@@ -281,6 +292,7 @@ impl Dispatch<MethodManager, ()> for NestedCompositor {
         init: &mut DataInit<'_, Self>,
     ) {
         if let method_manager::Request::GetInputMethod { seat, input_method } = request {
+            state.ime.finish_choice();
             let method = init.init(input_method, ());
             if !state.ime.trusted(client) || !state.seat.owns(&seat) || state.ime.method.is_some() {
                 method.unavailable();
@@ -305,6 +317,8 @@ impl Dispatch<Method, ()> for NestedCompositor {
         init: &mut DataInit<'_, Self>,
     ) {
         let valid = state.ime.trusted(client) && state.ime.method.as_ref() == Some(method);
+        let authorized = valid && state.ime.live();
+        state.ime.before_edit(&request, authorized);
         match request {
             im::Request::GetInputPopupSurface { id, surface } => {
                 let role = init.init(id, ());
@@ -318,8 +332,10 @@ impl Dispatch<Method, ()> for NestedCompositor {
                     state.grab_ime_keyboard(grab);
                 }
             }
-            _ if !valid || !state.ime.live() => {}
-            im::Request::CommitString { text } => state.ime.edits.commit = Some(text),
+            _ if !authorized => {}
+            im::Request::CommitString { text } => {
+                state.ime.edits.replaced_commit |= state.ime.edits.commit.replace(text).is_some();
+            }
             im::Request::SetPreeditString {
                 text,
                 cursor_begin,
@@ -344,6 +360,7 @@ impl Dispatch<Method, ()> for NestedCompositor {
 
     fn destroyed(state: &mut Self, _: WlClientId, method: &Method, _: &()) {
         if state.ime.method.as_ref() == Some(method) {
+            state.ime.finish_choice();
             state.forward_unclaimed_keys();
             state.ime.method = None;
             state.deactivate_method();

@@ -953,7 +953,7 @@ fn disconnect_panel(x: &mut Exchange) {
     UnixStream::from(x.panel.conn.as_fd().try_clone_to_owned().unwrap())
         .shutdown(std::net::Shutdown::Both)
         .unwrap();
-    x.display.dispatch_clients(&mut x.state).unwrap();
+    x.state.dispatch_clients(&mut x.display).unwrap();
     x.state.check_input_method();
 }
 

@@ -347,6 +347,7 @@ impl Dispatch<Grab, ()> for NestedCompositor {
     }
 
     fn destroyed(state: &mut Self, _: WlClientId, object: &Grab, _: &()) {
+        state.ime.finish_choice();
         if state.ime.keys.grab.as_ref() == Some(object) {
             if state.ime.keys.unconfirmed_grab.as_ref() == Some(&object.id()) {
                 // 上一代的 release 会和新一代 activate 交错。保留新队列原截止时间，
@@ -395,6 +396,7 @@ impl Dispatch<KeyboardManager, ()> for NestedCompositor {
         init: &mut DataInit<'_, Self>,
     ) {
         if let manager::Request::CreateVirtualKeyboard { seat, id } = request {
+            state.ime.finish_choice();
             let valid_seat = state.ime.trusted(client) && state.seat.owns(&seat);
             init.init(
                 id,
@@ -445,6 +447,7 @@ impl Dispatch<VirtualKeyboard, Device> for NestedCompositor {
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
+        state.ime.finish_choice();
         if !data.valid_seat || !state.ime.trusted(client) {
             return;
         }
@@ -531,6 +534,7 @@ impl Dispatch<VirtualKeyboard, Device> for NestedCompositor {
     }
 
     fn destroyed(state: &mut Self, _: WlClientId, resource: &VirtualKeyboard, _: &Device) {
+        state.ime.finish_choice();
         state.balance_returned_keys(Some(&resource.id()));
     }
 }

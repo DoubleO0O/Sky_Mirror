@@ -461,7 +461,7 @@ fn drive(
         // 首图重试期间不能让另一个客户端的提交替换这次输入所等待的画面。
         if input.deadline.is_none() {
             accept_clients(listener, state.display_handle.clone())?;
-            display.dispatch_clients(state)?;
+            state.dispatch_clients(display)?;
             if let Some(desktop) = &mut state.desktop {
                 desktop.clients.reap();
             }

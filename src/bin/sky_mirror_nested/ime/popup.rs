@@ -205,6 +205,7 @@ impl Dispatch<Popup, ()> for NestedCompositor {
     }
 
     fn destroyed(state: &mut Self, _: WlClientId, object: &Popup, _: &()) {
+        state.ime.finish_choice();
         if state.ime.popup.as_ref().is_some_and(|p| p.role == *object) {
             state.ime.popup = None;
             state.needs_redraw = true;

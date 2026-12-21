@@ -33,6 +33,8 @@ MockRenderer、DummyRenderer、InputSimulator、source guard、回调计数、�
 
 当编辑器自本次启用起始终明确报告空文本和零偏移，且尚无实质编辑时，输入法单独发来的空串与零光标等于 text-input-v3 初始值。合成器只发本批 `done`，保留本代启动应答。上下文未知、无效或已有选区，发生删除、提交、隐藏光标、真实预编辑或取消时，仍须转发显式编辑。受控协议回归入口为 `exchange::activation::initial`。浏览器组合事件与最终文本需要分别复核。
 
+选词上屏后，部分输入法紧接着单独清空预编辑。对于已有非空预编辑、明确无选区的当前编辑器，若同次服务端分发内的两笔编辑相邻且均使用最新序号，合成器会把显式清空放进上屏批次，仍发送两次 `done`。遇到其它编辑、失焦或分发结束，已接受的正文只交给原资源。分开发送的请求仍可产生独立组合事件。可用 `exchange::activation::initial::choice` 复核双端协议和撤权边界。
+
 在已运行的 Linux 图形会话中执行 `cargo run --locked --features smithay-linux --bin sky_mirror_nested`。按 [RUN_NESTED.md](RUN_NESTED.md) 将测试客户端连接到启动时打印的专用 Wayland socket。关闭宿主窗口会尝试保存布局，宿主断连、事件分发和保存失败会向调用方报告非零退出状态。
 
 WSLg 和 Arch 虚拟机的受控验证覆盖了多个独立终端、窗口高亮和键盘实际接收者。分屏只显示前两格。新焦点可见时使用它，否则保留仍可见的旧目标，再按布局顺序回退。没有可见窗口时撤销键盘焦点。切换布局也会重新命中静止指针。可用 `cargo test --locked --features smithay-linux --bin sky_mirror_nested linux_nested::protocol_tests` 复核协议分发。截图与真实客户端收键仍需在图形会话里同时确认。
