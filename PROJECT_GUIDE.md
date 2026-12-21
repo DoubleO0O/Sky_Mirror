@@ -33,6 +33,8 @@ MockRenderer、DummyRenderer、InputSimulator、source guard、回调计数、�
 
 WSLg 和 Arch 虚拟机的受控验证覆盖了多个独立终端、窗口高亮和键盘实际接收者。分屏只显示前两格。新焦点可见时使用它，否则保留仍可见的旧目标，再按布局顺序回退。没有可见窗口时撤销键盘焦点。切换布局也会重新命中静止指针。可用 `cargo test --locked --features smithay-linux --bin sky_mirror_nested linux_nested::protocol_tests` 复核协议分发。截图与真实客户端收键仍需在图形会话里同时确认。
 
+同步布局时，`sync_layout_and_configure` 用同一份可见窗口矩形设置动画目标和客户端尺寸。窗口按 ID 匹配，隐藏窗口在输出变化时仍按完整内容区调整。用 `cargo test --locked --features smithay-session --bin sky_mirror_nested resize_configures_visible_and_hidden_toplevels` 可检查全屏、奇数宽分屏的两端配置与动画终点。该测试观察真实客户端协议，图像接收由夹具模拟，未测显示延迟。
+
 在按住鼠标期间，合成器保留原窗口的隐式抓取。顶层关闭、弹窗角色销毁或弹窗不再映射时，撤销相应抓取并按当前布局重新命中指针。普通松开、拖放结束及原窗口关闭各有独立的协议测试。可用 `cargo test --locked --features smithay-session --bin sky_mirror_nested protocol_tests::click_grab` 检查。这些受控测试使用真实客户端连接，顶层图像接受由测试模拟。
 
 该入口使用 Winit 宿主窗口、GLES 和独立的 Wayland 监听器。输入、连接与客户端请求可以唤醒事件循环。动画以 60 Hz 为目标，帧回调在成功提交后发送。下文的 R2、有限批次驱动和默认 main 的限制各自适用于对应入口。上述证据属于 controlled proof，未覆盖物理显卡、屏幕实际呈现时刻或长时间桌面可靠性。

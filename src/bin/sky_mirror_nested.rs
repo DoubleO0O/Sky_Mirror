@@ -809,24 +809,19 @@ mod linux_nested {
                     .and_then(|keyboard| keyboard.current_focus())
                     .and_then(|surface| self.surface_to_window.get(&surface.id()).copied())
             });
-            let placements = self
+            let mut placements = self
                 .core
                 .compositor
                 .layout_with_visible_focus(area, previous);
             let focused_win = self.core.compositor.focus.window;
-            let mut placed_sizes: Vec<(WindowId, (i32, i32))> =
-                Vec::with_capacity(placements.len());
-
-            for placement in placements {
-                let win_id = placement.window;
-                let rect = self.inset_rect(placement.rect);
+            // 布局结果由本次调用独占。动画和 configure 共用留白后的矩形，
+            // 不再另建一份窗口尺寸表，也不改变 Core 中的几何。
+            for placement in &mut placements {
+                placement.rect = self.inset_rect(placement.rect);
                 if self.config.animation.enabled {
-                    self.anim.set_layout_target(win_id, rect_to_anim(rect));
+                    self.anim
+                        .set_layout_target(placement.window, rect_to_anim(placement.rect));
                 }
-                placed_sizes.push((
-                    win_id,
-                    (rect.width.max(1) as i32, rect.height.max(1) as i32),
-                ));
             }
 
             for (&win_id, managed) in &mut self.windows {
@@ -834,10 +829,10 @@ mod linux_nested {
                     // 未映射的角色只响应初始化握手，不能跟着其它窗口接收布局和焦点。
                     continue;
                 }
-                let placement_size = placed_sizes
+                let placement_size = placements
                     .iter()
-                    .find(|(id, _)| *id == win_id)
-                    .map(|(_, size)| *size);
+                    .find(|p| p.window == win_id)
+                    .map(|p| (p.rect.width.max(1) as i32, p.rect.height.max(1) as i32));
                 let is_focused = self.host_focused && focused_win == Some(win_id);
 
                 let decision = if let Some(bounds) = resized_bounds {
@@ -5435,6 +5430,32 @@ mod linux_nested {
                     height: 700
                 }
             );
+
+            // 奇数宽分屏让两个窗口的尺寸不同，能抓到查错窗口、重复扣间距，
+            // 以及动画终点和客户端实际收到的 configure 不一致。
+            state.config.animation.enabled = true;
+            alt(&mut state, XKB_KEY_S);
+            state.resize_host((1001, 701).into());
+            for _ in 0..20 {
+                if !state.anim.is_animating() {
+                    break;
+                }
+                state.anim.tick(0.1);
+            }
+            assert!(!state.anim.is_animating());
+            let placements = state.current_placements();
+            assert_eq!(placements.len(), 2);
+            for (index, client) in [&mut first, &mut second].into_iter().enumerate() {
+                client.pump(&mut display, &mut state);
+                let (_, id, rect) = placements[index];
+                let expected = (500 + index as i32 - gap, 701 - gap);
+                assert_eq!(client.events.sizes.last(), Some(&expected));
+                assert_eq!((rect.width as i32, rect.height as i32), expected);
+                assert_eq!(
+                    state.anim.sample_window_rect(id, AnimRect::default()),
+                    rect_to_anim(rect)
+                );
+            }
         }
 
         #[test]
