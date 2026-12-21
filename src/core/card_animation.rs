@@ -8,6 +8,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::workspace::{SlotContent, Workspace};
+
 const DEFAULT_FLIP_DURATION_MS: u64 = 240;
 const MIN_FLIP_DURATION_MS: u64 = 60;
 const MAX_FLIP_DURATION_MS: u64 = 800;
@@ -650,6 +652,22 @@ impl CardAnimationEngine {
         );
     }
 
+    /// 仅保留入场窗口仍在原格活动、退场窗口仍属同一堆栈的翻卡。
+    /// 移动、取消映射或销毁后立即丢弃旧过渡，避免窗口移回时旧层再次出现。
+    /// 窗口自身的布局插值独立保留，堆栈仍由工作区管理。
+    pub(crate) fn retain_workspace_flips(&mut self, workspace: Option<&Workspace>) {
+        self.slot_animations.retain(|slot, flip| {
+            let Some(SlotContent::Stack(stack)) = workspace
+                .and_then(|ws| ws.slots.iter().find(|s| s.id == *slot))
+                .map(|s| &s.content)
+            else {
+                return false;
+            };
+            stack.active_window() == Some(flip.to_window)
+                && stack.windows.contains(&flip.from_window)
+        });
+    }
+
     /// 为窗口设置新的布局矩形，并以约 `200ms` 平滑过渡到该矩形。
     ///
     /// 首次设置某个窗口时，当前矩形就是该次传入的矩形；后续设置会从上次
@@ -993,6 +1011,40 @@ mod tests {
         assert!(transform.offset_y.is_finite());
         assert!(transform.scale.is_finite());
         assert!(transform.opacity.is_finite());
+    }
+
+    #[test]
+    fn missing_workspace_cancels_flips_without_resetting_layout_progress() {
+        use crate::core::workspace::{SlotContent, Stack, Workspace};
+
+        // 准备仍有效的翻卡和独立的窗口位移，先采样到中途，避免只比较初始状态。
+        let mut ws = Workspace::new(1);
+        ws.slots[0].content = SlotContent::Stack(Stack::new(10, 20));
+        let mut engine = CardAnimationEngine::new();
+        let goal = AnimRect {
+            x: 420.0,
+            ..TARGET_RECT
+        };
+        engine.set_layout_target(20, TARGET_RECT);
+        engine.set_layout_target(20, goal);
+        engine.trigger_card_flip(0, 10, 20, CardFlipDirection::Next, goal);
+        engine.tick(0.05);
+        let current = engine.sample_window_rect(20, goal);
+        assert!(TARGET_RECT.x < current.x && current.x < goal.x);
+        engine.retain_workspace_flips(Some(&ws));
+        assert_eq!(engine.frame_cards(0, 20, goal, true).as_slice().len(), 2);
+
+        // 工作区缺席时撤销过渡。即使恢复同一堆栈，旧退场层也不能复活。
+        engine.retain_workspace_flips(None);
+        engine.retain_workspace_flips(Some(&ws));
+        let cards = engine.frame_cards(0, 20, goal, true);
+        let [active] = cards.as_slice() else {
+            panic!("恢复工作区后仍画了撤销的翻卡");
+        };
+        assert_eq!(active.window_id, 20);
+        assert_rect_close(active.rect, current);
+        engine.tick(0.05);
+        assert!(engine.sample_window_rect(20, goal).x > current.x);
     }
 
     #[test]

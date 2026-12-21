@@ -796,6 +796,12 @@ mod linux_nested {
 
         /// 根据最新布局向所有受管窗口同步尺寸与 `Activated` 状态，并更新动画目标矩形。
         fn sync_layout_and_configure(&mut self) {
+            // 先按完整堆栈清除失效翻卡。全屏切焦只会暂时隐藏其它格，不能据此取消它们。
+            if self.anim.is_animating() {
+                self.anim
+                    .retain_workspace_flips(self.core.compositor.current_workspace());
+            }
+
             let size = self.core.compositor.current_output_size();
             // 只在输出尺寸变化时强制通知所有窗口。隐藏窗口先取输出内容区，
             // 重新可见时再由 placement 给出槽位的精确尺寸。
@@ -3963,6 +3969,7 @@ mod linux_nested {
         mod first_image;
 
         mod alt_shortcuts;
+        mod card_flip;
         mod click_grab;
 
         #[cfg(feature = "smithay-session")]

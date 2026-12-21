@@ -406,9 +406,26 @@ enum Request {
     ForeignSync,
 }
 
+/// 生成可与黑帧区分的单像素图像。池可立即销毁，缓冲区留给调用方控制提交和释放时机。
+fn green_pixel(client: &TestClient) -> std::io::Result<wl_buffer::WlBuffer> {
+    use smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
+
+    let mut file = std::fs::File::from(memfd_create(c"sky-checkpoint-pixel", MemfdFlags::CLOEXEC)?);
+    file.write_all(&[0, 255, 0, 255])?;
+    let qh = client.queue.handle();
+    let pool = client
+        .events
+        .shm
+        .as_ref()
+        .unwrap()
+        .create_pool(file.as_fd(), 4, &qh, ());
+    let green = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Xrgb8888, &qh, ());
+    pool.destroy();
+    Ok(green)
+}
+
 fn check_first_redraw(request: Request) -> Result<(), Box<dyn std::error::Error>> {
     use crate::direct::display_readable;
-    use smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
 
     Offscreen::test_with_software_egl(|| {
         // 真实连接、SHM 与软件 EGL；仅 KMS 接受与 Presented 由夹具明确推进。
@@ -493,17 +510,7 @@ fn check_first_redraw(request: Request) -> Result<(), Box<dyn std::error::Error>
                 assert!(display_readable(&display)?);
                 return gate.readback_allowed(&state, &clock, &display, candidate, &fence);
             }
-            let fd = memfd_create(c"sky-checkpoint-pixel", MemfdFlags::CLOEXEC)?;
-            let mut file = std::fs::File::from(fd);
-            file.write_all(&[0, 255, 0, 255])?;
-            let pool = client
-                .events
-                .shm
-                .as_ref()
-                .unwrap()
-                .create_pool(file.as_fd(), 4, &qh, ());
-            green = Some(pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Xrgb8888, &qh, ()));
-            pool.destroy();
+            green = Some(green_pixel(&client)?);
             root.attach(green.as_ref(), 0, 0);
             root.damage_buffer(0, 0, 1, 1);
             root.commit();
@@ -691,6 +698,98 @@ fn direct_paint_checks_focus_and_delivers_before_render() -> Result<(), Box<dyn 
             assert_eq!(client.events.frames.last(), Some(&checkpoint));
         }
         assert_eq!(client.events.frames, [1, 2]);
+        Ok(())
+    })
+}
+
+/// 以真实 SHM 颜色区分新活动卡与旧翻卡首帧。只覆盖软件 GLES 离屏绘制。
+#[test]
+fn replacing_a_flipping_stack_must_paint_its_new_active_window()
+-> Result<(), Box<dyn std::error::Error>> {
+    Offscreen::test_with_software_egl(|| {
+        let (mut display, mut state) = server();
+        state.config.animation.enabled = true;
+        let size = (800, 600).into();
+        let mut output = Offscreen::new(size)?;
+        let mut client = TestClient::connect(&mut display, &mut state);
+        let mut probe =
+            |state: &mut NestedCompositor| -> Result<[u8; 3], Box<dyn std::error::Error>> {
+                let frame = output.draw(|r, t| state.paint_scene(r, t, size))?;
+                let row = if frame.flip_y { 599 - 120 } else { 120 };
+                let i = row * frame.stride + 180 * 4;
+                Ok([frame.pixels[i], frame.pixels[i + 1], frame.pixels[i + 2]])
+            };
+        let move_to_first = |state: &mut NestedCompositor| {
+            state.handle_compositor_shortcut(XKB_KEY_SHIFT_L, KeyState::Pressed);
+            alt(state, XKB_KEY_1);
+            state.handle_compositor_shortcut(XKB_KEY_SHIFT_L, KeyState::Released);
+        };
+        alt(&mut state, XKB_KEY_F);
+
+        // 准备两张黑卡 A、B，分别映射到第一、二格，再把 B 压入第一格。
+        let mut roles = Vec::new();
+        for _ in 0..2 {
+            let (surface, xdg) = client.xdg_surface();
+            let role = xdg.get_toplevel(&client.queue.handle(), ());
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            let image = client.attach_shm(&surface, 8, 8);
+            client.pump(&mut display, &mut state);
+            assert_eq!(probe(&mut state)?, [0, 0, 0]);
+            roles.push((surface, xdg, role, image));
+        }
+        assert_eq!(state.core.compositor.focus.slot, 1);
+        move_to_first(&mut state);
+        let b = state.core.compositor.focus.window.unwrap();
+        assert_eq!(state.core.compositor.focus.slot, 0);
+
+        // C 以真 SHM 绿图映射到腾出的第二格。用同一读回点验证它确实已成功导入。
+        let (surface, xdg) = client.xdg_surface();
+        let qh = client.queue.handle();
+        let _role = xdg.get_toplevel(&qh, ());
+        surface.commit();
+        client.pump(&mut display, &mut state);
+        let green = green_pixel(&client)?;
+        surface.attach(Some(&green), 0, 0);
+        surface.commit();
+        client.pump(&mut display, &mut state);
+        assert_eq!(probe(&mut state)?, [0, 255, 0]);
+        let c = state.core.compositor.focus.window.unwrap();
+        assert_eq!(state.core.compositor.focus.slot, 1);
+        assert_ne!(b, c);
+
+        // 第一格开始 B→A。切到全屏第二格后第一格应隐藏，此时尚未发生第二次翻卡。
+        alt(&mut state, XKB_KEY_1);
+        assert_eq!(state.core.compositor.focus.window, Some(b));
+        alt(&mut state, XKB_KEY_J);
+        state.anim.tick(0.05);
+        let a = state.core.compositor.focus.window.unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert!(state.anim.is_animating());
+        assert_ne!(probe(&mut state)?, [0, 255, 0]);
+        alt(&mut state, XKB_KEY_2);
+        assert_eq!(state.core.compositor.focus.window, Some(c));
+        assert_eq!(probe(&mut state)?, [0, 255, 0]);
+
+        // C 成为第一格的活动卡。检查实际布局与收敛后的参考色，再判断首帧是否错画旧卡。
+        move_to_first(&mut state);
+        let placements = state.current_placements();
+        assert_eq!(placements.len(), 1);
+        assert_eq!((placements[0].0, placements[0].1), (0, c));
+        assert_eq!(state.core.compositor.focus.window, Some(c));
+        let first = probe(&mut state)?;
+        for _ in 0..3 {
+            state.anim.tick(0.1);
+        }
+        assert!(!state.anim.is_animating());
+        assert_eq!(probe(&mut state)?, [0, 255, 0]);
+        assert_eq!(
+            first,
+            [0, 255, 0],
+            "焦点已到 C，绘制仍沿用了 B→A 的两张旧卡"
+        );
+        // 角色、连接、匿名文件与 EGL 上下文由当前测试作用域释放。
         Ok(())
     })
 }
