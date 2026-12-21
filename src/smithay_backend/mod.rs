@@ -748,6 +748,46 @@ pub fn smithay_compile_probe() -> &'static str {
     "smithay-backend-probe"
 }
 
+/// 六组架构约束各自保留独立入口。每个入口只读取一次每份源码，
+/// 在同一份内容上核对本组全部禁用引用。无法完整检查时必须让测试失败。
+#[cfg(all(test, feature = "smithay-probe"))]
+fn assert_no_reverse_dependencies(forbidden: &[&str]) {
+    use std::{fs, path::Path};
+
+    fn check_directory(directory: &Path, forbidden: &[&str]) {
+        let entries = fs::read_dir(directory)
+            .unwrap_or_else(|err| panic!("不能读取源码目录 {}: {err}", directory.display()));
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|err| {
+                panic!("不能读取源码目录 {} 的条目: {err}", directory.display())
+            });
+            let path = entry.path();
+            let metadata = path
+                .metadata()
+                .unwrap_or_else(|err| panic!("不能读取源码路径 {} 的属性: {err}", path.display()));
+            if metadata.is_dir() {
+                check_directory(&path, forbidden);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                assert!(metadata.is_file(), "{} 不是普通源码文件", path.display());
+                let source = fs::read_to_string(&path)
+                    .unwrap_or_else(|err| panic!("不能读取 Rust 源码 {}: {err}", path.display()));
+                for &reference in forbidden {
+                    assert!(
+                        !source.contains(reference),
+                        "{} 不应引用 {reference}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for directory in ["src/core", "src/backend"] {
+        check_directory(&manifest.join(directory), forbidden);
+    }
+}
+
 #[cfg(all(test, feature = "smithay-probe"))]
 mod tests {
     use super::{SmithayBackendProbe, smithay_compile_probe};

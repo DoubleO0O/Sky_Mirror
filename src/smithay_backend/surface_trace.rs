@@ -337,8 +337,6 @@ fn snapshot_records(registry: &BackendSurfaceRegistry) -> Vec<BackendSurfaceReco
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
-
     use super::{
         BackendSurfaceMockAdapter, BackendSurfaceTrace, BackendSurfaceTraceRunner,
         BackendSurfaceTraceScenario,
@@ -705,11 +703,14 @@ mod tests {
     /// 验证 core 和 backend 不反向依赖 surface trace 类型。
     #[test]
     fn core_and_backend_do_not_depend_on_surface_trace() {
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-
-        for relative_dir in ["src/core", "src/backend"] {
-            assert_directory_has_no_trace_dependency(&manifest_dir.join(relative_dir));
-        }
+        super::super::assert_no_reverse_dependencies(&[
+            "smithay_backend::surface_trace",
+            "BackendSurfaceTrace",
+            "BackendSurfaceTraceReport",
+            "BackendSurfaceTraceRunner",
+            "BackendSurfaceMockAdapter",
+            "BackendSurfaceTraceScenario",
+        ]);
     }
 
     /// 读取测试模块之前的生产代码。
@@ -718,38 +719,5 @@ mod tests {
             .split("#[cfg(test)]")
             .next()
             .expect("生产代码片段应存在")
-    }
-
-    /// 递归检查 Rust 源文件中的 trace 反向依赖。
-    fn assert_directory_has_no_trace_dependency(directory: &Path) {
-        for entry in fs::read_dir(directory).expect("源码目录应可读取") {
-            let path = entry.expect("源码目录项应可读取").path();
-
-            if path.is_dir() {
-                assert_directory_has_no_trace_dependency(&path);
-                continue;
-            }
-
-            if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
-                continue;
-            }
-
-            let source = fs::read_to_string(&path).expect("Rust 源文件应可读取");
-            let forbidden_references = [
-                "smithay_backend::surface_trace",
-                "BackendSurfaceTrace",
-                "BackendSurfaceTraceReport",
-                "BackendSurfaceTraceRunner",
-                "BackendSurfaceMockAdapter",
-                "BackendSurfaceTraceScenario",
-            ];
-            assert!(
-                forbidden_references
-                    .iter()
-                    .all(|reference| !source.contains(reference)),
-                "{} 不应依赖 smithay_backend surface trace",
-                path.display()
-            );
-        }
     }
 }

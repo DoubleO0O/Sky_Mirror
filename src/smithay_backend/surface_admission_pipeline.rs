@@ -175,7 +175,7 @@ impl SurfaceAdmissionPipelineRunner {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
+    use std::fs;
 
     use super::{
         BackendSurfaceAdmissionPipelineReport, BackendSurfaceAdmissionPipelineStatus,
@@ -210,25 +210,6 @@ mod tests {
             .next()
             .expect("模块必须包含测试边界")
             .to_string()
-    }
-
-    /// 递归检查 Rust 源码树是否包含指定文本。
-    fn rust_tree_contains(path: &Path, needle: &str) -> bool {
-        fs::read_dir(path)
-            .expect("必须能读取源码目录")
-            .filter_map(Result::ok)
-            .any(|entry| {
-                let path = entry.path();
-                if path.is_dir() {
-                    rust_tree_contains(&path, needle)
-                } else if path.extension().and_then(|value| value.to_str()) == Some("rs") {
-                    fs::read_to_string(path)
-                        .map(|source| source.contains(needle))
-                        .unwrap_or(false)
-                } else {
-                    false
-                }
-            })
     }
 
     /// 验证空 trace 可以完整运行。
@@ -733,17 +714,11 @@ mod tests {
     /// 验证核心和通用后端源码没有反向依赖管线类型。
     #[test]
     fn core_and_backend_do_not_depend_on_pipeline_types() {
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-
-        for directory in ["src/core", "src/backend"] {
-            let path = manifest_dir.join(directory);
-            assert!(!rust_tree_contains(&path, "surface_admission_pipeline"));
-            assert!(!rust_tree_contains(
-                &path,
-                "BackendSurfaceAdmissionPipeline"
-            ));
-            assert!(!rust_tree_contains(&path, "SurfaceAdmissionPipelineRunner"));
-        }
+        super::super::assert_no_reverse_dependencies(&[
+            "surface_admission_pipeline",
+            "BackendSurfaceAdmissionPipeline",
+            "SurfaceAdmissionPipelineRunner",
+        ]);
     }
 
     /// 验证生产逻辑不使用 panic、unwrap 或 expect。
