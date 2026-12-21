@@ -1035,4 +1035,6 @@ fn ime_switching_windows_while_alt_is_grabbed_resets_the_new_clients_modifiers()
     assert_eq!(first.app.events.keyboard_mods.last(), Some(&(0, 0, 0, 0)));
 }
 
+#[cfg(feature = "smithay-session")]
+mod motion;
 mod returns;

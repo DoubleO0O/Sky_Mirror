@@ -76,16 +76,35 @@ impl NestedCompositor {
         true
     }
 
-    fn candidate_position(&self) -> Option<(Point<i32, Logical>, Rectangle<i32, Logical>)> {
+    fn candidate_position(
+        &self,
+        placements: &[(u8, WindowId, Rect)],
+        sampled: &mut Option<(u8, Vec<CardLayerTransform>)>,
+    ) -> Option<(Point<i32, Logical>, Rectangle<i32, Logical>)> {
         let popup = self.ime.popup.as_ref()?;
         if !self.ime.live() || !popup.role.is_alive() || !popup.surface.is_alive() {
             return None;
         }
         let id = self.surface_to_window.get(&self.ime.focus.as_ref()?.id())?;
-        let (_, _, rect) = self
-            .current_placements()
-            .into_iter()
-            .find(|(_, window, _)| window == id)?;
+        let &(slot, window, target) = placements.iter().find(|(_, window, _)| window == id)?;
+        // 翻卡时旧卡可能仍可见，绝不能使用旧卡的坐标。新卡透明的一帧只暂停
+        // 显示和命中，不改变 mapped；真正失焦仍由 hide 撤销缓冲区资格。
+        let rect = if self.config.animation.enabled && self.anim.is_animating() {
+            // 即使新卡透明，也把同一份采样交给绘制端绘制旧卡。只在本帧借用。
+            let (_, cards) = sampled.insert((slot, self.sampled_cards(slot, window, target)));
+            let card = cards
+                .iter()
+                .find(|card| card.window_id == window && card.opacity > 0.0)?;
+            let (x, y, size) = Self::card_geometry(card);
+            Rect {
+                x: x.round() as i32,
+                y: y.round() as i32,
+                width: size.w as u32,
+                height: size.h as u32,
+            }
+        } else {
+            target
+        };
         let view = self.windows.get(id)?.views.current?;
         let anchor = view.ime_anchor(rect, self.ime.cursor_rect());
         let size = with_renderer_surface_state(&popup.surface, |s| s.surface_size())
@@ -99,35 +118,66 @@ impl NestedCompositor {
             )
                 .into(),
         );
+        // 缩小输出后，旧位置可能整个落在输出外。此时不能把一个孤立候选框
+        // 夹到屏幕边缘。只隐藏本帧的位置，编辑器进入新输出后仍可复用缓冲区。
+        let editor = Rectangle::new(
+            (rect.x, rect.y).into(),
+            (rect.width as i32, rect.height as i32).into(),
+        );
+        editor.intersection(bounds)?;
         let origin = view::ime_origin(anchor, size, bounds);
         // 协议事件以候选 surface 为原点。下翻时局部 y 通常是负数。
         let local = Rectangle::new(anchor.loc - origin, anchor.size);
         Some((origin, local))
     }
 
-    /// 对比上次位置，避免候选 surface.commit 与 rectangle 通知形成反馈循环。
+    /// 光标、角色或布局请求可在两帧之间到达。提前更新命中并请求重绘。
     pub(in super::super) fn position_candidate(&mut self) {
-        if self.ime.popup.is_none() {
-            return;
+        if self.ime.popup.is_some() {
+            let placements = self.current_placements();
+            if self.update_candidate(&placements, &mut None) {
+                self.needs_redraw = true;
+            }
         }
-        let position = self.candidate_position();
+    }
+
+    /// 动画时钟独立于客户端提交。将已采样的槽位交还本帧，避免为定位而重复分配和插值。
+    pub(in super::super) fn refresh_candidate_frame(
+        &mut self,
+        placements: &[(u8, WindowId, Rect)],
+    ) -> Option<(u8, Vec<CardLayerTransform>)> {
+        let mut sampled = None;
+        // 输入法可以等首个 text_input_rectangle 才提交缓冲，不能用 mapped 限制几何通知。
+        if self.ime.popup.is_some() && self.ime.live() {
+            self.update_candidate(placements, &mut sampled);
+        }
+        sampled
+    }
+
+    /// 屏幕原点改变时重算静止指针。仅局部矩形变化才通知输入法，避免提交反馈循环。
+    fn update_candidate(
+        &mut self,
+        placements: &[(u8, WindowId, Rect)],
+        sampled: &mut Option<(u8, Vec<CardLayerTransform>)>,
+    ) -> bool {
+        let position = self.candidate_position(placements, sampled);
         let popup = self.ime.popup.as_mut().unwrap();
-        if popup.position != position {
-            popup.position = position;
-            if let Some((_, local)) = position {
-                popup.role.text_input_rectangle(
-                    local.loc.x,
-                    local.loc.y,
-                    local.size.w,
-                    local.size.h,
-                );
-            }
-            self.needs_redraw = true;
-            if popup.mapped {
-                // 光标可随编辑而移动，静止的指针不会再收到物理 motion。
-                self.sync_pointer_focus();
-            }
+        let before = popup.position;
+        if before == position {
+            return false;
         }
+        popup.position = position;
+        if let Some((_, local)) = position
+            && before.is_none_or(|(_, old)| old != local)
+        {
+            popup
+                .role
+                .text_input_rectangle(local.loc.x, local.loc.y, local.size.w, local.size.h);
+        }
+        if popup.mapped && before.map(|p| p.0) != position.map(|p| p.0) {
+            self.sync_pointer_focus();
+        }
+        true
     }
 
     /// 绘制和指针命中从同一份绝对位置读取，候选框不参与窗口分配或键盘焦点选择。

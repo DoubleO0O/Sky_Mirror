@@ -123,7 +123,8 @@ mod linux_nested {
         action::{Action, StackCycleDirection},
         backend_event::{BackendEvent, BackendEventTranslator},
         card_animation::{
-            AnimRect, CardAnimationEngine, CardFlipDirection, CardFlipStyle, compute_stack_dots,
+            AnimRect, CardAnimationEngine, CardFlipDirection, CardFlipStyle, CardLayerTransform,
+            compute_stack_dots,
         },
         command::CommandResult,
         config::{ConfigFileState, ConfigFileWatcher, RgbaColor, SkyMirrorConfig, ThemeConfig},
@@ -2088,6 +2089,33 @@ mod linux_nested {
             batch.presented(self.start_time.elapsed());
         }
 
+        /// 布局过渡与翻卡可以同时发生。候选框和纹理必须从同一动画时钟取样。
+        fn sampled_cards(&self, slot: u8, active: WindowId, rect: Rect) -> Vec<CardLayerTransform> {
+            let target = rect_to_anim(rect);
+            if self.config.animation.enabled {
+                let current = self.anim.sample_window_rect(active, target);
+                return self.anim.sample_slot_cards(slot, active, current);
+            }
+            vec![CardLayerTransform {
+                window_id: active,
+                rect: target,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                scale: 1.0,
+                opacity: 1.0,
+                z_order: 1,
+            }]
+        }
+
+        /// 保留纹理原点的小数部分。目标尺寸取整后也用于客户区和光标换算。
+        fn card_geometry(card: &CardLayerTransform) -> (f32, f32, Size<i32, Logical>) {
+            let w = (card.rect.width * card.scale).max(1.0);
+            let h = (card.rect.height * card.scale).max(1.0);
+            let x = card.rect.x + (card.rect.width - w) * 0.5 + card.offset_x;
+            let y = card.rect.y + (card.rect.height - h) * 0.5 + card.offset_y;
+            (x, y, Size::from((w.round() as i32, h.round() as i32)))
+        }
+
         /// 软件离屏测试只读取绘制结果，提交与翻页由各自的显示后端负责。
         #[cfg(all(test, feature = "smithay-session"))]
         fn paint_scene(
@@ -2118,6 +2146,7 @@ mod linux_nested {
             let summaries = self.core.slot_stack_summaries();
 
             {
+                let mut sampled = self.refresh_candidate_frame(&placements);
                 let menus = self.popup_elements(renderer);
                 #[cfg(feature = "smithay-session")]
                 let status = self.status_bar(&placements, &summaries);
@@ -2141,43 +2170,16 @@ mod linux_nested {
                 self.subsurfaces.begin();
                 let mut draw_cards = Vec::new();
                 for (slot, active_win, raw_rect) in &placements {
-                    let target_rect = if self.config.animation.enabled {
-                        self.anim
-                            .sample_window_rect(*active_win, rect_to_anim(*raw_rect))
-                    } else {
-                        rect_to_anim(*raw_rect)
+                    let cards = match sampled.take_if(|(sampled_slot, _)| sampled_slot == slot) {
+                        Some((_, cards)) => cards,
+                        None => self.sampled_cards(*slot, *active_win, *raw_rect),
                     };
-
-                    let cards = if self.config.animation.enabled {
-                        self.anim.sample_slot_cards(*slot, *active_win, target_rect)
-                    } else {
-                        vec![crate::core::card_animation::CardLayerTransform {
-                            window_id: *active_win,
-                            rect: target_rect,
-                            offset_x: 0.0,
-                            offset_y: 0.0,
-                            scale: 1.0,
-                            opacity: 1.0,
-                            z_order: 1,
-                        }]
-                    };
-
                     for card in cards {
                         if let Some(managed) = self.windows.get(&card.window_id) {
                             if let (Some(tex), Some(view)) =
                                 (managed.texture.clone(), managed.views.current)
                             {
-                                let scaled_w = (card.rect.width * card.scale).max(1.0);
-                                let scaled_h = (card.rect.height * card.scale).max(1.0);
-                                let draw_x = card.rect.x
-                                    + (card.rect.width - scaled_w) * 0.5
-                                    + card.offset_x;
-                                let draw_y = card.rect.y
-                                    + (card.rect.height - scaled_h) * 0.5
-                                    + card.offset_y;
-
-                                let dst =
-                                    Size::from((scaled_w.round() as i32, scaled_h.round() as i32));
+                                let (draw_x, draw_y, dst) = Self::card_geometry(&card);
                                 let elem = TextureRenderElement::from_static_texture(
                                     Id::new(),
                                     renderer.context_id(),
