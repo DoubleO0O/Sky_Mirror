@@ -160,7 +160,7 @@ struct Exchange {
     state: NestedCompositor,
     panel: TestClient,
     method: ZwpInputMethodV2,
-    grab: ZwpInputMethodKeyboardGrabV2,
+    grab: Option<ZwpInputMethodKeyboardGrabV2>,
 }
 
 struct Editor {
@@ -172,6 +172,11 @@ struct Editor {
 
 impl Exchange {
     fn new() -> Self {
+        Self::connect(true)
+    }
+
+    /// 服务可以在收到 activate/done 后才申请抓取，强制预抓取会掩盖首键竞态。
+    fn connect(early_grab: bool) -> Self {
         let (mut display, mut state) = server();
         let mut panel = service(&mut display, &mut state);
         let qh = panel.queue.handle();
@@ -183,7 +188,7 @@ impl Exchange {
             .expect("未公布专线输入法");
         let manager: ZwpInputMethodManagerV2 = registry.bind(*name, 1, &qh, ());
         let method = manager.get_input_method(panel.events.seat.as_ref().unwrap(), &qh, ());
-        let grab = method.grab_keyboard(&qh, ());
+        let grab = early_grab.then(|| method.grab_keyboard(&qh, ()));
         panel.pump(&mut display, &mut state);
         Self {
             display,
@@ -302,6 +307,8 @@ fn relay(vk: &ZwpVirtualKeyboardV1) {
     vk.key(78, 45, 0);
 }
 
+mod activation;
+
 #[test]
 fn ime_preedit_and_commit_are_atomic_and_use_the_editors_serial() {
     let mut x = Exchange::new();
@@ -360,7 +367,7 @@ fn ime_grab_and_virtual_keyboard_are_scoped_to_the_active_editor() {
     assert_eq!(x.panel_events().grab.len(), 2, "虚拟回送重新进入抓取");
 
     // 释放抓取但不关闭服务。已经绑定的虚拟设备也必须失去输入权。
-    x.grab.release();
+    x.grab.take().unwrap().release();
     x.pump(&mut app);
     app.app.events.key_edges.clear();
     relay(&vk);
@@ -741,7 +748,7 @@ fn revoke_with_outstanding_up(how: Revoke, up_already_grabbed: bool) {
                 .set_content_type(ContentHint::HiddenText, ContentPurpose::Normal);
             editor.input.commit();
         }
-        Revoke::Ungrab => x.grab.release(),
+        Revoke::Ungrab => x.grab.take().unwrap().release(),
         Revoke::Help => {
             x.state.modifiers.update(XKB_KEY_ALT_L, KeyState::Pressed);
             assert!(

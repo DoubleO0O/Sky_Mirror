@@ -29,6 +29,26 @@ mod keys;
 mod popup;
 mod text;
 
+/// 显式启动的专线服务可选择自己的首次交互约定。协议没有统一的就绪回执，
+/// 不靠进程名、注册表绑定或应用身份猜测，默认按当前已有抓取立即路由。
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum StartPolicy {
+    #[default]
+    Direct,
+    Grab,
+    Preedit,
+}
+
+impl StartPolicy {
+    fn configured(value: Option<&str>) -> Self {
+        match value {
+            Some("grab") => Self::Grab,
+            Some("preedit") => Self::Preedit,
+            _ => Self::Direct,
+        }
+    }
+}
+
 /// 私有连接和子进程只有一个 owner。即使服务意外派生进程，关闭服务器端
 /// 也会切断该连接的所有副本，不把释放协议权限的责任推给外部程序。
 struct Channel {
@@ -51,6 +71,7 @@ impl Drop for Channel {
 /// 输入法抓取对象和虚拟键盘的存在也不代表当前有权接收按键。
 #[derive(Default)]
 pub(super) struct InputMethod {
+    pub(super) start_policy: StartPolicy,
     channel: Option<Channel>,
     focus: Option<WlSurface>,
     texts: HashMap<ObjectId, text::Editor>,
@@ -92,6 +113,8 @@ impl NestedCompositor {
         let result = ImeLauncher::from_env().and_then(|configured| {
             if let Some((launcher, stream)) = configured {
                 self.attach_input_method(stream)?;
+                self.ime.start_policy =
+                    StartPolicy::configured(std::env::var("SKY_MIRROR_IME_START").ok().as_deref());
                 self.ime
                     .channel
                     .as_mut()
@@ -152,6 +175,8 @@ impl NestedCompositor {
                 .is_some_and(|p| !matches!(p.try_wait(), Ok(None)))
         {
             self.stop_input_method();
+        } else {
+            self.expire_activation(Instant::now());
         }
     }
 
@@ -159,6 +184,7 @@ impl NestedCompositor {
         if self.ime.channel.is_none() {
             return;
         }
+        self.forward_unclaimed_keys();
         self.balance_ime_keys();
         self.sync_text_focus(None);
         let mut previous = std::mem::take(&mut self.ime);
@@ -307,13 +333,18 @@ impl Dispatch<Method, ()> for NestedCompositor {
             } => {
                 state.ime.edits.delete = Some((before_length, after_length));
             }
-            im::Request::Commit { serial } => state.ime.commit_edits(serial),
+            im::Request::Commit { serial } => {
+                if state.ime.commit_edits(serial) {
+                    state.preedit_committed();
+                }
+            }
             _ => {}
         }
     }
 
     fn destroyed(state: &mut Self, _: WlClientId, method: &Method, _: &()) {
         if state.ime.method.as_ref() == Some(method) {
+            state.forward_unclaimed_keys();
             state.ime.method = None;
             state.deactivate_method();
             state.ime.keys.detach();

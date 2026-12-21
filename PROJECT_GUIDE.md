@@ -29,6 +29,8 @@ MockRenderer、DummyRenderer、InputSimulator、source guard、回调计数、�
 
 ### 交互式 Nested 入口
 
+可选原生输入法的启动约定见 [RUN_NESTED.md](RUN_NESTED.md)。专用连接持有输入法与虚拟键盘权限。普通程序只能为当前文本焦点提交编辑状态。键盘路由、预编辑、候选窗和回送按键由 Linux 入口管理，Core 不保存协议资源。执行 `cargo test --locked --features smithay-session --bin sky_mirror_nested protocol_tests::ime` 可复核同代响应、失焦、按放配对、点击顺序和敏感字段撤权。该组属于 controlled proof，不能代替外部引擎、真实应用、VT 或设备突发输入的验收。
+
 在已运行的 Linux 图形会话中执行 `cargo run --locked --features smithay-linux --bin sky_mirror_nested`。按 [RUN_NESTED.md](RUN_NESTED.md) 将测试客户端连接到启动时打印的专用 Wayland socket。关闭宿主窗口会尝试保存布局，宿主断连、事件分发和保存失败会向调用方报告非零退出状态。
 
 WSLg 和 Arch 虚拟机的受控验证覆盖了多个独立终端、窗口高亮和键盘实际接收者。分屏只显示前两格。新焦点可见时使用它，否则保留仍可见的旧目标，再按布局顺序回退。没有可见窗口时撤销键盘焦点。切换布局也会重新命中静止指针。可用 `cargo test --locked --features smithay-linux --bin sky_mirror_nested linux_nested::protocol_tests` 复核协议分发。截图与真实客户端收键仍需在图形会话里同时确认。

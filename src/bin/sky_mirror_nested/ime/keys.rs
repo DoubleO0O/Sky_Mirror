@@ -20,11 +20,17 @@ use smithay::{
 /// 输入法可能只消费、不回送。对仍需配对的释放优先保留一条历史。
 const RETURN_HISTORY_LIMIT: usize = 4096;
 
+mod activation;
+
 /// 这条通路只接收当前代次由专线退回的物理按键。窗口切换时丢弃待退回的
 /// 旧边沿。IME 已消费字符时也可能只退回释放，不能发给应用孤立的 key-up。
 #[derive(Default)]
 pub(super) struct Routing {
+    activation: Option<activation::Activation>,
     grab: Option<Grab>,
+    // preedit 模式中，旧对象的存活不能证明服务已切到新编辑器。
+    // 等待上限只限制暂存键，不能在到期时顺带把旧对象升级成新抓取。
+    unconfirmed_grab: Option<ObjectId>,
     pressed: HashSet<u32>,
     revoked: HashSet<u32>,
     pending: VecDeque<(u32, u32, u32)>,
@@ -38,6 +44,14 @@ pub(super) struct Routing {
 
 impl Routing {
     pub(super) fn revoke(&mut self) {
+        self.cancel_activation();
+        self.clear_grab_state();
+    }
+
+    /// 只结清抓取本身持有的物理按下和回送凭据。另一代尚未交付的输入
+    /// 由激活事务持有，旧对象的延迟销毁不得一并撤销该事务。
+    fn clear_grab_state(&mut self) {
+        self.unconfirmed_grab = None;
         self.revoked.extend(self.pressed.drain());
         self.pending.clear();
         self.pending_modifiers.clear();
@@ -62,11 +76,17 @@ impl Routing {
         self.grab = None;
     }
 
+    fn active_grab(&self) -> Option<&Grab> {
+        self.grab
+            .as_ref()
+            .filter(|g| g.is_alive() && self.unconfirmed_grab.is_none())
+    }
+
     fn modifiers(&mut self, mods: SerializedMods, serial: Serial) {
         if self.modifiers == Some(mods) {
             return;
         }
-        if let Some(grab) = &self.grab {
+        if let Some(grab) = self.active_grab() {
             grab.modifiers(
                 serial.into(),
                 mods.depressed,
@@ -158,7 +178,12 @@ impl InputMethod {
         if !self.live() {
             return false;
         }
-        let Some(grab) = self.keys.grab.as_ref().filter(|g| g.is_alive()) else {
+        let Some(grab) = self
+            .keys
+            .grab
+            .as_ref()
+            .filter(|g| g.is_alive() && self.keys.unconfirmed_grab.is_none())
+        else {
             return false;
         };
         match edge {
@@ -268,7 +293,7 @@ impl NestedCompositor {
     /// 两种顺序都要在首键之前同步 Seat 的物理修饰状态。
     pub(super) fn sync_ime_modifiers(&mut self) {
         if self.ime.live()
-            && self.ime.keys.grab.as_ref().is_some_and(Resource::is_alive)
+            && self.ime.keys.active_grab().is_some()
             && let Some(keyboard) = self.seat.get_keyboard()
         {
             self.ime.keys.modifiers(
@@ -301,8 +326,11 @@ impl NestedCompositor {
             grab.post_error(0u32, "cannot supply keymap");
             return;
         }
+        self.expire_activation(Instant::now());
+        self.ime.keys.unconfirmed_grab = None;
         self.ime.keys.grab = Some(grab);
         self.sync_ime_modifiers();
+        self.deliver_activation();
     }
 }
 
@@ -320,6 +348,14 @@ impl Dispatch<Grab, ()> for NestedCompositor {
 
     fn destroyed(state: &mut Self, _: WlClientId, object: &Grab, _: &()) {
         if state.ime.keys.grab.as_ref() == Some(object) {
+            if state.ime.keys.unconfirmed_grab.as_ref() == Some(&object.id()) {
+                // 上一代的 release 会和新一代 activate 交错。保留新队列原截止时间，
+                // 等新对象或同代响应，不能提前回退到应用。
+                state.ime.keys.clear_grab_state();
+                state.ime.keys.grab = None;
+                return;
+            }
+            state.forward_unclaimed_keys();
             state.balance_ime_keys();
             state.ime.keys.detach();
         }
@@ -421,7 +457,7 @@ impl Dispatch<VirtualKeyboard, Device> for NestedCompositor {
         }
         if matches!(request, vk::Request::Destroy)
             || !state.ime.live()
-            || !state.ime.keys.grab.as_ref().is_some_and(Resource::is_alive)
+            || state.ime.keys.active_grab().is_none()
         {
             return;
         }

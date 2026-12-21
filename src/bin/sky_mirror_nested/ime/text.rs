@@ -28,10 +28,12 @@ impl Editor {
         self.pending = Change::default();
         self.current = Change::default();
     }
+}
 
+impl Change {
     fn sensitive(&self) -> bool {
-        self.current.invalid_content
-            || self.current.content.is_some_and(|(hint, purpose)| {
+        self.invalid_content
+            || self.content.is_some_and(|(hint, purpose)| {
                 hint.intersects(ti::ContentHint::HiddenText | ti::ContentHint::SensitiveData)
                     || matches!(
                         purpose,
@@ -65,17 +67,21 @@ impl InputMethod {
         }
     }
 
-    pub(super) fn commit_edits(&mut self, serial: u32) {
+    /// 只有本代已交付的预编辑状态才能作为显式 preedit 模式的响应。
+    pub(super) fn commit_edits(&mut self, serial: u32) -> bool {
         let edits = std::mem::take(&mut self.edits);
-        let Some(first) = self.activation else { return };
+        let Some(first) = self.activation else {
+            return false;
+        };
         // 同一激活期内可能已有光标更新在途，按 v2 继续交付。跨入下一代或
         // 超前的 serial 不属于当前编辑器，绝不能写入；差值也适用于 u32 回绕。
         if serial.wrapping_sub(first) > self.serial.wrapping_sub(first) {
-            return;
+            return false;
         }
         let Some(editor) = self.active.as_ref().and_then(|id| self.texts.get(id)) else {
-            return;
+            return false;
         };
+        let preedit = edits.preedit.is_some();
         let target = &editor.object;
         if let Some((before, after)) = edits.delete {
             target.delete_surrounding_text(before, after);
@@ -87,6 +93,7 @@ impl InputMethod {
             target.preedit_string(Some(value), start, end);
         }
         target.done(editor.serial);
+        preedit
     }
 }
 
@@ -127,7 +134,7 @@ impl NestedCompositor {
         let Some(method) = &self.ime.method else {
             return;
         };
-        if editor.sensitive() {
+        if editor.current.sensitive() {
             // 敏感属性即使在同一提交的 surrounding 之后到达，也不能泄露文本。
             editor.current.surrounding = None;
             self.deactivate_method();
@@ -154,6 +161,7 @@ impl NestedCompositor {
         }
         self.ime.done();
         if activate {
+            self.ime.keys.begin_activation(self.ime.start_policy);
             self.sync_ime_modifiers();
         }
         self.position_candidate();
@@ -166,6 +174,16 @@ impl NestedCompositor {
             return;
         }
         let enable = self.ime.texts[&id].pending.enabled;
+        // 同一焦点主动结束旧一轮编辑，普通输入还属于原应用。
+        // 失焦、隐藏及席位撤销不走这个入口，绝不能转投别的窗口。
+        // 同一表面也可能已经切到密码框。先检查整批属性，不能把上个字段
+        // 的未交付文本转投新字段。随后 deactivate 会吸收尚未配对的释放。
+        if enable.is_some()
+            && self.ime.active.as_ref() == Some(&id)
+            && !self.ime.texts[&id].pending.sensitive()
+        {
+            self.forward_unclaimed_keys();
+        }
         if enable == Some(false) {
             self.end_editing();
             self.ime.texts.get_mut(&id).unwrap().reset();
@@ -193,7 +211,7 @@ impl NestedCompositor {
             current.cursor = pending.cursor;
         }
         current.cause = pending.cause;
-        if editor.sensitive() {
+        if editor.current.sensitive() {
             editor.current.surrounding = None;
         }
         self.update_method(false);
@@ -316,6 +334,8 @@ impl Dispatch<Text, ()> for NestedCompositor {
 
     fn destroyed(state: &mut Self, _: WlClientId, object: &Text, _: &()) {
         if state.ime.active.as_ref() == Some(&object.id()) {
+            // 文本对象可能比 wl_keyboard 更早退出。只允许回退给仍存活的原焦点。
+            state.forward_unclaimed_keys();
             state.end_editing();
         }
         state.ime.texts.remove(&object.id());

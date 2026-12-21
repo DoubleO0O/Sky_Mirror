@@ -76,7 +76,7 @@ mod linux_nested {
         },
         input::{
             Seat, SeatHandler, SeatState,
-            keyboard::{FilterResult, XkbConfig},
+            keyboard::XkbConfig,
             pointer::{AxisFrame, ButtonEvent, ClickGrab, MotionEvent},
         },
         output::{Mode, Output, PhysicalProperties, Subpixel},
@@ -118,6 +118,9 @@ mod linux_nested {
             shm::{ShmHandler, ShmState},
         },
     };
+
+    #[cfg(any(test, feature = "smithay-session"))]
+    use smithay::input::keyboard::FilterResult;
 
     use crate::core::{
         action::{Action, StackCycleDirection},
@@ -1621,11 +1624,17 @@ mod linux_nested {
         }
 
         /// 只接收未被面板或分隔条消费的按钮。释放必须与送入 seat 的按下配对。
-        fn forward_pointer_button(&mut self, event: ButtonEvent) {
+        fn forward_pointer_button(&mut self, mut event: ButtonEvent) {
             let Some(pointer) = self.seat.get_pointer() else {
                 return;
             };
             if event.state == ButtonState::Pressed {
+                // 同一表面的点击也可能切换编辑框。先给原键盘焦点结算未交付的键，
+                // 再分配实际按钮序号，避免补发键覆盖菜单抓取凭据。跨窗时已经撤权。
+                if self.ime.has_held_keys() {
+                    self.forward_unclaimed_keys();
+                    event.serial = SERIAL_COUNTER.next_serial();
+                }
                 self.forwarded_buttons.insert(event.button);
                 self.remember_press(event.serial, pointer.current_focus());
             } else if !self.forwarded_buttons.remove(&event.button) {
@@ -1657,18 +1666,38 @@ mod linux_nested {
             time: u32,
         ) {
             if let Some(keyboard) = self.seat.get_keyboard() {
-                let serial = SERIAL_COUNTER.next_serial();
-                keyboard.input::<(), _>(self, keycode, state, serial, time, |this, mods, _| {
-                    if this.finish_revoked_key(keycode, state, serial, mods)
-                        || this.ime.route_key(keycode, state, time, serial, mods)
+                // Smithay 的分段接口只更新一次物理键态。仅显式交接时解析文本键，
+                // 不在 Seat 回调中重入键盘或重放 XKB 输入。
+                let ((mods, text), changed) =
+                    keyboard.input_intercept(self, keycode, state, |this, mods, sym| {
+                        (
+                            *mods,
+                            this.ime.awaiting_keyboard().then(|| sym.modified_sym()),
+                        )
+                    });
+                if let Some(sym) = text {
+                    if !changed
+                        && !keyboard.is_grabbed()
+                        && self.ime.hold_first_key(keycode, state, time, mods, sym)
                     {
-                        return FilterResult::Intercept(());
+                        return;
                     }
-                    if state == KeyState::Pressed {
-                        this.remember_press(serial, keyboard.current_focus());
+                    // 当前边沿不属于暂存序列，先按旧状态交付更早的文本。
+                    // 空队列上的旧按键释放不终止下一次交接。
+                    if self.ime.has_held_keys() {
+                        self.finish_activation(true);
                     }
-                    FilterResult::Forward
-                });
+                }
+                let serial = SERIAL_COUNTER.next_serial();
+                if self.finish_revoked_key(keycode, state, serial, &mods)
+                    || self.ime.route_key(keycode, state, time, serial, &mods)
+                {
+                    return;
+                }
+                if state == KeyState::Pressed {
+                    self.remember_press(serial, keyboard.current_focus());
+                }
+                keyboard.input_forward(self, keycode, state, serial, time, changed);
             }
         }
 
@@ -3044,7 +3073,7 @@ mod linux_nested {
                     return Duration::ZERO;
                 }
             }
-            timeout
+            state.ime.limit_activation_wait(timeout)
         }
 
         /// 只有显示后端接受帧后才清除重绘请求。导入新图可能在 prepare 之后开始动画，
@@ -3246,9 +3275,10 @@ mod linux_nested {
 
         // 先解除 poll 注册并停止接受连接，再落盘和回收启动中的子进程。
         state.stop_input_method();
+        let flush = state.flush_client_events();
         drop(handle);
         drop(events);
-        state.finish_session(&session_path, outcome.and(restored))?;
+        state.finish_session(&session_path, outcome.and(flush).and(restored))?;
         println!("[Sky Mirror] 已优雅退出。");
         Ok(())
     }
