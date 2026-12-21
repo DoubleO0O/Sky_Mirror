@@ -3213,7 +3213,8 @@ mod linux_nested {
         let (listening_socket, socket_name) = bind_wayland_socket()?;
         let mut state =
             NestedCompositor::new(display_handle, config, socket_name.clone(), initial_size)?;
-        state.start_input_method();
+        // Nested 不继承独立登录的预设，避免在同一用户下启动第二个输入法。
+        state.start_input_method(None);
         let restored = state.load_session_from_path(&session_path);
 
         // 把 Winit 和客户端的可读事件交给同一个 poll，不再让新输入等下一次固定休眠。

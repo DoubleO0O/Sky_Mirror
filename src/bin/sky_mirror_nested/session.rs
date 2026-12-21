@@ -108,6 +108,19 @@ fn session_path() -> PathBuf {
     default_session_path().with_file_name("session-kms.json")
 }
 
+/// 布局可从 USERPROFILE 或相对路径恢复。可信输入法只认本次登录的绝对 XDG/HOME。
+fn login_directory<'a>(
+    layout: &'a Path,
+    xdg: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<&'a Path> {
+    let source = xdg.filter(|value| !value.is_empty()).or(home)?;
+    if !Path::new(source).is_absolute() {
+        return None;
+    }
+    layout.parent()
+}
+
 /// 未确认过一次实际呈现的登录不具备可保存的桌面状态。
 fn finish_display(presented: bool) -> Result<()> {
     if presented {
@@ -554,8 +567,12 @@ pub(super) fn run() -> Result<()> {
     clock.sync_direct_mode(&state, backend.refresh_millihz());
     state.desktop = Some(desktop::Desktop::on_display(&state.display_handle));
     state.pointer_location = (f64::from(size.w) * 0.5, f64::from(size.h) * 0.5).into();
-    state.start_input_method();
     let path = session_path();
+    state.start_input_method(login_directory(
+        &path,
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    ));
     let restored = state.load_session_from_path(&path);
     eprintln!("[Sky Mirror] 独立会话已初始化，Alt+Shift+Esc 退出");
     let outcome = drive(
@@ -653,6 +670,25 @@ mod tests {
             .unwrap();
         assert!(matches!(reset.as_slice(), [DirectEvent::Pause]));
         assert!(gate.ready(Vec::new(), now).unwrap().is_empty());
+    }
+
+    #[test]
+    fn login_profile_rejects_legacy_or_relative_layout_roots() {
+        // 布局文件仍按旧规则兼容 USERPROFILE。仅布局兼容路径不能启用输入法。
+        let empty = OsStr::new("");
+        let home = OsStr::new("/home/test");
+        for (xdg, user) in [
+            (None, None),
+            (Some(empty), Some(empty)),
+            (Some(OsStr::new("relative")), Some(home)),
+        ] {
+            let layout = default_session_path_from_env(xdg, user, Some(home));
+            assert!(login_directory(&layout, xdg, user).is_none());
+        }
+        for (xdg, user) in [(None, Some(home)), (Some(home), None)] {
+            let layout = default_session_path_from_env(xdg, user, None);
+            assert_eq!(login_directory(&layout, xdg, user), layout.parent());
+        }
     }
 
     #[test]

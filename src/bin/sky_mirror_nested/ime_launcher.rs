@@ -2,9 +2,10 @@
 //! 可信能力是专用连接。服务端点交给主循环后，只有主循环可以登记或断开对应的
 //! Wayland Client，撤销授权及清理协议对象。子进程身份不用于判定协议权限。
 //!
-//! 如需参数，配置受信任的绝对路径包装程序，由它直接 exec 前台服务，
-//! 不得将专用 fd 转交给其他应用。这里只控制直接子进程，不追杀进程组。
+//! 独立登录可选择固定前台程序。自定义参数仍需受信任的绝对路径包装程序，
+//! 由它直接 exec 前台服务，不得将专用 fd 转交给其他应用。只回收直接子进程。
 
+use super::ime::StartPolicy;
 use smithay::reexports::rustix::{
     io::{Errno, FdFlags, fcntl_dupfd_cloexec, fcntl_setfd},
     process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal},
@@ -27,6 +28,11 @@ const CONFIG: &str = "SKY_MIRROR_INPUT_METHOD";
 const GRACE: Duration = Duration::from_millis(100);
 const BUDGET: Duration = Duration::from_millis(350);
 
+#[cfg(feature = "smithay-session")]
+mod profile;
+#[cfg(all(test, feature = "smithay-session"))]
+mod profile_tests;
+
 /// 唯一持有直接子进程的 owner。只有转入超时回收时才移交 Child。
 pub(super) struct ImeLauncher {
     child: Option<Child>,
@@ -34,13 +40,33 @@ pub(super) struct ImeLauncher {
 }
 
 impl ImeLauncher {
-    /// 默认关闭。只读合成器自身的显式配置，返回供主循环单独登记的服务端点。
-    pub(super) fn from_env() -> io::Result<Option<(Self, UnixStream)>> {
-        Self::configured(env::var_os(CONFIG))
+    /// 仅独立会话传入配置目录。已有环境路径优先，配置失败不会再尝试另一个服务。
+    pub(super) fn start(
+        directory: Option<&Path>,
+    ) -> io::Result<Option<(Self, UnixStream, StartPolicy)>> {
+        Self::configured(env::var_os(CONFIG), directory)
     }
 
-    fn configured(value: Option<OsString>) -> io::Result<Option<(Self, UnixStream)>> {
+    fn configured(
+        value: Option<OsString>,
+        directory: Option<&Path>,
+    ) -> io::Result<Option<(Self, UnixStream, StartPolicy)>> {
+        let Some((command, policy)) = Self::command(value, directory)? else {
+            return Ok(None);
+        };
+        let (owner, stream) = Self::launch(command)?;
+        Ok(Some((owner, stream, policy)))
+    }
+
+    fn command(
+        value: Option<OsString>,
+        _directory: Option<&Path>,
+    ) -> io::Result<Option<(Command, StartPolicy)>> {
         let Some(program) = value else {
+            #[cfg(feature = "smithay-session")]
+            if let Some(directory) = _directory {
+                return profile::select(directory);
+            }
             return Ok(None);
         };
         if !Path::new(&program).is_absolute() {
@@ -50,7 +76,7 @@ impl ImeLauncher {
             ));
         }
         // 保留整个原生路径，不使用 shell、PATH 搜索、空白分词或变量展开。
-        Self::launch(Command::new(program)).map(Some)
+        Ok(Some((Command::new(program), StartPolicy::Direct)))
     }
 
     fn launch(mut command: Command) -> io::Result<(Self, UnixStream)> {
@@ -193,14 +219,14 @@ mod tests {
     #[test]
     fn unset_is_disabled_and_the_entire_value_is_one_absolute_path() {
         // 缺省不启动。拒绝 PATH、空白命令和相对路径，不能擅自拆分参数。
-        assert!(ImeLauncher::configured(None).unwrap().is_none());
+        assert!(ImeLauncher::configured(None, None).unwrap().is_none());
         for value in ["", "ibus", "./panel", " env panel", "~/panel"] {
-            let result = ImeLauncher::configured(Some(value.into()));
+            let result = ImeLauncher::configured(Some(value.into()), None);
             assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidInput);
         }
         // 路径含空格必须整体查找。若退化为 shell 或空白分词，这里会执行 true。
         for path in ["/usr/bin/true ignored", "/usr/bin/true; true", "/dev/null"] {
-            assert!(ImeLauncher::configured(Some(path.into())).is_err());
+            assert!(ImeLauncher::configured(Some(path.into()), None).is_err());
         }
     }
 
@@ -261,9 +287,10 @@ mod tests {
     #[test]
     fn spontaneous_exit_is_reported_and_shutdown_is_idempotent() {
         // 让直接子进程自行非零退出。回收之后保留原状态，不再对原 PID 发信号。
-        let (mut owner, mut server) = ImeLauncher::configured(Some("/usr/bin/false".into()))
-            .unwrap()
-            .unwrap();
+        let (mut owner, mut server, _) =
+            ImeLauncher::configured(Some("/usr/bin/false".into()), None)
+                .unwrap()
+                .unwrap();
         server.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
         assert_eq!(server.read(&mut [0]).unwrap(), 0);
         let status = wait_until(owner.child.as_mut().unwrap(), Instant::now() + TEST_TIMEOUT)

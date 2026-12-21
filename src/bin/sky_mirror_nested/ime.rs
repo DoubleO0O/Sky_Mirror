@@ -40,13 +40,28 @@ pub(super) enum StartPolicy {
 }
 
 impl StartPolicy {
-    fn configured(value: Option<&str>) -> Self {
+    fn configured(self, value: Option<&str>) -> Self {
         match value {
             Some("grab") => Self::Grab,
             Some("preedit") => Self::Preedit,
-            _ => Self::Direct,
+            Some("direct") => Self::Direct,
+            _ => self,
         }
     }
+}
+
+#[test]
+fn login_policy_only_changes_on_a_recognized_override() {
+    use StartPolicy::*;
+    // 旧的显式程序缺省为直通。拼错覆盖值不能取消登录预设的首键保护。
+    for value in [None, Some(""), Some("misspelled")] {
+        for default in [Direct, Grab, Preedit] {
+            assert!(default.configured(value) == default);
+        }
+    }
+    assert!(Grab.configured(Some("direct")) == Direct);
+    assert!(Preedit.configured(Some("grab")) == Grab);
+    assert!(Direct.configured(Some("preedit")) == Preedit);
 }
 
 /// 私有连接和子进程只有一个 owner。即使服务意外派生进程，关闭服务器端
@@ -119,12 +134,12 @@ impl NestedCompositor {
     }
 
     /// 仅显式配置才启动服务。启动失败保留原键盘路径及桌面退出能力。
-    pub(super) fn start_input_method(&mut self) {
-        let result = ImeLauncher::from_env().and_then(|configured| {
-            if let Some((launcher, stream)) = configured {
+    pub(super) fn start_input_method(&mut self, session_directory: Option<&std::path::Path>) {
+        let result = ImeLauncher::start(session_directory).and_then(|configured| {
+            if let Some((launcher, stream, policy)) = configured {
                 self.attach_input_method(stream)?;
                 self.ime.start_policy =
-                    StartPolicy::configured(std::env::var("SKY_MIRROR_IME_START").ok().as_deref());
+                    policy.configured(std::env::var("SKY_MIRROR_IME_START").ok().as_deref());
                 self.ime
                     .channel
                     .as_mut()
