@@ -1,8 +1,8 @@
-//! Sky Mirror 交互式 Nested Wayland 合成器入口。
+//! Sky Mirror 的 Nested 与可选独立 Wayland 会话入口。
 //!
 //! 本入口将纯数据 `Core`（X/Y/Z 空间槽位与循环栈）、手机卡片叠动画引擎
 //! `CardAnimationEngine`、暗夜玻璃主题配置 `SkyMirrorConfig` 与 Smithay 0.7
-//! Winit/EGL/GLES 宿主窗口直接汇合，提供可持续运行的真实 Wayland 桌面体验。
+//! 共享同一套 Wayland 客户端、输入与场景。默认使用 Winit 宿主，独立会话使用单输出 KMS。
 
 #[path = "../backend/mod.rs"]
 #[allow(dead_code)]
@@ -20,18 +20,33 @@ fn main() {
         "sky_mirror_nested 需要 Linux 与 `smithay-linux` feature：\n\
          cargo run --features smithay-linux --bin sky_mirror_nested"
     );
+    std::process::exit(1);
 }
 
 #[cfg(feature = "smithay-linux")]
 #[path = "sky_mirror_nested/host.rs"]
 mod host;
 
+#[cfg(feature = "smithay-session")]
+#[path = "sky_mirror_nested/direct.rs"]
+mod direct;
+
 #[cfg(feature = "smithay-linux")]
 #[path = "sky_mirror_nested"]
 mod linux_nested {
+    mod alt;
+    #[cfg(feature = "smithay-session")]
+    mod clients;
+    #[cfg(feature = "smithay-session")]
+    mod cursor_shape;
+    #[cfg(feature = "smithay-session")]
+    mod desktop;
     mod popups;
+    #[cfg(feature = "smithay-session")]
+    mod session;
+    mod view;
     use std::{
-        collections::{HashMap, HashSet},
+        collections::{HashMap, HashSet, VecDeque},
         ffi::OsStr,
         io::ErrorKind,
         path::{Path, PathBuf},
@@ -44,14 +59,15 @@ mod linux_nested {
     use smithay::{
         backend::{
             input::{
-                AbsolutePositionEvent, Axis, ButtonState, Event as _,
+                AbsolutePositionEvent, Axis, ButtonState, Event as _, InputBackend,
                 InputEvent as SmithayInputEvent, KeyState, KeyboardKeyEvent, PointerAxisEvent,
-                PointerButtonEvent,
+                PointerButtonEvent, PointerMotionEvent,
             },
             renderer::{
-                Color32F, Frame, ImportMemWl, Renderer,
+                Color32F, Frame, ImportMemWl, Renderer, Texture,
                 element::{Id, Kind, texture::TextureRenderElement},
-                gles::{GlesRenderer, GlesTexture},
+                gles::{GlesError, GlesFrame, GlesRenderer, GlesTarget, GlesTexture, ffi},
+                sync::SyncPoint,
                 utils::draw_render_elements,
             },
             winit::{self, WinitEvent},
@@ -59,7 +75,7 @@ mod linux_nested {
         input::{
             Seat, SeatHandler, SeatState,
             keyboard::{FilterResult, XkbConfig},
-            pointer::{AxisFrame, ButtonEvent, MotionEvent},
+            pointer::{AxisFrame, ButtonEvent, ClickGrab, MotionEvent},
         },
         output::{Mode, Output, PhysicalProperties, Subpixel},
         reexports::{
@@ -94,6 +110,7 @@ mod linux_nested {
             },
             shell::xdg::{
                 PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+                XdgToplevelSurfaceData,
                 decoration::{XdgDecorationHandler, XdgDecorationState},
             },
             shm::{ShmHandler, ShmState},
@@ -106,6 +123,7 @@ mod linux_nested {
         card_animation::{
             AnimRect, CardAnimationEngine, CardFlipDirection, CardFlipStyle, compute_stack_dots,
         },
+        command::CommandResult,
         config::{ConfigFileState, ConfigFileWatcher, RgbaColor, SkyMirrorConfig, ThemeConfig},
         focus::FocusState,
         layout::{OutputSize, Rect},
@@ -117,6 +135,7 @@ mod linux_nested {
             OverlayRect, clip_to_output, empty_desktop_panel, focus_glow_layers_rect,
             help_panel_geometry, outer_frame_edges,
         },
+        window::ApplicationLabels,
         workspace::{LayoutMode, SlotContent, Stack, WindowId, Workspace},
     };
 
@@ -139,6 +158,10 @@ mod linux_nested {
     const XKB_KEY_LEFT_BRACE: u32 = 26 + 8;
     const XKB_KEY_RIGHT_BRACE: u32 = 27 + 8;
     const XKB_KEY_ENTER: u32 = 28 + 8;
+    #[cfg(feature = "smithay-session")]
+    const XKB_KEY_E: u32 = 18 + 8;
+    #[cfg(feature = "smithay-session")]
+    const XKB_KEY_ESC: u32 = 1 + 8;
     const XKB_KEY_S: u32 = 31 + 8;
     const XKB_KEY_F: u32 = 33 + 8;
     const XKB_KEY_G: u32 = 34 + 8;
@@ -471,8 +494,13 @@ mod linux_nested {
         window_id: WindowId,
         toplevel: ToplevelSurface,
         surface_id: ObjectId,
+        /// 表示协议上仍有非空 attach。实际能否占用槽位还取决于是否存在可用视图。
+        mapped: bool,
+        /// 客户端首次映射时消费一次，重新映射不重复执行启动请求。
+        launch_slot: Option<u8>,
         pending_buffer: Option<WlBuffer>,
         texture: Option<GlesTexture>,
+        views: view::Views,
         last_buffer_error: Option<String>,
         pending_callbacks: Vec<WlCallback>,
         last_configured_size: Option<(i32, i32)>,
@@ -480,7 +508,28 @@ mod linux_nested {
         _client_id: Option<WlClientId>,
     }
 
-    /// Sky Mirror Nested 合成器运行时状态。
+    /// 一次或多次等待重新提交的帧回调。仅在显示后端确认成功后交付。
+    /// 回调持有 Wayland 资源身份，晚来的 commit 不会改变已捕获的批次。
+    #[derive(Default)]
+    struct FrameBatch(Vec<(Option<WindowId>, WlCallback)>);
+
+    impl FrameBatch {
+        fn presented(&mut self, time: Duration) {
+            for (window, callback) in self.0.drain(..) {
+                if !callback.is_alive() {
+                    continue;
+                }
+                callback.done(time.as_millis() as u32);
+                if let Some(id) = window
+                    && smoke_evidence_enabled()
+                {
+                    println!("SKY_MIRROR_SMOKE_FRAME_CALLBACK_DONE_QUEUED window={id}");
+                }
+            }
+        }
+    }
+
+    /// Sky Mirror 合成器运行时状态。平台资源由对应显示后端独立持有。
     struct NestedCompositor {
         compositor_state: CompositorState,
         shm_state: ShmState,
@@ -503,21 +552,49 @@ mod linux_nested {
         dragging_divider: bool,
         divider_drag_button: Option<u32>,
         pending_spawn: Option<PendingSpawn>,
+        #[cfg(feature = "smithay-session")]
+        desktop: Option<desktop::Desktop>,
 
         windows: HashMap<WindowId, ManagedWindow>,
+        /// 每个待导入窗口只入队一次。按第一次非空提交顺序映射，替换内容不抢位。
+        pending_imports: VecDeque<WindowId>,
         surface_to_window: HashMap<ObjectId, WindowId>,
         toplevel_to_window: HashMap<ObjectId, WindowId>,
 
         output_size: OutputSize,
         pointer_location: Point<f64, Logical>,
         modifiers: ModifierState,
+        alt: alt::ShortcutPrefix,
         consumed_shortcuts: HashSet<u32>,
+        /// 仅追踪经由 seat 发送的按钮。取消隐式抓取后吞掉迟到的物理释放。
+        forwarded_buttons: HashSet<u32>,
         help_visible: bool,
         last_scroll_flip: Option<Instant>,
         socket_name: String,
         needs_redraw: bool,
+        /// 只由 Nested 成功提交首个获焦窗口时设置，独立会话不进入合并路径。
+        first_refresh: Option<FirstRefresh>,
         should_quit: bool,
         start_time: Instant,
+    }
+
+    /// 已提交首图后，宿主重绘和客户端空提交可能先于激活后的新图到达。
+    /// 只记录已经提交的表面身份，重复请求不能延长这一帧的截止时间。
+    struct FirstRefresh {
+        surface: ObjectId,
+        deadline: Instant,
+        requested: bool,
+    }
+
+    impl FirstRefresh {
+        /// 只为实际收到的请求安排唤醒，不能推迟输入、动画或已有的更短期限。
+        fn limit_wait(&self, wait: Duration, now: Instant) -> Duration {
+            if self.requested {
+                wait.min(self.deadline.saturating_duration_since(now))
+            } else {
+                wait
+            }
+        }
     }
 
     impl NestedCompositor {
@@ -526,6 +603,25 @@ mod linux_nested {
             config: SkyMirrorConfig,
             socket_name: String,
             initial_size: OutputSize,
+        ) -> Result<Self, Box<dyn std::error::Error>> {
+            Self::new_on_output(
+                display_handle,
+                config,
+                socket_name,
+                initial_size,
+                "sky-mirror-nested-0",
+                "Nested Winit",
+            )
+        }
+
+        /// 逻辑输出、全局协议与 Core 属于当前 Display，显示后端独立持有实际设备。
+        fn new_on_output(
+            display_handle: DisplayHandle,
+            config: SkyMirrorConfig,
+            socket_name: String,
+            initial_size: OutputSize,
+            name: &str,
+            model: &str,
         ) -> Result<Self, Box<dyn std::error::Error>> {
             let compositor_state = CompositorState::new::<Self>(&display_handle);
             let shm_state = ShmState::new::<Self>(&display_handle, vec![]);
@@ -541,12 +637,12 @@ mod linux_nested {
             seat.add_pointer();
 
             let output = Output::new(
-                "sky-mirror-nested-0".to_owned(),
+                name.to_owned(),
                 PhysicalProperties {
                     size: (0, 0).into(),
                     subpixel: Subpixel::Unknown,
                     make: "Sky Mirror".to_owned(),
-                    model: "Nested Winit".to_owned(),
+                    model: model.to_owned(),
                 },
             );
             let mode = Mode {
@@ -584,19 +680,25 @@ mod linux_nested {
                 dragging_divider: false,
                 divider_drag_button: None,
                 pending_spawn: None,
+                #[cfg(feature = "smithay-session")]
+                desktop: None,
                 config,
                 anim: CardAnimationEngine::new(),
                 windows: HashMap::new(),
+                pending_imports: VecDeque::new(),
                 surface_to_window: HashMap::new(),
                 toplevel_to_window: HashMap::new(),
                 output_size: initial_size,
                 pointer_location: (0.0, 0.0).into(),
                 modifiers: ModifierState::default(),
+                alt: alt::ShortcutPrefix::default(),
                 consumed_shortcuts: HashSet::new(),
+                forwarded_buttons: HashSet::new(),
                 help_visible: false,
                 last_scroll_flip: None,
                 socket_name,
                 needs_redraw: true,
+                first_refresh: None,
                 should_quit: false,
                 start_time: Instant::now(),
             })
@@ -618,22 +720,45 @@ mod linux_nested {
             };
             self.core
                 .handle_command(BackendEventTranslator::translate(event));
-            // 动态输出只有当前宿主尺寸可用，避免新绑定的客户端枚举到拖动途中的旧 mode。
-            if let Some(old) = self.output.current_mode() {
-                self.output.delete_mode(old);
-            }
-            let mode = Mode {
+            self.replace_output_mode(Mode {
                 size,
                 refresh: 60_000,
-            };
-            self.output.set_preferred(mode);
-            self.output
-                .change_current_state(Some(mode), None, None, None);
+            });
             self.sync_layout_and_configure();
         }
 
-        /// 计算某槽位扣除间距后的内容矩形。
-        fn inset_rect(&self, rect: Rect) -> Rect {
+        /// 仅公布当前可用模式。宿主尺寸和直接会话的刷新率都可能单独变化。
+        fn replace_output_mode(&self, mode: Mode) {
+            if let Some(old) = self.output.current_mode() {
+                if old == mode {
+                    return;
+                }
+                self.output.delete_mode(old);
+            }
+            self.output.set_preferred(mode);
+            self.output
+                .change_current_state(Some(mode), None, None, None);
+        }
+
+        /// 独立会话从输出顶部预留状态栏。嵌套窗口和小输出仍使用完整客户区。
+        fn bar_height(&self) -> u32 {
+            #[cfg(feature = "smithay-session")]
+            if self.desktop.is_some() && crate::direct::StatusBar::fits(self.output_size) {
+                return crate::direct::StatusBar::HEIGHT as u32;
+            }
+            0
+        }
+
+        fn layout_size(&self) -> OutputSize {
+            OutputSize {
+                width: self.output_size.width,
+                height: self.output_size.height - self.bar_height(),
+            }
+        }
+
+        /// 布局结果以工作区为原点。配置、渲染、动画与命中都在这里转为输出坐标。
+        fn inset_rect(&self, mut rect: Rect) -> Rect {
+            rect.y += self.bar_height() as i32;
             let gap = self.config.theme.slot_gap_px;
             let double_gap = gap.saturating_mul(2);
             if rect.width <= double_gap + 16 || rect.height <= double_gap + 16 {
@@ -647,11 +772,23 @@ mod linux_nested {
             }
         }
 
+        /// 完整工作区的客户区大小。首次全屏握手和输出变化都要扣除同一份顶栏与间距。
+        fn content_bounds(&self) -> (i32, i32) {
+            let area = self.layout_size();
+            let bounds = self.inset_rect(Rect {
+                x: 0,
+                y: 0,
+                width: area.width,
+                height: area.height,
+            });
+            (bounds.width as i32, bounds.height as i32)
+        }
+
         /// 计算当前工作区全部可见槽位布局。
         fn current_placements(&self) -> Vec<(u8, WindowId, Rect)> {
             self.core
                 .compositor
-                .current_layout(self.output_size)
+                .current_layout(self.layout_size())
                 .into_iter()
                 .map(|p| (p.slot, p.window, self.inset_rect(p.rect)))
                 .collect()
@@ -662,16 +799,10 @@ mod linux_nested {
             let size = self.core.compositor.current_output_size();
             // 只在输出尺寸变化时强制通知所有窗口。隐藏窗口先取输出内容区，
             // 重新可见时再由 placement 给出槽位的精确尺寸。
-            let resized_bounds = (size != self.output_size).then(|| {
-                let bounds = self.inset_rect(Rect {
-                    x: 0,
-                    y: 0,
-                    width: size.width,
-                    height: size.height,
-                });
-                (bounds.width as i32, bounds.height as i32)
-            });
+            let resized = size != self.output_size;
             self.output_size = size;
+            let area = self.layout_size();
+            let resized_bounds = resized.then(|| self.content_bounds());
             // 先在 Core 中校准可见焦点。Activated、键盘、关闭请求和边框共用同一个窗口。
             // 隐藏槽位可能刚被新窗口或快捷键选中。旧的键盘目标只作候选，
             // 由 Core 用本次布局判断它是否仍可见。
@@ -684,7 +815,7 @@ mod linux_nested {
             let placements = self
                 .core
                 .compositor
-                .layout_with_visible_focus(size, previous);
+                .layout_with_visible_focus(area, previous);
             let focused_win = self.core.compositor.focus.window;
             let mut placed_sizes: Vec<(WindowId, (i32, i32))> =
                 Vec::with_capacity(placements.len());
@@ -702,6 +833,10 @@ mod linux_nested {
             }
 
             for (&win_id, managed) in &mut self.windows {
+                if !managed.mapped {
+                    // 未映射的角色只响应初始化握手，不能跟着其它窗口接收布局和焦点。
+                    continue;
+                }
                 let placement_size = placed_sizes
                     .iter()
                     .find(|(id, _)| *id == win_id)
@@ -768,18 +903,76 @@ mod linux_nested {
                 keyboard.set_focus(self, target_surface, serial);
                 // Smithay 0.7 的 leave 分支没有 focus_changed(None) 回调。
                 if keyboard.current_focus().is_none() {
+                    self.alt.revoke();
                     set_data_device_focus(&self.display_handle, &self.seat, None);
                 }
             }
         }
 
+        /// 只有仍可见的顶层或弹窗树能保留按下时的隐式抓取。角色销毁时
+        /// wl_surface 可能仍存活。显式的弹窗抓取和拖放仍由各自的 owner 收尾。
+        fn cancel_hidden_click(&mut self) {
+            let Some(pointer) = self.seat.get_pointer() else {
+                return;
+            };
+            if pointer.with_grab(|_, grab| grab.is::<ClickGrab<Self>>()) != Some(true) {
+                return;
+            }
+            if self.host_focused {
+                let Some((owner, _)) = pointer.grab_start_data().and_then(|data| data.focus) else {
+                    return;
+                };
+                if owner.is_alive() && self.click_owner_visible(&owner) {
+                    return;
+                }
+            }
+            let time = self.start_time.elapsed().as_millis() as u32;
+            pointer.unset_grab(self, SERIAL_COUNTER.next_serial(), time);
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location: self.pointer_location,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            for button in std::mem::take(&mut self.forwarded_buttons) {
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        button,
+                        state: ButtonState::Released,
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time,
+                    },
+                );
+            }
+            pointer.frame(self);
+        }
+
         fn sync_pointer_focus(&mut self) {
+            self.cancel_hidden_click();
+            self.send_pointer_motion(0);
+        }
+
+        fn send_pointer_motion(&mut self, time: u32) {
             let location = self.pointer_location;
-            let under = self
-                .host_focused
-                .then(|| self.surface_under(location))
-                .flatten();
             if let Some(pointer) = self.seat.get_pointer() {
+                // ClickGrab 将移动交给起点。不要把拖过的相邻窗口存作临时焦点，
+                // 否则撤销抓取会先恢复它，清理按钮时又离开它。正常松开和撤销
+                // 都在按钮归属处理完毕后按当时布局重新命中一次。
+                let (under, location) =
+                    if pointer.with_grab(|_, grab| grab.is::<ClickGrab<Self>>()) == Some(true) {
+                        (None, location + self.click_offset(location))
+                    } else {
+                        (
+                            self.host_focused
+                                .then(|| self.surface_under(location))
+                                .flatten(),
+                            location,
+                        )
+                    };
                 let serial = SERIAL_COUNTER.next_serial();
                 pointer.motion(
                     self,
@@ -787,7 +980,7 @@ mod linux_nested {
                     &MotionEvent {
                         location,
                         serial,
-                        time: 0,
+                        time,
                     },
                 );
                 pointer.frame(self);
@@ -838,8 +1031,12 @@ mod linux_nested {
             self.sync_layout_and_configure();
         }
 
-        /// 从磁盘加载历史会话；在恢复前过滤掉不存在对应真实 Wayland surface 的历史 WindowId。
-        fn load_session_from_path(&mut self, path: &Path) {
+        /// 只恢复仍有真实 surface 的窗口。文件不存在时允许新建，读取失败时仍能使用
+        /// 默认工作区，但退出时必须把错误交还调用方，保留无法解析的原文件。
+        fn load_session_from_path(
+            &mut self,
+            path: &Path,
+        ) -> Result<(), Box<dyn std::error::Error>> {
             let session = match SessionState::load_from_path(path) {
                 Ok(session) => session,
                 Err(err) if err.kind() == ErrorKind::NotFound => {
@@ -847,14 +1044,18 @@ mod linux_nested {
                         "[Session] 未找到历史会话 {}，保留空布局与默认焦点",
                         path.display()
                     );
-                    return;
+                    return Ok(());
                 }
                 Err(err) => {
                     eprintln!(
                         "[Session] 读取历史会话 {} 失败: {err}；保留空布局与默认焦点",
                         path.display()
                     );
-                    return;
+                    return Err(format!(
+                        "停止保存会话 {}，读取历史文件失败: {err}",
+                        path.display()
+                    )
+                    .into());
                 }
             };
 
@@ -865,7 +1066,7 @@ mod linux_nested {
                     "[Session] 历史会话 {} 不包含有效工作区，保留空布局与默认焦点",
                     path.display()
                 );
-                return;
+                return Err(format!("停止保存会话 {}，历史工作区无效", path.display()).into());
             };
 
             self.core.compositor.replace_session_state(
@@ -897,6 +1098,7 @@ mod linux_nested {
             }
 
             self.sync_layout_and_configure();
+            Ok(())
         }
 
         /// 将当前纯数据工作区、布局与焦点状态保存到会话文件。
@@ -920,25 +1122,18 @@ mod linux_nested {
             session.save_to_path(path)
         }
 
-        /// 即使外层事件循环失败也要回收启动中的子进程，并尝试保存工作区。
-        /// 双重失败时保留原始运行错误，额外报告保存失败，避免清理掩盖主因。
+        /// 所有路径均回收启动中的子进程，只有正常结束且原文件可用时才保存工作区。
         fn finish_session(
             &mut self,
             path: &Path,
             outcome: Result<(), Box<dyn std::error::Error>>,
         ) -> Result<(), Box<dyn std::error::Error>> {
             self.cleanup_pending_spawn();
-            let saved = self.save_session_to_path(path);
-            if let Err(error) = saved {
-                let context = format!("保存会话 {} 失败: {error}", path.display());
-                if outcome.is_ok() {
-                    return Err(context.into());
-                }
-                eprintln!("[Session] {context}");
-            } else {
-                println!("[Session] 已保存会话到 {}", path.display());
-            }
-            outcome
+            outcome?;
+            self.save_session_to_path(path)
+                .map_err(|error| format!("保存会话 {} 失败: {error}", path.display()))?;
+            println!("[Session] 已保存会话到 {}", path.display());
+            Ok(())
         }
 
         /// 一键启动配置中的终端程序并连接到当前 Sky Mirror Wayland socket。
@@ -1006,14 +1201,103 @@ mod linux_nested {
                 self.toplevel_to_window
                     .remove(&managed.toplevel.xdg_toplevel().id());
                 if let Some(buf) = managed.pending_buffer {
+                    self.pending_imports.retain(|id| *id != win_id);
                     release_buffer(win_id, buf);
                 }
                 if smoke_evidence_enabled() {
                     println!("SKY_MIRROR_SMOKE_WINDOW_CLEANED window={win_id}");
                 }
             }
-            self.core.close_window(win_id);
+            self.core.handle_command(BackendEventTranslator::translate(
+                BackendEvent::WindowClosed { window: win_id },
+            ));
             self.needs_redraw = true;
+        }
+
+        /// 先核对角色身份，再在短暂持锁期间复制有界文本。释放协议锁后才交给 Core。
+        fn update_application_labels(&mut self, surface: &ToplevelSurface) {
+            let Some(&window) = self.toplevel_to_window.get(&surface.xdg_toplevel().id()) else {
+                return;
+            };
+            let Some(labels) = with_states(surface.wl_surface(), |states| {
+                let role = states
+                    .data_map
+                    .get::<XdgToplevelSurfaceData>()?
+                    .lock()
+                    .ok()?;
+                Some(ApplicationLabels::new(
+                    role.title.as_deref(),
+                    role.app_id.as_deref(),
+                ))
+            }) else {
+                return;
+            };
+            let event = BackendEvent::ApplicationLabelsChanged { window, labels };
+            let changed = self
+                .core
+                .handle_command(BackendEventTranslator::translate(event));
+            if matches!(changed, CommandResult::ApplicationLabelsUpdated(true))
+                && self.bar_height() > 0
+                && self.core.compositor.focus.window == Some(window)
+            {
+                self.needs_redraw = true;
+            }
+        }
+
+        /// 映射只通过 Core 分配槽位，保持同一角色在取消映射与重映射之间的身份。
+        fn map_window(&mut self, id: WindowId, launch_slot: Option<u8>) {
+            #[cfg(feature = "smithay-session")]
+            if let Some(desktop) = &mut self.desktop {
+                desktop.cancel_press();
+            }
+            if !self.core.compositor.assign_window_to_current_workspace(id) {
+                return;
+            }
+            if let Some(slot) = self
+                .core
+                .compositor
+                .current_workspace()
+                .and_then(|workspace| {
+                    (0..workspace.slots.len() as u8).find(|&s| workspace.slot_window(s) == Some(id))
+                })
+            {
+                self.core.dispatch_action(Action::FocusSlot(slot));
+                if let Some(target) = launch_slot.filter(|&t| t != slot) {
+                    self.core.move_focused_window_to_slot(target);
+                }
+            }
+        }
+
+        /// 没有可绘制区域的角色不能占有槽位、抓取或焦点。仅 null attach 重置
+        /// 协议握手，丢帧时角色与注册身份仍然有效，可以靠下一次提交恢复。
+        fn sync_window_view(&mut self, id: WindowId, previous: Option<view::SurfaceView>) {
+            let Some(window) = self.windows.get_mut(&id) else {
+                return;
+            };
+            let current = window.views.current;
+            match (previous, current) {
+                (None, Some(_)) => {
+                    let requested = window.launch_slot.take();
+                    self.map_window(id, requested);
+                    self.sync_layout_and_configure();
+                }
+                (Some(_), None) => {
+                    self.core.compositor.remove_window(id);
+                    self.sync_layout_and_configure();
+                }
+                // 客户区只改变该根表面内的坐标变换，格子边界不变。抓取期间
+                // 发送目标可能不同于悬停目标，仍由 Smithay 重新投递。
+                _ if previous != current
+                    && self.seat.get_pointer().is_some_and(|pointer| {
+                        pointer.is_grabbed()
+                            || pointer.current_focus().as_ref()
+                                == Some(window.toplevel.wl_surface())
+                    }) =>
+                {
+                    self.sync_pointer_focus();
+                }
+                _ => {}
+            }
         }
 
         /// 丢弃已经收到 destroy callback 的待导入 buffer。
@@ -1023,32 +1307,25 @@ mod linux_nested {
         /// `pending_buffer` 继续把失效 resource 带入 renderer。
         fn discard_destroyed_pending_buffer(&mut self, destroyed: &WlBuffer) {
             let destroyed_id = destroyed.id();
-            let mut discarded = false;
-            for managed in self.windows.values_mut() {
-                let pending_id = managed.pending_buffer.as_ref().map(|pending| pending.id());
+            // 同一个缓冲区可能挂在多个角色上。失效资源不再 release，
+            // 也不改变上一次成功导入后已公开的视图和键盘目标。
+            self.pending_imports.retain(|id| {
+                let Some(window) = self.windows.get_mut(id) else {
+                    return false;
+                };
+                let pending_id = window.pending_buffer.as_ref().map(|pending| pending.id());
                 if destroyed_buffer_matches_pending_id(pending_id.as_ref(), &destroyed_id) {
-                    managed.pending_buffer = None;
-                    discarded = true;
+                    window.pending_buffer = None;
+                    window.views.lost();
+                    return false;
                 }
-            }
-            if discarded {
-                self.needs_redraw = true;
-            }
+                true
+            });
         }
 
         /// 处理合成器级快捷键；若消费了按键返回 `true`，否则继续转发给客户端。
         fn handle_compositor_shortcut(&mut self, keycode: u32, state: KeyState) -> bool {
-            let is_modifier = matches!(
-                keycode,
-                XKB_KEY_ALT_L
-                    | XKB_KEY_ALT_R
-                    | XKB_KEY_SHIFT_L
-                    | XKB_KEY_SHIFT_R
-                    | XKB_KEY_CTRL_L
-                    | XKB_KEY_CTRL_R
-                    | XKB_KEY_SUPER_L
-                    | XKB_KEY_SUPER_R
-            );
+            let is_modifier = alt::is_modifier(keycode);
             self.modifiers.update(keycode, state);
 
             if state == KeyState::Released
@@ -1056,27 +1333,75 @@ mod linux_nested {
             {
                 return true;
             }
-            if keycode == XKB_KEY_SLASH {
-                if state == KeyState::Pressed
-                    && help_shortcut_allowed(
-                        self.modifiers.alt(),
-                        self.modifiers.shift(),
-                        self.modifiers.ctrl(),
-                        self.modifiers.super_key(),
-                    )
-                {
-                    self.help_visible = !self.help_visible;
-                    self.needs_redraw = true;
+            if keycode == XKB_KEY_SLASH
+                && state == KeyState::Pressed
+                && help_shortcut_allowed(
+                    self.modifiers.alt(),
+                    self.modifiers.shift(),
+                    self.modifiers.ctrl(),
+                    self.modifiers.super_key(),
+                )
+            {
+                #[cfg(feature = "smithay-session")]
+                if self.desktop.is_some() {
+                    self.set_direct_help(!self.help_visible);
                     self.consumed_shortcuts.insert(keycode);
                     return true;
                 }
-                return false;
+                self.help_visible = !self.help_visible;
+                self.needs_redraw = true;
+                self.consumed_shortcuts.insert(keycode);
+                return true;
+            }
+            #[cfg(feature = "smithay-session")]
+            let from_direct_help = self.desktop.is_some()
+                && self.help_visible
+                && state == KeyState::Pressed
+                && !is_modifier;
+            #[cfg(feature = "smithay-session")]
+            if from_direct_help {
+                // 普通按键只关闭帮助，不能输入到面板下面。Alt 组合仍走既有快捷键，
+                // 未识别的组合也不转发给被遮住的窗口。
+                self.set_direct_help(false);
+                if !self.modifiers.alt() {
+                    self.consumed_shortcuts.insert(keycode);
+                    return true;
+                }
             }
             if is_modifier || state != KeyState::Pressed || !self.modifiers.alt() {
                 return false;
             }
 
             let handled = match keycode {
+                #[cfg(feature = "smithay-session")]
+                XKB_KEY_ESC
+                    if self.desktop.is_some()
+                        && self.modifiers.shift()
+                        && !self.modifiers.ctrl()
+                        && !self.modifiers.super_key() =>
+                {
+                    self.should_quit = true;
+                    true
+                }
+                #[cfg(feature = "smithay-session")]
+                XKB_KEY_E
+                    if self.desktop.is_some()
+                        && !self.modifiers.shift()
+                        && !self.modifiers.ctrl()
+                        && !self.modifiers.super_key() =>
+                {
+                    self.launch(crate::direct::LaunchAction::Files, None);
+                    true
+                }
+                #[cfg(feature = "smithay-session")]
+                XKB_KEY_ENTER if self.desktop.is_some() => {
+                    let slot = self
+                        .modifiers
+                        .shift()
+                        .then_some(self.core.compositor.focus.slot);
+                    self.launch(crate::direct::LaunchAction::Terminal, slot);
+                    true
+                }
                 XKB_KEY_1 => {
                     if self.modifiers.shift() {
                         self.core.move_focused_window_to_slot(0);
@@ -1227,6 +1552,8 @@ mod linux_nested {
                     }
                     true
                 }
+                #[cfg(feature = "smithay-session")]
+                _ if from_direct_help => true,
                 _ => false,
             };
             if handled {
@@ -1236,6 +1563,13 @@ mod linux_nested {
         }
 
         fn clear_input_state(&mut self) {
+            self.alt.revoke();
+            self.alt.retire(&self.consumed_shortcuts);
+            #[cfg(feature = "smithay-session")]
+            if let Some(desktop) = &mut self.desktop {
+                desktop.reset_input();
+                self.help_visible = false;
+            }
             clear_input_state_values(&mut self.modifiers, &mut self.consumed_shortcuts);
             self.dragging_divider = false;
             self.divider_drag_button = None;
@@ -1246,6 +1580,7 @@ mod linux_nested {
             self.clear_input_state();
             self.host_focused = false;
             self.sync_layout_and_configure();
+            self.release_unfocused_keys();
         }
 
         /// 宿主窗口恢复焦点时恢复 Activated、keyboard focus 和 pointer focus。
@@ -1254,56 +1589,79 @@ mod linux_nested {
             self.sync_layout_and_configure();
         }
 
-        /// 将 Winit 输入事件分发到快捷键或聚焦的 Wayland 客户端。
-        fn handle_winit_input(&mut self, event: SmithayInputEvent<winit::WinitInput>) {
+        /// 只接收未被面板或分隔条消费的按钮。释放必须与送入 seat 的按下配对。
+        fn forward_pointer_button(&mut self, event: ButtonEvent) {
+            let Some(pointer) = self.seat.get_pointer() else {
+                return;
+            };
+            if event.state == ButtonState::Pressed {
+                self.forwarded_buttons.insert(event.button);
+                self.remember_press(event.serial, pointer.current_focus());
+            } else if !self.forwarded_buttons.remove(&event.button) {
+                return;
+            }
+            // 延后发起拖放时，原有 ClickGrab 已抑制了过渡焦点。如果之后没有
+            // motion，Smithay 在拖放结束时可能无焦点可恢复。仅此时补一次命中，
+            // 有后续移动的拖放仍沿用其已恢复的目标，不能干涉显式菜单抓取。
+            let (click, drag) = if event.state == ButtonState::Released {
+                use smithay::wayland::selection::data_device::DnDGrab;
+                pointer
+                    .with_grab(|_, g| (g.is::<ClickGrab<Self>>(), g.is::<DnDGrab<Self>>()))
+                    .unwrap_or_default()
+            } else {
+                (false, false)
+            };
+            pointer.button(self, &event);
+            pointer.frame(self);
+            if (click || (drag && pointer.current_focus().is_none())) && !pointer.is_grabbed() {
+                self.send_pointer_motion(event.time);
+            }
+        }
+
+        /// 只向 Seat 交付已经确定属于客户端的边沿，沿用输入源的时间戳。
+        fn dispatch_key(
+            &mut self,
+            keycode: smithay::input::keyboard::Keycode,
+            state: KeyState,
+            time: u32,
+        ) {
+            if let Some(keyboard) = self.seat.get_keyboard() {
+                let serial = SERIAL_COUNTER.next_serial();
+                if state == KeyState::Pressed {
+                    self.remember_press(serial, keyboard.current_focus());
+                }
+                keyboard.input::<(), _>(self, keycode, state, serial, time, |_, _, _| {
+                    FilterResult::Forward
+                });
+            }
+        }
+
+        fn handle_input<B: InputBackend>(&mut self, event: SmithayInputEvent<B>) {
             match event {
                 SmithayInputEvent::Keyboard { event } => {
-                    let keycode = event.key_code();
-                    let state = event.state();
-                    if self.handle_compositor_shortcut(keycode.raw(), state) {
-                        return;
-                    }
-                    if let Some(keyboard) = self.seat.get_keyboard() {
-                        let serial = SERIAL_COUNTER.next_serial();
-                        let time = event.time_msec();
-                        if state == KeyState::Pressed {
-                            self.remember_press(serial, keyboard.current_focus());
-                        }
-                        keyboard.input::<(), _>(self, keycode, state, serial, time, |_, _, _| {
-                            FilterResult::Forward
-                        });
-                    }
+                    self.handle_key_edge(event.key_code(), event.state(), event.time_msec());
                 }
                 SmithayInputEvent::PointerMotionAbsolute { event } => {
-                    let pos = event.position_transformed(
-                        (
-                            self.output_size.width as i32,
-                            self.output_size.height as i32,
-                        )
-                            .into(),
-                    );
-                    self.pointer_location = pos;
-                    if self.dragging_divider {
-                        self.update_divider_drag();
-                        return;
-                    }
-                    let under = self.surface_under(pos);
-                    if let Some(pointer) = self.seat.get_pointer() {
-                        let serial = SERIAL_COUNTER.next_serial();
-                        pointer.motion(
-                            self,
-                            under,
-                            &MotionEvent {
-                                location: pos,
-                                serial,
-                                time: event.time_msec(),
-                            },
-                        );
-                        pointer.frame(self);
-                    }
+                    let size = (
+                        self.output_size.width as i32,
+                        self.output_size.height as i32,
+                    )
+                        .into();
+                    self.move_pointer(event.position_transformed(size), event.time_msec());
+                }
+                SmithayInputEvent::PointerMotion { event } => {
+                    self.move_pointer(self.pointer_location + event.delta(), event.time_msec());
                 }
                 SmithayInputEvent::PointerButton { event } => {
-                    let serial = SERIAL_COUNTER.next_serial();
+                    #[cfg(feature = "smithay-session")]
+                    if self.launcher_button(event.button_code(), event.state()) {
+                        // 按下时决定桌面使用的前缀，释放只结束抓取。
+                        // 再次消费会吞掉点击期间后来按下的 Shift。
+                        if event.state() == ButtonState::Pressed {
+                            self.consume_alt();
+                        }
+                        return;
+                    }
                     // 点击另一个窗口时按正常点击顺序转移键盘焦点，布局同步会先撤销
                     // 原有菜单抓取。命中跨槽的菜单本身则绝不向下穿透。
                     let menu = self.popup_under(self.pointer_location).is_some();
@@ -1331,31 +1689,48 @@ mod linux_nested {
                             self.sync_layout_and_configure();
                         }
                     }
-                    if !divider_owned {
-                        if let Some(pointer) = self.seat.get_pointer() {
-                            if event.state() == ButtonState::Pressed {
-                                self.remember_press(serial, pointer.current_focus());
-                            }
-                            pointer.button(
-                                self,
-                                &ButtonEvent {
-                                    button: event.button_code(),
-                                    state: event.state(),
-                                    serial,
-                                    time: event.time_msec(),
-                                },
-                            );
-                            pointer.frame(self);
+                    if divider_owned {
+                        // 释放只结束本次抓取，不能吞掉最后一次移动后新按的修饰键。
+                        if event.state() == ButtonState::Pressed {
+                            self.consume_alt();
                         }
+                    } else {
+                        // 换焦已经撤销旧前缀。同一目标的 Alt 点击须先收到修饰键，
+                        // 再为按钮分配序号，保持菜单抓取凭据的实际交付顺序。
+                        if event.state() == ButtonState::Pressed {
+                            self.forward_pointer_alt();
+                        }
+                        let serial = SERIAL_COUNTER.next_serial();
+                        self.forward_pointer_button(ButtonEvent {
+                            button: event.button_code(),
+                            state: event.state(),
+                            serial,
+                            time: event.time_msec(),
+                        });
                     }
                 }
                 SmithayInputEvent::PointerAxis { event } => {
+                    #[cfg(feature = "smithay-session")]
+                    if self.desktop.is_some() && self.help_visible {
+                        // 面板截住了滚动，不能让底下的编辑器只收到 Alt 点按。
+                        // 没有位移的停止事件不代表一次新组合。
+                        if self.modifiers.alt()
+                            && [Axis::Horizontal, Axis::Vertical].into_iter().any(|axis| {
+                                event.amount(axis).is_some_and(|v| v != 0.0)
+                                    || event.amount_v120(axis).is_some_and(|v| v != 0.0)
+                            })
+                        {
+                            self.consume_alt();
+                        }
+                        return;
+                    }
                     let vertical = event
                         .amount_v120(Axis::Vertical)
                         .filter(|delta| *delta != 0.0)
                         .or_else(|| event.amount(Axis::Vertical))
                         .unwrap_or_default();
                     if let Some(dir) = scroll_flip_direction(self.modifiers.alt(), vertical) {
+                        self.consume_alt();
                         let cooldown = Duration::from_millis(u64::from(
                             self.config.animation.scroll_cooldown_ms,
                         ));
@@ -1372,6 +1747,7 @@ mod linux_nested {
                     }
 
                     if let Some(pointer) = self.seat.get_pointer() {
+                        // 一次 Alt 翻卡之后的零位移停止通知不能把 Alt 当成新按键送出。
                         let mut frame = AxisFrame::new(event.time_msec()).source(event.source());
                         for axis in [Axis::Horizontal, Axis::Vertical] {
                             frame = with_pointer_axis(
@@ -1381,12 +1757,38 @@ mod linux_nested {
                                 event.amount_v120(axis),
                             );
                         }
+                        if frame.axis != (0.0, 0.0) || frame.v120.is_some_and(|v| v != (0, 0)) {
+                            self.forward_pointer_alt();
+                        }
                         pointer.axis(self, frame);
                         pointer.frame(self);
                     }
                 }
                 _ => {}
             }
+        }
+
+        /// 两种输入源都以输出逻辑坐标命中。右边缘与下边缘属于半开区间之外。
+        fn move_pointer(&mut self, pos: Point<f64, Logical>, time: u32) {
+            if !pos.x.is_finite() || !pos.y.is_finite() {
+                return;
+            }
+            let location = Point::from((
+                pos.x
+                    .clamp(0., self.output_size.width.saturating_sub(1) as f64),
+                pos.y
+                    .clamp(0., self.output_size.height.saturating_sub(1) as f64),
+            ));
+            self.pointer_location = location;
+            #[cfg(feature = "smithay-session")]
+            if self.desktop.is_some() {
+                self.needs_redraw = true;
+            }
+            if self.dragging_divider {
+                self.update_divider_drag();
+                return;
+            }
+            self.send_pointer_motion(time);
         }
 
         /// 当前工作区是否处于 Split 布局。
@@ -1409,7 +1811,10 @@ mod linux_nested {
 
         /// 若指针位于 Split 分割线抓取区内，进入拖拽状态。
         fn begin_divider_drag(&mut self, button: u32) -> bool {
-            if !divider_press_allowed(button) || !self.is_split_layout() {
+            if !divider_press_allowed(button)
+                || !self.is_split_layout()
+                || self.pointer_location.y < f64::from(self.bar_height())
+            {
                 return false;
             }
             let hit = hit_divider(
@@ -1430,6 +1835,8 @@ mod linux_nested {
             if (next - self.current_split_ratio()).abs() < 0.002 {
                 return;
             }
+            // 开始抓取后才按住的 Alt 也归这次实际改变比例的拖动。
+            self.consume_alt();
             self.core.adjust_split_ratio(next);
             self.sync_layout_and_configure();
             self.needs_redraw = true;
@@ -1447,15 +1854,21 @@ mod linux_nested {
             &self,
             pos: Point<f64, Logical>,
         ) -> Option<(WlSurface, Point<f64, Logical>)> {
+            #[cfg(feature = "smithay-session")]
+            if self.desktop.is_some() && self.help_visible {
+                return None;
+            }
             if let Some(hit) = self.popup_under(pos) {
                 return Some(hit);
             }
             for (_slot, win_id, rect) in self.current_placements().into_iter().rev() {
                 if pointer_point_in_rect(pos, rect) {
-                    if let Some(managed) = self.windows.get(&win_id) {
+                    if let Some(managed) = self.windows.get(&win_id)
+                        && let Some(view) = managed.views.current
+                    {
                         return Some((
                             managed.toplevel.wl_surface().clone(),
-                            (rect.x as f64, rect.y as f64).into(),
+                            view.origin(pos, rect),
                         ));
                     }
                 }
@@ -1463,70 +1876,257 @@ mod linux_nested {
             None
         }
 
-        /// 将所有待导入的 SHM buffer 导入为 GLES texture 并立即释放 `wl_buffer`。
+        /// 成功导入才允许新窗口占槽和获取输入。此时已有可绘制纹理，仍须等显示后端提交。
+        fn accept_image(&mut self, id: WindowId, size: Size<i32, smithay::utils::Buffer>) {
+            let Some(window) = self.windows.get_mut(&id) else {
+                return;
+            };
+            let previous = window.views.current;
+            window.views.accepted_size = Some(size);
+            window.update_view();
+            window.last_buffer_error = None;
+            self.sync_window_view(id, previous);
+        }
+
+        /// 按待导入顺序消费各窗口的最新 SHM buffer。导入尝试结束后客户端即可复用缓冲区。
         fn import_pending_buffers(&mut self, renderer: &mut GlesRenderer) {
-            for managed in self.windows.values_mut() {
+            while let Some(id) = self.pending_imports.pop_front() {
+                let Some(managed) = self.windows.get_mut(&id) else {
+                    continue;
+                };
                 let Some(buffer) = managed.pending_buffer.take() else {
                     continue;
                 };
                 let import_result = renderer.import_shm_buffer(&buffer, None, &[]);
-                release_buffer(managed.window_id, buffer);
+                release_buffer(id, buffer);
                 match import_result {
                     Ok(texture) => {
                         if smoke_evidence_enabled() {
-                            println!(
-                                "SKY_MIRROR_SMOKE_BUFFER_IMPORTED window={}",
-                                managed.window_id
-                            );
+                            println!("SKY_MIRROR_SMOKE_BUFFER_IMPORTED window={id}");
                         }
+                        let size = texture.size();
                         managed.texture = Some(texture);
-                        managed.last_buffer_error = None;
-                        self.needs_redraw = true;
+                        self.accept_image(id, size);
                     }
                     Err(err) => {
-                        // 单个坏 buffer 只丢弃该帧并保留错误证据，不能终止 compositor。
-                        retain_buffer_import_error(
-                            &mut managed.last_buffer_error,
-                            managed.window_id,
-                            err,
-                        );
+                        // 当前纹理仍可用时保留旧的绘制和命中，首帧失败不消费启动槽位。
+                        managed.views.lost();
+                        retain_buffer_import_error(&mut managed.last_buffer_error, id, err);
                     }
                 }
             }
         }
 
-        /// 发送所有已排队的 frame done 回调，驱动客户端持续刷新。
-        fn send_frame_callbacks(&mut self) {
-            self.send_popup_frames();
-            let elapsed_ms = self.start_time.elapsed().as_millis() as u32;
-            for managed in self.windows.values_mut() {
-                for cb in managed.pending_callbacks.drain(..) {
-                    cb.done(elapsed_ms);
-                    if smoke_evidence_enabled() {
-                        println!(
-                            "SKY_MIRROR_SMOKE_FRAME_CALLBACK_DONE_QUEUED window={}",
-                            managed.window_id
-                        );
-                    }
-                }
+        /// 封存本次绘制的回调。Nested 在再次分发前封存，独立会话在接受提交后
+        /// 封存。只有显示后端确认成功才能交付，不能在翻页完成时摘取新请求。
+        fn collect_frame_callbacks(&mut self, batch: &mut FrameBatch) {
+            self.collect_popup_frames(batch);
+            for managed in self.windows.values_mut().filter(|window| window.mapped) {
+                let id = managed.window_id;
+                batch
+                    .0
+                    .extend(managed.pending_callbacks.drain(..).map(|cb| (Some(id), cb)));
             }
         }
 
-        /// 渲染一帧：暗夜背景 + 丝滑卡片叠窗口 + 聚焦边框 + 叠层页码圆点。
+        /// 在绘制或再次分发前刷出排队的输入和 configure，不保证对端已经处理。
+        fn flush_client_events(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+            self.display_handle
+                .flush_clients()
+                .map_err(|error| format!("发送 Wayland 事件失败: {error}").into())
+        }
+
+        /// 只在绘制命令尚未完成时让出线程。等待和分发次数都有上限，
+        /// 到限仍由宿主正常提交。这里既不宣称已经呈现，也不发送帧回调。
+        fn wait_for_nested_drawing(
+            &mut self,
+            events: &mut EventLoop<'_, Self>,
+            mut ready: impl FnMut(&Self) -> bool,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            let deadline = Instant::now() + Duration::from_millis(20);
+            for _ in 0..20 {
+                if self.should_quit || ready(self) {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                events.dispatch(remaining.min(Duration::from_micros(500)), self)?;
+                self.flush_client_events()?;
+            }
+            Ok(())
+        }
+
+        /// 绑定和绘制期间不能重入事件循环。等待开始前先封存这次绘制对应的
+        /// 回调，避免稍后的客户端提交被旧画面提前确认。
+        fn draw_nested(
+            &mut self,
+            backend: &mut winit::WinitGraphicsBackend<GlesRenderer>,
+            size: Size<i32, Physical>,
+            batch: &mut FrameBatch,
+        ) -> Result<SyncPoint, Box<dyn std::error::Error>> {
+            let (renderer, mut target) = backend.bind()?;
+            let fence = self.paint_with_fence(renderer, &mut target, size, |_| Ok(()))?;
+            self.collect_frame_callbacks(batch);
+            Ok(fence)
+        }
+
+        /// 只处理单独获焦的根窗口，弹出层、换焦和动画均由原绘制流程处理。
+        fn can_share_first_frame(&self, surface: &ObjectId) -> bool {
+            self.host_focused
+                && self.windows.len() == 1
+                && self.surface_to_window.contains_key(surface)
+                && !self.anim.is_animating()
+                && self.xdg_shell_state.popup_surfaces().is_empty()
+        }
+
+        /// 合并首图之后没有新内容的请求。其它来源的绘制、输入和回调不受限制。
+        fn request_unchanged_frame(&mut self) {
+            if let Some(mut first) = self.first_refresh.take()
+                && Instant::now() < first.deadline
+                && self.can_share_first_frame(&first.surface)
+            {
+                first.requested = true;
+                self.first_refresh = Some(first);
+            } else {
+                self.needs_redraw = true;
+            }
+        }
+
+        /// 宿主事件与客户端请求共用一个事件循环，关闭和焦点变化沿原有路径处理。
+        fn handle_host_event(&mut self, event: WinitEvent) {
+            match event {
+                WinitEvent::Resized { size, .. } => self.resize_host(size),
+                WinitEvent::Input(input) => self.handle_input(input),
+                WinitEvent::Redraw => self.request_unchanged_frame(),
+                WinitEvent::CloseRequested => self.should_quit = true,
+                WinitEvent::Focus(false) => self.clear_host_focus(),
+                WinitEvent::Focus(true) => self.restore_host_focus(),
+            }
+        }
+
+        /// Nested 的帧只由宿主窗口提交。提交失败或宿主已关闭时不确认帧。
         fn render_frame(
             &mut self,
             backend: &mut winit::WinitGraphicsBackend<GlesRenderer>,
+            events: &mut EventLoop<'_, Self>,
+            clock: &mut SceneClock,
         ) -> Result<(), Box<dyn std::error::Error>> {
-            let output_phys = backend.window_size();
+            let keyboard = self.seat.get_keyboard();
+            let focus = || keyboard.as_ref().and_then(|kbd| kbd.current_focus());
+            let before = focus();
+            let mut size = backend.window_size();
+            let mut batch = FrameBatch::default();
+            let fence = self.draw_nested(backend, size, &mut batch)?;
+            let painted = focus();
+            let animating = self.anim.is_animating();
+            let mut redraw = false;
+            // 首图导入可能转移焦点。先发出已排队的配置，让客户端准备下一帧。
+            // 不把旧窗口上已就绪的输入交给正在换焦、尚未提交的画面。
+            if before == painted && self.popup_owner().is_none() {
+                self.needs_redraw = false;
+                let changed = |state: &Self| {
+                    backend.window_size() != size
+                        || focus() != painted
+                        || state.anim.is_animating() != animating
+                        || state.popup_owner().is_some()
+                };
+                // 已经需要重新绑定时不再等旧图，下一轮分发留到提交后。
+                self.wait_for_nested_drawing(events, |state| changed(state) || fence.is_reached())?;
+                if self.should_quit {
+                    return Ok(());
+                }
+                if changed(self) {
+                    // 宿主尺寸、焦点或动画起点已经改变。只重画一次，避免持续
+                    // resize 饿死提交。成功提交后按原顺序交付两个批次。
+                    size = backend.window_size();
+                    let _ = self.draw_nested(backend, size, &mut batch)?;
+                } else {
+                    // 等待中新到的 buffer 未参与本帧绘制，不能清空它的重绘请求。
+                    redraw = self.needs_redraw;
+                }
+            } else {
+                self.flush_client_events()?;
+            }
+            backend.submit(Some(&[Rectangle::from_size(size)]))?;
+            let first = painted
+                .filter(|_| before.is_none())
+                .map(|surface| surface.id());
+            self.finish_nested_frame(clock, batch, redraw, first);
+            Ok(())
+        }
+
+        /// 只在宿主接受提交后归还该帧的回调。等待中新到的重绘仍由下一帧处理。
+        fn finish_nested_frame(
+            &mut self,
+            clock: &mut SceneClock,
+            mut batch: FrameBatch,
+            redraw: bool,
+            first: Option<ObjectId>,
+        ) {
+            clock.submitted(self);
+            // 本次成功提交已覆盖之前的补绘请求，只有新获焦的首图可能再等一帧。
+            self.first_refresh = first
+                .filter(|surface| self.can_share_first_frame(surface))
+                .map(|surface| FirstRefresh {
+                    surface,
+                    deadline: Instant::now() + clock.frame_interval,
+                    requested: false,
+                });
+            self.needs_redraw |= redraw;
+            batch.presented(self.start_time.elapsed());
+        }
+
+        /// 软件离屏测试只读取绘制结果，提交与翻页由各自的显示后端负责。
+        #[cfg(all(test, feature = "smithay-session"))]
+        fn paint_scene(
+            &mut self,
+            renderer: &mut GlesRenderer,
+            target: &mut GlesTarget<'_>,
+            output_phys: Size<i32, Physical>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            self.paint_with_fence(renderer, target, output_phys, |_| Ok(()))
+                .map(drop)
+        }
+
+        /// 独立会话在导入后和开始渲染前检查设备。仅交付获准的普通键，不重入场景或发送帧回调。
+        /// 返回的同步点只表示绘制进度，不能代替显示后端的提交结果。
+        fn paint_with_fence(
+            &mut self,
+            renderer: &mut GlesRenderer,
+            target: &mut GlesTarget<'_>,
+            output_phys: Size<i32, Physical>,
+            mut poll_devices: impl FnMut(&mut Self) -> Result<(), Box<dyn std::error::Error>>,
+        ) -> Result<SyncPoint, Box<dyn std::error::Error>> {
             let output_damage = Rectangle::from_size(output_phys);
+            // 成功导入可能首次分配槽位，必须在读取布局和焦点前完成这一批导入。
+            self.import_pending_buffers(renderer);
+            self.configure_waiting_popups();
+            poll_devices(self)?;
             let placements = self.current_placements();
             let summaries = self.core.slot_stack_summaries();
 
             {
-                let (renderer, mut framebuffer) = backend.bind()?;
-                self.import_pending_buffers(renderer);
                 let menus = self.popup_elements(renderer);
+                #[cfg(feature = "smithay-session")]
+                let status = self.status_bar(&placements, &summaries);
+                #[cfg(feature = "smithay-session")]
+                let overlay = self
+                    .desktop
+                    .as_mut()
+                    .map(|d| {
+                        d.elements(
+                            renderer,
+                            output_phys,
+                            self.pointer_location,
+                            placements.is_empty() || self.help_visible,
+                            status,
+                        )
+                    })
+                    .transpose()?;
 
+                poll_devices(self)?;
                 // 按 z_order 收集需要绘制的卡片纹理元素。
                 let mut draw_cards = Vec::new();
                 for (slot, active_win, raw_rect) in &placements {
@@ -1553,7 +2153,9 @@ mod linux_nested {
 
                     for card in cards {
                         if let Some(managed) = self.windows.get(&card.window_id) {
-                            if let Some(tex) = managed.texture.clone() {
+                            if let (Some(tex), Some(view)) =
+                                (managed.texture.clone(), managed.views.current)
+                            {
                                 let scaled_w = (card.rect.width * card.scale).max(1.0);
                                 let scaled_h = (card.rect.height * card.scale).max(1.0);
                                 let draw_x = card.rect.x
@@ -1563,19 +2165,18 @@ mod linux_nested {
                                     + (card.rect.height - scaled_h) * 0.5
                                     + card.offset_y;
 
+                                let dst =
+                                    Size::from((scaled_w.round() as i32, scaled_h.round() as i32));
                                 let elem = TextureRenderElement::from_static_texture(
                                     Id::new(),
                                     renderer.context_id(),
                                     (draw_x as f64, draw_y as f64),
                                     tex,
-                                    1,
-                                    Transform::Normal,
+                                    view.scale,
+                                    view.transform,
                                     Some(card.opacity.clamp(0.0, 1.0)),
-                                    None,
-                                    Some(Size::from((
-                                        scaled_w.round() as i32,
-                                        scaled_h.round() as i32,
-                                    ))),
+                                    Some(view.element_src(dst)),
+                                    Some(dst),
                                     None,
                                     Kind::Unspecified,
                                 );
@@ -1598,16 +2199,19 @@ mod linux_nested {
                 let panel_color = self.config.theme.unfocused_border;
                 let bw = self.config.theme.border_width_px.max(1);
 
-                let mut frame =
-                    renderer.render(&mut framebuffer, output_phys, Transform::Flipped180)?;
-                frame.clear(bg, &[output_damage])?;
+                let mut frame = renderer.render(target, output_phys, Transform::Flipped180)?;
+                #[cfg(feature = "smithay-session")]
+                let nested = self.desktop.is_none();
+                #[cfg(not(feature = "smithay-session"))]
+                let nested = true;
+                clear_output(&mut frame, bg, output_damage, nested)?;
 
                 let focused_slot = focused_placement_slot(
                     &placements,
                     self.core.compositor.focus.window,
                     self.core.compositor.focus.slot,
                 );
-                if placements.is_empty() {
+                if nested && placements.is_empty() {
                     let panel = empty_desktop_panel(self.output_size);
                     for (rect, alpha) in [
                         (panel.panel, 0.94),
@@ -1662,7 +2266,7 @@ mod linux_nested {
                     )?;
                 }
 
-                if self.help_visible {
+                if nested && self.help_visible {
                     let help = help_panel_geometry(self.output_size, true);
                     if let Some(rect) = overlay_rectangle(help.panel, self.output_size) {
                         frame.draw_solid(
@@ -1727,6 +2331,25 @@ mod linux_nested {
                     }
                 }
 
+                #[cfg(feature = "smithay-session")]
+                if !nested && self.help_visible && !placements.is_empty() {
+                    frame.draw_solid(
+                        output_damage,
+                        &[output_damage],
+                        Color32F::new(0., 0., 0., 0.48),
+                    )?;
+                }
+                // 菜单可跨窗口。若客户端不接受弹窗避让，仍按真实层次命中菜单，
+                // 状态栏位于菜单下方，软件光标永远在最前。
+                #[cfg(feature = "smithay-session")]
+                if let Some((_, controls)) = &overlay {
+                    draw_render_elements::<GlesRenderer, _, _>(
+                        &mut frame,
+                        1.0,
+                        controls,
+                        &[output_damage],
+                    )?;
+                }
                 if !menus.is_empty() {
                     draw_render_elements::<GlesRenderer, _, _>(
                         &mut frame,
@@ -1735,13 +2358,17 @@ mod linux_nested {
                         &[output_damage],
                     )?;
                 }
-                let _ = frame.finish()?;
+                #[cfg(feature = "smithay-session")]
+                if let Some((Some(cursor), _)) = overlay {
+                    draw_render_elements::<GlesRenderer, _, _>(
+                        &mut frame,
+                        1.0,
+                        &[cursor],
+                        &[output_damage],
+                    )?;
+                }
+                Ok(frame.finish()?)
             }
-
-            backend.submit(Some(&[output_damage]))?;
-            self.send_frame_callbacks();
-            self.needs_redraw = false;
-            Ok(())
         }
     }
 
@@ -1752,6 +2379,31 @@ mod linux_nested {
             width: rect.width as f32,
             height: rect.height as f32,
         }
+    }
+
+    /// 仅在新帧刚绑定、裁剪框仍为整个输出时清屏。独立会话沿用原绘制路径。
+    fn clear_output(
+        frame: &mut GlesFrame<'_, '_>,
+        bg: Color32F,
+        full: Rectangle<i32, Physical>,
+        nested: bool,
+    ) -> Result<(), GlesError> {
+        if !nested {
+            return frame.clear(bg, &[full]);
+        }
+        frame.with_context(|gl| {
+            // Smithay 0.7 的 Frame::clear 会绘制整屏矩形。此处用 GLES 的整帧清除，
+            // 沿用 render 设置的全屏裁剪，并归还唯一修改的 GL 状态。
+            let mut previous = [0.0; 4];
+            // SAFETY: with_context 期间本线程独占当前 GLES 帧。COLOR_CLEAR_VALUE 写入
+            // 四个 GLfloat，指针在调用内有效。输入颜色与原绘制路径一样已预乘透明度。
+            unsafe {
+                gl.GetFloatv(ffi::COLOR_CLEAR_VALUE, previous.as_mut_ptr());
+                gl.ClearColor(bg.r(), bg.g(), bg.b(), bg.a());
+                gl.Clear(ffi::COLOR_BUFFER_BIT);
+                gl.ClearColor(previous[0], previous[1], previous[2], previous[3]);
+            }
+        })
     }
 
     fn rgba_to_color32f(c: RgbaColor) -> Color32F {
@@ -1784,18 +2436,31 @@ mod linux_nested {
                 return;
             };
 
-            with_states(surface, |states| {
+            let was_mapped = managed.mapped;
+            let pixels_changed = with_states(surface, |states| {
                 let mut attrs = states.cached_state.get::<SurfaceAttributes>();
                 let current = attrs.current();
+                // 顶层自行导入整张 SHM 图像并重绘整帧，不经过 Smithay 的损伤消费路径。
+                // 未映射时也要消费本次损伤。将来若做增量更新，须改为转交给渲染器。
+                let changed = current.buffer.is_some() || !current.damage.is_empty();
+                current.damage.clear();
                 if let Some(assignment) = current.buffer.take() {
                     match assignment {
                         BufferAssignment::NewBuffer(buf) => {
-                            if let Some(old) = managed.pending_buffer.replace(buf) {
-                                release_buffer(managed.window_id, old);
+                            managed.mapped = true;
+                            // 同一对象仍在排队时不能先 release，否则客户端可能复写待导入的像素。
+                            if managed.pending_buffer.as_ref() != Some(&buf) {
+                                if let Some(old) = managed.pending_buffer.replace(buf) {
+                                    release_buffer(managed.window_id, old);
+                                } else {
+                                    self.pending_imports.push_back(win_id);
+                                }
                             }
                         }
                         BufferAssignment::Removed => {
+                            managed.mapped = false;
                             if let Some(old) = managed.pending_buffer.take() {
+                                self.pending_imports.retain(|id| *id != win_id);
                                 release_buffer(managed.window_id, old);
                             }
                             managed.texture = None;
@@ -1805,9 +2470,72 @@ mod linux_nested {
                 managed
                     .pending_callbacks
                     .extend(current.frame_callbacks.drain(..));
+                changed
             });
 
-            self.needs_redraw = true;
+            let previous = managed.views.current;
+            managed.update_view();
+            if was_mapped && !managed.mapped {
+                // 顶层走自管 SHM 导入，Smithay 的默认 renderer hook 不会替它重置握手。
+                managed.toplevel.reset_initial_configure_sent();
+                managed.last_configured_size = None;
+                managed.last_configured_activated = None;
+                // 空挂载终止当前映射周期。Smithay 按字段去重，若只清 Core，
+                // 新周期相同的标题不会再通知，单改 app_id 还会带回旧标题。
+                with_states(surface, |states| {
+                    if let Some(data) = states.data_map.get::<XdgToplevelSurfaceData>()
+                        && let Ok(mut role) = data.lock()
+                    {
+                        role.title = None;
+                        role.app_id = None;
+                    }
+                });
+                let event = BackendEvent::ApplicationLabelsChanged {
+                    window: win_id,
+                    labels: ApplicationLabels::new(None, None),
+                };
+                self.core
+                    .handle_command(BackendEventTranslator::translate(event));
+            } else if !managed.mapped {
+                if managed.toplevel.is_initial_configure_sent() {
+                    return;
+                }
+                // 全屏客户区不依赖槽号。先给出可用大小以避免客户端按默认尺寸绘制后立即改尺寸。
+                // 这只是建议，不能占槽或激活。真正导入首图时仍按当时的布局重新配置。
+                let toplevel = managed.toplevel.clone();
+                let size = self
+                    .core
+                    .compositor
+                    .current_workspace()
+                    .filter(|ws| ws.layout == LayoutMode::Fullscreen)
+                    .map(|_| self.content_bounds().into());
+                toplevel.with_pending_state(|state| {
+                    state.size = size;
+                    state.states.unset(xdg_toplevel::State::Activated);
+                });
+                toplevel.send_configure();
+                // 主循环在判断重绘前 flush。空提交不能清掉其它来源已经请求的帧。
+                return;
+            }
+            // 只有同一幅已接受的图像和几何可以合并。导入失败冻结旧图、重复挂载
+            // 同一缓冲、单独的损伤或帧回调都必须沿用原绘制路径。
+            let unchanged = self
+                .first_refresh
+                .as_ref()
+                .is_some_and(|first| first.surface == sid)
+                && !pixels_changed
+                && managed.mapped
+                && previous.is_some()
+                && previous == managed.views.current
+                && managed.views.accepted_size.is_some()
+                && managed.pending_buffer.is_none()
+                && managed.pending_callbacks.is_empty();
+            self.sync_window_view(win_id, previous);
+            if unchanged {
+                self.request_unchanged_frame();
+            } else {
+                self.needs_redraw = true;
+            }
         }
     }
 
@@ -1829,7 +2557,9 @@ mod linux_nested {
         }
 
         fn new_toplevel(&mut self, surface: ToplevelSurface) {
-            let Some(win_id) = self.core.registry.try_create_mock() else {
+            let CommandResult::ApplicationReserved(Some(win_id)) = self.core.handle_command(
+                BackendEventTranslator::translate(BackendEvent::ApplicationCreated),
+            ) else {
                 eprintln!("[Sky Mirror] 窗口 ID 空间已耗尽，拒绝接管新 toplevel");
                 return;
             };
@@ -1840,23 +2570,11 @@ mod linux_nested {
                 .and_then(|creds| u32::try_from(creds.pid).ok());
             let target_slot =
                 resolve_pending_spawn_slot(&mut self.pending_spawn, client_pid, Instant::now());
-            if let Some(ws) = self.core.compositor.current_workspace_mut() {
-                ws.assign_window(win_id);
-                // 聚焦到新分配窗口所在槽位，便于立刻操作。
-                for idx in 0..ws.slots.len() {
-                    if ws.slot_window(idx as u8) == Some(win_id) {
-                        self.core.compositor.focus.slot = idx as u8;
-                        self.core.compositor.focus.window = Some(win_id);
-                        break;
-                    }
-                }
-            }
-            // 若由 Alt+Shift+Enter 触发，则直接把新窗口叠进原聚焦槽位的卡片栈！
-            if let Some(slot) = target_slot {
-                if self.core.compositor.focus.slot != slot {
-                    self.core.move_focused_window_to_slot(slot);
-                }
-            }
+            #[cfg(feature = "smithay-session")]
+            let target_slot = match &mut self.desktop {
+                Some(desktop) => desktop.clients.take_slot(client_pid),
+                None => target_slot,
+            };
             let surface_id = surface.wl_surface().id();
             let toplevel_id = surface.xdg_toplevel().id();
             let client_id = surface.wl_surface().client().map(|c| c.id());
@@ -1869,8 +2587,11 @@ mod linux_nested {
                     window_id: win_id,
                     toplevel: surface,
                     surface_id,
+                    mapped: false,
+                    launch_slot: target_slot,
                     pending_buffer: None,
                     texture: None,
+                    views: view::Views::default(),
                     last_buffer_error: None,
                     pending_callbacks: Vec::new(),
                     last_configured_size: None,
@@ -1882,8 +2603,14 @@ mod linux_nested {
             if smoke_evidence_enabled() {
                 println!("SKY_MIRROR_SMOKE_TOPLEVEL_ADMITTED window={win_id}");
             }
+        }
 
-            self.sync_layout_and_configure();
+        fn title_changed(&mut self, surface: ToplevelSurface) {
+            self.update_application_labels(&surface);
+        }
+
+        fn app_id_changed(&mut self, surface: ToplevelSurface) {
+            self.update_application_labels(&surface);
         }
 
         fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
@@ -1922,8 +2649,10 @@ mod linux_nested {
         toplevel.with_pending_state(|pending| {
             pending.decoration_mode = Some(DecorationMode::ServerSide)
         });
-        // set_mode / unset_mode 即使未改变有效模式，也要回复 xdg_surface.configure。
-        toplevel.send_configure();
+        // 初始空提交前只积累装饰状态。完成握手后即使有效模式不变也要答复每次请求。
+        if toplevel.is_initial_configure_sent() {
+            toplevel.send_configure();
+        }
     }
 
     impl XdgDecorationHandler for NestedCompositor {
@@ -1950,6 +2679,8 @@ mod linux_nested {
         }
 
         fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+            // 回调已持有键盘锁。只撤销旧目标未获交付的前缀，不能回查 Seat。
+            self.alt.revoke();
             // 跟随实际键盘焦点，把 selection offer 交给该 surface 所属客户端。
             set_data_device_focus(
                 &self.display_handle,
@@ -1960,8 +2691,17 @@ mod linux_nested {
         fn cursor_image(
             &mut self,
             _seat: &Seat<Self>,
-            _image: smithay::input::pointer::CursorImageStatus,
+            image: smithay::input::pointer::CursorImageStatus,
         ) {
+            #[cfg(not(feature = "smithay-session"))]
+            let _ = image;
+            // Smithay 在指针离开时可能仍持有内部锁。这里只更新绘制状态，不回查 seat。
+            #[cfg(feature = "smithay-session")]
+            if let Some(desktop) = &mut self.desktop
+                && desktop.set_cursor(image)
+            {
+                self.needs_redraw = true;
+            }
         }
     }
 
@@ -1984,6 +2724,7 @@ mod linux_nested {
     smithay::delegate_shm!(NestedCompositor);
     smithay::delegate_xdg_shell!(NestedCompositor);
     smithay::delegate_xdg_decoration!(NestedCompositor);
+    #[cfg(not(feature = "smithay-session"))]
     smithay::delegate_seat!(NestedCompositor);
     smithay::delegate_data_device!(NestedCompositor);
     smithay::delegate_output!(NestedCompositor);
@@ -2232,10 +2973,164 @@ mod linux_nested {
         }
     }
 
+    /// 两个显示后端共用配置热重载、客户端清理和动画时钟。设备等待由后端负责。
+    struct SceneClock {
+        config_path: PathBuf,
+        watcher: ConfigFileWatcher,
+        last_config_state: Option<ConfigFileState>,
+        last_config_poll: Instant,
+        last_frame: Option<Instant>,
+        frame_interval: Duration,
+    }
+
+    impl SceneClock {
+        const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+        fn new() -> Self {
+            let config_path = SkyMirrorConfig::default_config_path();
+            Self {
+                watcher: ConfigFileWatcher::load(&config_path),
+                config_path,
+                last_config_state: None,
+                last_config_poll: Instant::now(),
+                last_frame: None,
+                frame_interval: Self::FRAME_INTERVAL,
+            }
+        }
+
+        /// 没有可写扫描缓冲或设备暂停时，待绘制标记不能把 poll 逼成忙等。
+        fn timeout(&self, state: &NestedCompositor, can_render: bool) -> Duration {
+            let mut timeout = CONFIG_POLL_INTERVAL.saturating_sub(self.last_config_poll.elapsed());
+            if let Some(spawn) = &state.pending_spawn {
+                timeout = timeout.min(PENDING_SPAWN_TTL.saturating_sub(spawn.created_at.elapsed()));
+            }
+            if can_render {
+                if let Some(frame) = self.last_frame {
+                    timeout = timeout.min(self.frame_interval.saturating_sub(frame.elapsed()));
+                } else if state.needs_redraw {
+                    return Duration::ZERO;
+                }
+            }
+            timeout
+        }
+
+        /// 只有显示后端接受帧后才清除重绘请求。导入新图可能在 prepare 之后开始动画，
+        /// 此时补记首帧时钟，已有动画继续沿用本轮采样时刻。
+        fn submitted(&mut self, state: &mut NestedCompositor) {
+            state.needs_redraw = false;
+            if self.last_frame.is_none() && state.anim.is_animating() {
+                self.last_frame = Some(Instant::now());
+            }
+        }
+
+        /// 先发送输入与 configure。即使此时不能绘制，也不能延迟客户端的协议往返。
+        fn prepare(
+            &mut self,
+            state: &mut NestedCompositor,
+            can_render: bool,
+        ) -> Result<bool, Box<dyn std::error::Error>> {
+            state.prune_disconnected_windows();
+            let now = Instant::now();
+            if now.saturating_duration_since(self.last_config_poll) >= CONFIG_POLL_INTERVAL {
+                self.last_config_poll = now;
+                if let Some(config) = process_config_poll(
+                    &self.config_path,
+                    &mut self.watcher,
+                    &mut self.last_config_state,
+                ) {
+                    state.apply_config(config);
+                }
+            }
+            state.flush_client_events()?;
+            if !can_render {
+                return Ok(false);
+            }
+            if state.anim.is_animating() {
+                if let Some(previous) = self.last_frame {
+                    let elapsed = now.saturating_duration_since(previous);
+                    if elapsed < self.frame_interval {
+                        return Ok(false);
+                    }
+                    state.anim.tick(elapsed.as_secs_f32());
+                }
+                // 首帧不计入之前的空闲时间，结束时仍绘制收敛后的末帧。
+                state.needs_redraw = true;
+            }
+            self.last_frame = state.anim.is_animating().then_some(now);
+            Ok(state.needs_redraw)
+        }
+    }
+
+    /// 无参数仍运行 Nested。只有显式 --session 才允许尝试获取本地 seat。
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-        let config_path = SkyMirrorConfig::default_config_path();
-        let mut config_watcher = ConfigFileWatcher::load(&config_path);
-        let config = config_watcher.config().clone();
+        const USAGE: &str = "用法: sky-mirror [--session | --help]\n无参数使用 Nested 宿主窗口。--session 需要 smithay-session 和本地登录会话。";
+        let mut args = std::env::args_os().skip(1);
+        let flag = args.next();
+        if args.next().is_some() {
+            return Err(USAGE.into());
+        }
+        match flag.as_deref() {
+            None => run_nested(),
+            Some(arg) if arg == "--help" || arg == "-h" => {
+                println!("{USAGE}");
+                Ok(())
+            }
+            Some(arg) if arg == "--session" => {
+                #[cfg(feature = "smithay-session")]
+                {
+                    session::run()
+                }
+                #[cfg(not(feature = "smithay-session"))]
+                {
+                    Err("当前程序未启用 smithay-session，无法启动独立会话".into())
+                }
+            }
+            _ => Err(USAGE.into()),
+        }
+    }
+
+    /// 在 Nested 里，事件分发失败或收到关闭请求都必须先于绘制进入原有的清理路径。
+    fn prepare_nested_frame(
+        events: &mut EventLoop<'_, NestedCompositor>,
+        clock: &mut SceneClock,
+        state: &mut NestedCompositor,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let mut dispatch = |timeout, state: &mut NestedCompositor| {
+            events
+                .dispatch(timeout, state)
+                .map_err(|error| format!("分发宿主或 Wayland 事件失败: {error}"))
+        };
+        let mut timeout = clock.timeout(state, true);
+        if let Some(first) = &state.first_refresh {
+            timeout = first.limit_wait(timeout, Instant::now());
+        }
+        dispatch(timeout, state)?;
+        // 宿主可能将快捷键和紧随的普通键分批送达。先发出首批已有事件，避免
+        // 下一批关闭或出错时丢失它们，再给所有已就绪事件源一次首帧前的机会。
+        // 零超时只限制等待。不能循环排空，否则持续输入会推迟绘制。
+        if !state.should_quit && clock.last_frame.is_none() && state.anim.is_animating() {
+            state.flush_client_events()?;
+            dispatch(Duration::ZERO, state)?;
+        }
+        if state.should_quit {
+            // 宿主先交付同批输入，再通知关闭。退出会跳过常规帧准备，
+            // 两批都要在这里刷出最后排队的事件，不等待客户端处理。
+            state.flush_client_events()?;
+            return Ok(false);
+        }
+        // 没有替换图也不能丢掉宿主的重绘请求。无人请求时到期不产生额外帧。
+        if let Some(first) = &state.first_refresh
+            && Instant::now() >= first.deadline
+        {
+            state.needs_redraw |= first.requested;
+            state.first_refresh = None;
+        }
+        clock.prepare(state, true)
+    }
+
+    fn run_nested() -> Result<(), Box<dyn std::error::Error>> {
+        let mut clock = SceneClock::new();
+        let config = clock.watcher.config().clone();
         let session_path = default_session_path();
 
         let (mut backend, winit_loop) = winit::init::<GlesRenderer>()?;
@@ -2253,7 +3148,7 @@ mod linux_nested {
         let (listening_socket, socket_name) = bind_wayland_socket()?;
         let mut state =
             NestedCompositor::new(display_handle, config, socket_name.clone(), initial_size)?;
-        state.load_session_from_path(&session_path);
+        let restored = state.load_session_from_path(&session_path);
 
         // 把 Winit 和客户端的可读事件交给同一个 poll，不再让新输入等下一次固定休眠。
         let mut events = EventLoop::<NestedCompositor>::try_new()?;
@@ -2261,14 +3156,7 @@ mod linux_nested {
         handle
             .insert_source(
                 crate::host::HostEvents::new(winit_loop),
-                |event, _, state| match event {
-                    WinitEvent::Resized { size, .. } => state.resize_host(size),
-                    WinitEvent::Input(input) => state.handle_winit_input(input),
-                    WinitEvent::Redraw => state.needs_redraw = true,
-                    WinitEvent::CloseRequested => state.should_quit = true,
-                    WinitEvent::Focus(false) => state.clear_host_focus(),
-                    WinitEvent::Focus(true) => state.restore_host_focus(),
-                },
+                |event, _, state| state.handle_host_event(event),
             )
             .map_err(|error| error.error)?;
         handle
@@ -2301,56 +3189,18 @@ mod linux_nested {
         println!("          Alt+1..4 切槽位 (加 Shift 移窗) | Alt+Q 关窗");
         println!("============================================================");
 
-        // 只有动画需要定时驱动。键盘、连接和协议回调各自唤醒，不随帧间隔休眠。
-        const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
-        let mut last_frame: Option<Instant> = None;
-        let mut last_config_poll = Instant::now();
-        let mut last_config_state = None;
         let outcome: Result<(), Box<dyn std::error::Error>> = loop {
-            let mut timeout = CONFIG_POLL_INTERVAL.saturating_sub(last_config_poll.elapsed());
-            if let Some(spawn) = &state.pending_spawn {
-                timeout = timeout.min(PENDING_SPAWN_TTL.saturating_sub(spawn.created_at.elapsed()));
-            }
-            if let Some(frame) = last_frame {
-                timeout = timeout.min(FRAME_INTERVAL.saturating_sub(frame.elapsed()));
-            } else if state.needs_redraw {
-                timeout = Duration::ZERO;
-            }
-            if let Err(error) = events.dispatch(timeout, &mut state) {
-                break Err(format!("分发宿主或 Wayland 事件失败: {error}").into());
-            }
-            if state.should_quit {
-                break Ok(());
-            }
-            state.prune_disconnected_windows();
-            let now = Instant::now();
-            if now.saturating_duration_since(last_config_poll) >= CONFIG_POLL_INTERVAL {
-                last_config_poll = now;
-                if let Some(new_config) =
-                    process_config_poll(&config_path, &mut config_watcher, &mut last_config_state)
-                {
-                    state.apply_config(new_config);
-                }
-            }
-            // 先把输入与 configure 发给客户端，避免它们等软件渲染或交换缓冲区。
-            if let Err(error) = state.display_handle.flush_clients() {
-                break Err(format!("发送 Wayland 事件失败: {error}").into());
-            }
-            if state.anim.is_animating() {
-                if let Some(previous) = last_frame {
-                    let elapsed = now.saturating_duration_since(previous);
-                    if elapsed < FRAME_INTERVAL {
-                        continue;
-                    }
-                    state.anim.tick(elapsed.as_secs_f32());
-                }
-                // 首帧不计入之前的空闲时间，结束时仍绘制收敛后的末帧。
-                state.needs_redraw = true;
-            }
-            last_frame = state.anim.is_animating().then_some(now);
-            if state.needs_redraw {
-                if let Err(error) = state.render_frame(&mut backend) {
+            let render = match prepare_nested_frame(&mut events, &mut clock, &mut state) {
+                Ok(_) if state.should_quit => break Ok(()),
+                Ok(render) => render,
+                Err(error) => break Err(error),
+            };
+            if render {
+                if let Err(error) = state.render_frame(&mut backend, &mut events, &mut clock) {
                     break Err(format!("帧渲染失败: {error}").into());
+                }
+                if state.should_quit {
+                    break Ok(());
                 }
                 if let Err(error) = state.display_handle.flush_clients() {
                     break Err(format!("发送帧回调失败: {error}").into());
@@ -2361,7 +3211,7 @@ mod linux_nested {
         // 先解除 poll 注册并停止接受连接，再落盘和回收启动中的子进程。
         drop(handle);
         drop(events);
-        state.finish_session(&session_path, outcome)?;
+        state.finish_session(&session_path, outcome.and(restored))?;
         println!("[Sky Mirror] 已优雅退出。");
         Ok(())
     }
@@ -2375,9 +3225,14 @@ mod linux_nested {
             Connection, Dispatch, EventQueue, QueueHandle,
             backend::WaylandError,
             protocol::{
-                wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
-                wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface,
+                wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager,
+                wl_data_offer, wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat,
+                wl_shm, wl_shm_pool, wl_surface,
             },
+        };
+        #[cfg(feature = "smithay-session")]
+        use wayland_protocols::wp::cursor_shape::v1::client::{
+            wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
         };
         use wayland_protocols::xdg::{
             decoration::zv1::client::{zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1},
@@ -2390,13 +3245,29 @@ mod linux_nested {
         #[derive(Default)]
         struct ClientEvents {
             compositor: Option<wl_compositor::WlCompositor>,
+            shm: Option<wl_shm::WlShm>,
             shell: Option<xdg_wm_base::XdgWmBase>,
             seat: Option<wl_seat::WlSeat>,
             manager: Option<wl_data_device_manager::WlDataDeviceManager>,
             selection: Option<wl_data_offer::WlDataOffer>,
             enter_serial: Option<u32>,
+            #[cfg(feature = "smithay-session")]
+            shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
+            #[cfg(feature = "smithay-session")]
+            shape_registry: Option<(wl_registry::WlRegistry, u32)>,
             pressed: Vec<u32>,
+            // 记录客户端实收顺序，不能由一次按下推断释放也已到达。
+            key_edges: Vec<(u32, wl_keyboard::KeyState)>,
+            keyboard_mods: Vec<(u32, u32, u32, u32)>,
+            // 合并序号可还原原始顺序，不能从两张独立列表推断按键与修饰键的先后。
+            keyboard_timeline: Vec<(usize, usize)>,
+            pointer_enter: Option<u32>,
+            pointer_enters: usize,
+            pointer_leaves: usize,
+            pointer_releases: usize,
             pointer_presses: usize,
+            pointer_motions: usize,
+            pointer_position: Option<(f64, f64)>,
             activated: bool,
             sizes: Vec<(i32, i32)>,
             closes: usize,
@@ -2406,6 +3277,21 @@ mod linux_nested {
             popup_done: usize,
             repositioned: Vec<u32>,
             configures: usize,
+            frames: Vec<u32>,
+            released: Vec<wl_buffer::WlBuffer>,
+        }
+
+        impl Dispatch<wl_callback::WlCallback, u32> for ClientEvents {
+            fn event(
+                state: &mut Self,
+                _: &wl_callback::WlCallback,
+                _: wl_callback::Event,
+                tag: &u32,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                state.frames.push(*tag);
+            }
         }
 
         impl Dispatch<wl_pointer::WlPointer, ()> for ClientEvents {
@@ -2417,12 +3303,39 @@ mod linux_nested {
                 _: &Connection,
                 _: &QueueHandle<Self>,
             ) {
-                if let wl_pointer::Event::Button {
-                    state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed),
-                    ..
-                } = event
-                {
-                    state.pointer_presses += 1;
+                match event {
+                    wl_pointer::Event::Enter {
+                        serial,
+                        surface_x,
+                        surface_y,
+                        ..
+                    } => {
+                        state.pointer_enter = Some(serial);
+                        state.pointer_enters += 1;
+                        state.pointer_position = Some((surface_x, surface_y));
+                    }
+                    wl_pointer::Event::Motion {
+                        surface_x,
+                        surface_y,
+                        ..
+                    } => {
+                        state.pointer_motions += 1;
+                        state.pointer_position = Some((surface_x, surface_y));
+                    }
+                    wl_pointer::Event::Leave { .. } => {
+                        state.pointer_leaves += 1;
+                        state.pointer_enter = None;
+                        state.pointer_position = None;
+                    }
+                    wl_pointer::Event::Button {
+                        state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed),
+                        ..
+                    } => state.pointer_presses += 1,
+                    wl_pointer::Event::Button {
+                        state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Released),
+                        ..
+                    } => state.pointer_releases += 1,
+                    _ => {}
                 }
             }
         }
@@ -2443,7 +3356,11 @@ mod linux_nested {
                 } = event
                 {
                     match interface.as_str() {
-                        "wl_compositor" => state.compositor = Some(registry.bind(name, 1, qh, ())),
+                        // wl_surface 的 transform、scale、damage_buffer 分别从 v2、v3、v4 起可用。
+                        "wl_compositor" => {
+                            state.compositor = Some(registry.bind(name, version.min(4), qh, ()))
+                        }
+                        "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
                         "xdg_wm_base" => {
                             state.shell = Some(registry.bind(name, version.min(3), qh, ()))
                         }
@@ -2451,6 +3368,11 @@ mod linux_nested {
                             state.decorations = Some(registry.bind(name, 1, qh, ()))
                         }
                         "wl_seat" => state.seat = Some(registry.bind(name, 1, qh, ())),
+                        #[cfg(feature = "smithay-session")]
+                        "wp_cursor_shape_manager_v1" => {
+                            state.shape_registry = Some((registry.clone(), name));
+                            state.shape_manager = Some(registry.bind(name, version.min(2), qh, ()))
+                        }
                         "wl_data_device_manager" => {
                             state.manager = Some(registry.bind(name, 1, qh, ()))
                         }
@@ -2461,9 +3383,29 @@ mod linux_nested {
         }
 
         wayland_client::delegate_noop!(ClientEvents: ignore wl_compositor::WlCompositor);
+        wayland_client::delegate_noop!(ClientEvents: ignore wl_shm::WlShm);
+        wayland_client::delegate_noop!(ClientEvents: ignore wl_shm_pool::WlShmPool);
+        impl Dispatch<wl_buffer::WlBuffer, ()> for ClientEvents {
+            fn event(
+                state: &mut Self,
+                buffer: &wl_buffer::WlBuffer,
+                event: wl_buffer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let wl_buffer::Event::Release = event {
+                    state.released.push(buffer.clone());
+                }
+            }
+        }
         wayland_client::delegate_noop!(ClientEvents: ignore wl_surface::WlSurface);
         wayland_client::delegate_noop!(ClientEvents: ignore xdg_wm_base::XdgWmBase);
         wayland_client::delegate_noop!(ClientEvents: ignore wl_seat::WlSeat);
+        #[cfg(feature = "smithay-session")]
+        wayland_client::delegate_noop!(ClientEvents: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
+        #[cfg(feature = "smithay-session")]
+        wayland_client::delegate_noop!(ClientEvents: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
         wayland_client::delegate_noop!(ClientEvents: ignore wl_data_device_manager::WlDataDeviceManager);
         wayland_client::delegate_noop!(ClientEvents: ignore wl_data_offer::WlDataOffer);
 
@@ -2562,11 +3504,36 @@ mod linux_nested {
                 match event {
                     wl_keyboard::Event::Enter { serial, .. } => state.enter_serial = Some(serial),
                     wl_keyboard::Event::Leave { .. } => state.enter_serial = None,
+                    wl_keyboard::Event::Modifiers {
+                        mods_depressed,
+                        mods_latched,
+                        mods_locked,
+                        group,
+                        ..
+                    } => {
+                        state.keyboard_mods.push((
+                            mods_depressed,
+                            mods_latched,
+                            mods_locked,
+                            group,
+                        ));
+                        state
+                            .keyboard_timeline
+                            .push((state.key_edges.len(), state.keyboard_mods.len()));
+                    }
                     wl_keyboard::Event::Key {
                         key,
-                        state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed),
+                        state: wayland_client::WEnum::Value(edge),
                         ..
-                    } => state.pressed.push(key),
+                    } => {
+                        state.key_edges.push((key, edge));
+                        state
+                            .keyboard_timeline
+                            .push((state.key_edges.len(), state.keyboard_mods.len()));
+                        if edge == wl_keyboard::KeyState::Pressed {
+                            state.pressed.push(key);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -2651,6 +3618,11 @@ mod linux_nested {
                     .backend()
                     .flush(Some(self.server_id.clone()))
                     .unwrap();
+                self.receive_pending();
+            }
+
+            /// 只接收服务端已经写出的事件，避免测试额外执行分发或刷出缓冲。
+            fn receive_pending(&mut self) {
                 if let Some(guard) = self.queue.prepare_read() {
                     match guard.read() {
                         Ok(_) => {}
@@ -2678,10 +3650,65 @@ mod linux_nested {
                 (surface, xdg)
             }
 
-            fn open_window(&self) -> xdg_toplevel::XdgToplevel {
+            /// 只在收到初始 configure 后提交真实的共享内存 buffer。匿名文件随连接回收。
+            fn attach_buffer(&self, surface: &wl_surface::WlSurface) {
+                self.attach_shm(surface, 1, 1);
+            }
+
+            fn attach_shm(
+                &self,
+                surface: &wl_surface::WlSurface,
+                w: i32,
+                h: i32,
+            ) -> wl_buffer::WlBuffer {
+                use smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
+                let fd = memfd_create(c"sky-mirror-pixel", MemfdFlags::CLOEXEC).unwrap();
+                let file = std::fs::File::from(fd);
+                let bytes = w * h * 4;
+                file.set_len(bytes as u64).unwrap();
+                let qh = self.queue.handle();
+                let pool =
+                    self.events
+                        .shm
+                        .as_ref()
+                        .unwrap()
+                        .create_pool(file.as_fd(), bytes, &qh, ());
+                let buffer = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Xrgb8888, &qh, ());
+                pool.destroy();
+                surface.attach(Some(&buffer), 0, 0);
+                surface.commit();
+                buffer
+            }
+
+            /// 不建立 EGL 的协议单测显式模拟一次成功上传，只证明后续焦点和协议契约。
+            /// 普通 pump 不导入图片，真实的首帧回归单独使用软件 GLES。
+            fn pump_accepted_image(
+                &mut self,
+                display: &mut Display<NestedCompositor>,
+                state: &mut NestedCompositor,
+            ) {
+                self.pump(display, state);
+                let id = state.pending_imports.pop_front().expect("没有待上传图像");
+                let window = state.windows.get_mut(&id).unwrap();
+                assert_eq!(window._client_id.as_ref(), Some(&self.server_id));
+                let buffer = window.pending_buffer.take().unwrap();
+                let size = smithay::backend::renderer::buffer_dimensions(&buffer).unwrap();
+                release_buffer(id, buffer);
+                state.accept_image(id, size);
+                self.pump(display, state);
+            }
+
+            fn open_window(
+                &mut self,
+                display: &mut Display<NestedCompositor>,
+                state: &mut NestedCompositor,
+            ) -> xdg_toplevel::XdgToplevel {
                 let (surface, xdg) = self.xdg_surface();
                 let window = xdg.get_toplevel(&self.queue.handle(), ());
                 surface.commit();
+                self.pump(display, state);
+                self.attach_buffer(&surface);
+                self.pump_accepted_image(display, state);
                 window
             }
 
@@ -2725,8 +3752,14 @@ mod linux_nested {
                 .as_ref()
                 .expect("装饰协议 global")
                 .get_toplevel_decoration(&window, &qh, ());
+            // 新装饰只能更新 pending，初始空 commit 之前不得抢发 configure。
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.configures, 0);
+            assert!(client.events.decoration_modes.is_empty());
             surface.commit();
             client.pump(&mut display, &mut state);
+            assert_eq!(client.events.configures, 1);
+            assert!(!client.events.activated);
             assert_eq!(
                 client.events.decoration_modes,
                 [wayland_client::WEnum::Value(Mode::ServerSide)]
@@ -2761,6 +3794,8 @@ mod linux_nested {
             let _window = parent.get_toplevel(&qh, ());
             root.commit();
             client.pump(&mut display, &mut state);
+            client.attach_buffer(&root);
+            client.pump_accepted_image(&mut display, &mut state);
             let keyboard = state.seat.get_keyboard().unwrap();
             let previous = keyboard.current_focus().unwrap();
             let (_surface, shell) = client.xdg_surface();
@@ -2786,7 +3821,7 @@ mod linux_nested {
             // 两个不同连接。第二个窗口拥有一个菜单和复用同一按下序号的子菜单。
             let (mut display, mut state) = server();
             let mut first = TestClient::connect(&mut display, &mut state);
-            first.open_window();
+            first.open_window(&mut display, &mut state);
             first.pump(&mut display, &mut state);
             let mut client = TestClient::connect(&mut display, &mut state);
             let qh = client.queue.handle();
@@ -2794,10 +3829,23 @@ mod linux_nested {
             let _role = parent.get_toplevel(&qh, ());
             root.commit();
             client.pump(&mut display, &mut state);
+            client.attach_buffer(&root);
+            client.pump_accepted_image(&mut display, &mut state);
             let keyboard = state.seat.get_keyboard().unwrap();
             let pointer = state.seat.get_pointer().unwrap();
             let root_focus = keyboard.current_focus().unwrap();
             assert_eq!(root_focus.client().unwrap().id(), client.server_id);
+            // 先让父窗口满足直连输入条件，再用真实菜单抓取验证提前分发会关闭。
+            #[cfg(feature = "smithay-session")]
+            let input = {
+                for _ in 0..10 {
+                    state.anim.tick(0.1);
+                }
+                let mut input = session::FrameInput::default();
+                input.remember_target(&state);
+                assert!(input.may_type(&state, [Some(53)]));
+                input
+            };
             let serial = SERIAL_COUNTER.next_serial();
             state.remember_press(serial, Some(root_focus.clone()));
             let pos = client
@@ -2818,6 +3866,8 @@ mod linux_nested {
                 client.pump(&mut display, &mut state);
                 assert!(keyboard.has_grab(serial));
                 assert!(pointer.has_grab(serial));
+                #[cfg(feature = "smithay-session")]
+                assert!(!input.may_type(&state, [Some(53)]));
                 assert_ne!(keyboard.current_focus().unwrap(), root_focus);
                 stack.push((popup, surface, parent_role));
                 parent_role = shell;
@@ -2842,6 +3892,48 @@ mod linux_nested {
         }
 
         #[test]
+        fn scaled_parent_moves_the_menu_anchor_but_not_the_submenu_or_menu_size() {
+            // 真实 SHM 客户区只有全屏槽的一半。菜单尺寸是自己的逻辑大小，不能一起放大。
+            let (mut display, mut state) = server();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            let (root, mut parent) = client.xdg_surface();
+            let _top = parent.get_toplevel(&qh, ());
+            root.commit();
+            client.pump(&mut display, &mut state);
+            parent.set_window_geometry(8, 12, 392, 292);
+            client.attach_shm(&root, 408, 316);
+            client.pump_accepted_image(&mut display, &mut state);
+            let rect = state.current_placements()[0].2;
+            assert_eq!((rect.width, rect.height), (784, 584));
+            let pos = client
+                .events
+                .shell
+                .as_ref()
+                .unwrap()
+                .create_positioner(&qh, ());
+            pos.set_size(90, 60);
+            pos.set_anchor_rect(15, 10, 10, 8);
+            pos.set_anchor(xdg_positioner::Anchor::BottomRight);
+            pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+            let mut active = Vec::new();
+            for expected in [(50, 36, 90, 60), (25, 18, 90, 60)] {
+                let (surface, shell) = client.xdg_surface();
+                let popup = shell.get_popup(Some(&parent), &pos, &qh, ());
+                surface.commit();
+                client.pump(&mut display, &mut state);
+                assert_eq!(client.events.popup_geometry.last(), Some(&expected));
+                client.attach_shm(&surface, 90, 60);
+                client.pump(&mut display, &mut state);
+                active.push((popup, parent, surface));
+                parent = shell;
+            }
+            // 两层弹窗的累计位置参与真实 surface-tree 命中，覆盖区最上层是子菜单。
+            let (_, origin) = state.popup_under((84., 63.).into()).unwrap();
+            assert_eq!(origin, (83., 62.).into());
+        }
+
+        #[test]
         fn popup_initial_configure_and_reposition_reach_client() {
             let (mut display, mut state) = server();
             let mut client = TestClient::connect(&mut display, &mut state);
@@ -2850,7 +3942,9 @@ mod linux_nested {
             let _window = parent.get_toplevel(&qh, ());
             parent_surface.commit();
             client.pump(&mut display, &mut state);
-
+            // 此用例保持 1:1，锚框完全位于父窗口客户区内。
+            client.attach_shm(&parent_surface, 784, 584);
+            client.pump_accepted_image(&mut display, &mut state);
             let (surface, xdg) = client.xdg_surface();
             let positioner = client
                 .events
@@ -2884,12 +3978,470 @@ mod linux_nested {
             assert_eq!(client.events.configures, before + 2);
         }
 
+        #[cfg(feature = "smithay-session")]
+        mod first_image;
+
+        mod alt_shortcuts;
+        mod click_grab;
+
+        #[cfg(feature = "smithay-session")]
+        mod desktop_bar;
+
+        #[cfg(feature = "smithay-session")]
+        mod cursor_shape;
+
+        #[test]
+        fn xdg_labels_do_not_survive_unmap_or_revive_on_single_field_updates() {
+            let (mut display, mut state) = server();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let (surface, shell) = client.xdg_surface();
+            let top = shell.get_toplevel(&client.queue.handle(), ());
+            top.set_title("OldTitle".into());
+            top.set_app_id("org.example.Old".into());
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            client.attach_shm(&surface, 60, 50);
+            client.pump_accepted_image(&mut display, &mut state);
+            let id = state.core.compositor.focus.window.unwrap();
+            assert_eq!(state.core.registry.get(id).unwrap().title, "OldTitle");
+
+            // 空挂载后先不重设文本，再只改 app_id。不能从 Smithay 角色里读回旧标题。
+            surface.attach(None, 0, 0);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            client.attach_shm(&surface, 60, 50);
+            client.pump_accepted_image(&mut display, &mut state);
+            assert_eq!(state.core.compositor.focus.window, Some(id));
+            let record = state.core.registry.get(id).unwrap();
+            assert!(record.title.is_empty() && record.app_id.is_none());
+            top.set_app_id("org.example.New".into());
+            client.pump(&mut display, &mut state);
+            let record = state.core.registry.get(id).unwrap();
+            assert!(record.title.is_empty());
+            assert_eq!(record.app_id.as_deref(), Some("org.example.New"));
+            // 同样的标题在新的映射周期仍应触发通知。
+            top.set_title("OldTitle".into());
+            client.pump(&mut display, &mut state);
+            assert_eq!(state.core.registry.get(id).unwrap().title, "OldTitle");
+        }
+
+        #[test]
+        fn xdg_labels_follow_their_live_role_without_stealing_focus_or_leaking_to_disk() {
+            // 两个独立连接。第二个角色提交标题时还没有交给合成器任何可见内容。
+            let (mut display, mut state) = server();
+            let mut first = TestClient::connect(&mut display, &mut state);
+            let a = first.open_window(&mut display, &mut state);
+            let active = state.core.compositor.focus.window.unwrap();
+            let mut second = TestClient::connect(&mut display, &mut state);
+            let (surface, shell) = second.xdg_surface();
+            let b = shell.get_toplevel(&second.queue.handle(), ());
+            b.set_title("  资料\u{202e}窗口\n  ".into());
+            b.set_app_id("org.example.Reader".into());
+            surface.commit();
+            second.pump(&mut display, &mut state);
+            let id = *state.windows.keys().find(|&&w| w != active).unwrap();
+            let labels = state.core.registry.get(id).unwrap();
+            assert_eq!(labels.title, "资料窗口");
+            assert_eq!(labels.app_id.as_deref(), Some("org.example.Reader"));
+            assert_eq!(state.core.compositor.focus.window, Some(active));
+            assert!(state.current_placements().iter().all(|(_, w, _)| *w != id));
+
+            // 接受图像后再改名，无须补交画面。另一个连接的改名不能影响焦点。
+            second.attach_shm(&surface, 100, 80);
+            second.pump_accepted_image(&mut display, &mut state);
+            b.set_title("PrivateNote".into());
+            b.set_app_id("org.example.Note".into());
+            second.pump(&mut display, &mut state);
+            a.set_title("Terminal".into());
+            first.pump(&mut display, &mut state);
+            assert_eq!(state.core.registry.get(active).unwrap().title, "Terminal");
+            let labels = state.core.registry.get(id).unwrap();
+            assert_eq!(labels.title, "PrivateNote");
+            assert_eq!(labels.app_id.as_deref(), Some("org.example.Note"));
+            assert_eq!(state.core.compositor.focus.window, Some(id));
+
+            // 只读诊断、正常会话存档都不得泄漏应用私有文本。仅回收本测试独占的文件。
+            let diagnostic = state.core.debug_snapshot().pretty_print();
+            let path = std::env::temp_dir().join(format!("sky-labels-{}.json", std::process::id()));
+            drop(std::fs::File::create_new(&path).unwrap());
+            state.save_session_to_path(&path).unwrap();
+            let session = std::fs::read_to_string(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            let registry = format!("{:?}", state.core.registry);
+            let rendering = format!("{:?}", state.core.current_render_frame_for_current_output());
+            for text in [&diagnostic, &session, &registry, &rendering] {
+                assert!(!text.contains("PrivateNote"));
+                assert!(!text.contains("org.example.Note"));
+            }
+            let old = state.windows[&id].toplevel.clone();
+            b.destroy();
+            second.pump(&mut display, &mut state);
+            state.title_changed(old);
+            let closed = state.core.registry.get(id).unwrap();
+            assert!(!closed.alive);
+            assert!(closed.title.is_empty() && closed.app_id.is_none());
+            assert_eq!(state.core.compositor.focus.window, Some(active));
+        }
+
+        #[test]
+        fn discarded_first_buffer_cannot_keep_a_slot_or_keyboard_and_can_recover() {
+            // 一个正常窗口在场。第二个角色首帧在导入前销毁，但角色和连接继续存活。
+            let (mut display, mut state) = server();
+            let mut first = TestClient::connect(&mut display, &mut state);
+            first.open_window(&mut display, &mut state);
+            first.pump(&mut display, &mut state);
+            let first_id = state.core.compositor.focus.window.unwrap();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            client.events.seat.as_ref().unwrap().get_keyboard(&qh, ());
+            let (surface, xdg) = client.xdg_surface();
+            let _window = xdg.get_toplevel(&qh, ());
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            let buffer = client.attach_shm(&surface, 100, 80);
+            client.pump(&mut display, &mut state);
+            let id = *state.pending_imports.front().unwrap();
+            assert_ne!(id, first_id);
+            assert_eq!(state.core.compositor.focus.window, Some(first_id));
+            assert!(client.events.enter_serial.is_none());
+            buffer.destroy();
+            client.pump(&mut display, &mut state);
+            assert!(state.pending_imports.is_empty());
+            assert!(state.windows[&id].pending_buffer.is_none());
+            assert!(state.core.registry.is_alive(id));
+            assert_eq!(state.core.compositor.focus.window, Some(first_id));
+            assert!(state.current_placements().iter().all(|(_, w, _)| *w != id));
+            assert!(client.events.enter_serial.is_none());
+
+            // 未提交 null attach，不应重置初始握手。相同角色的新缓冲可以直接恢复映射。
+            client.attach_shm(&surface, 100, 80);
+            client.pump_accepted_image(&mut display, &mut state);
+            assert_eq!(state.core.compositor.focus.window, Some(id));
+            assert!(client.events.enter_serial.is_some());
+            // 无交集几何也没有可见像素，修正几何即可恢复，不需要换角色或重连。
+            xdg.set_window_geometry(101, 0, 8, 8);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert_eq!(state.core.compositor.focus.window, Some(first_id));
+            xdg.set_window_geometry(1, 1, 98, 78);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert_eq!(state.core.compositor.focus.window, Some(id));
+        }
+
+        #[test]
+        fn initial_size_uses_only_known_fullscreen_bounds_without_assigning_focus() {
+            // 首个无图 commit 只能谈尺寸。分屏和四格要等入槽后才知道窗口位置。
+            for (layout, bar) in [
+                (LayoutMode::Fullscreen, 0),
+                #[cfg(feature = "smithay-session")]
+                (
+                    LayoutMode::Fullscreen,
+                    crate::direct::StatusBar::HEIGHT as i32,
+                ),
+                (LayoutMode::Split, 0),
+                (LayoutMode::Grid, 0),
+            ] {
+                let (mut display, mut state) = server();
+                #[cfg(feature = "smithay-session")]
+                if bar != 0 {
+                    state.desktop = Some(desktop::Desktop::default());
+                }
+                state
+                    .core
+                    .compositor
+                    .current_workspace_mut()
+                    .unwrap()
+                    .layout = layout;
+                let mut client = TestClient::connect(&mut display, &mut state);
+                let qh = client.queue.handle();
+                client.events.seat.as_ref().unwrap().get_keyboard(&qh, ());
+                let (surface, xdg) = client.xdg_surface();
+                let _role = xdg.get_toplevel(&qh, ());
+                state.needs_redraw = false;
+                surface.commit();
+                client.pump(&mut display, &mut state);
+
+                // Red：全屏原先给出 0×0，终端会先按自己的默认大小绘图，再按工作区重建。
+                let gap = 2 * state.config.theme.slot_gap_px as i32;
+                let initial = if layout == LayoutMode::Fullscreen {
+                    (800 - gap, 600 - gap - bar)
+                } else {
+                    (0, 0)
+                };
+                assert_eq!(client.events.sizes, [initial], "{layout:?}");
+                assert!(!client.events.activated && client.events.enter_serial.is_none());
+                assert!(state.current_placements().is_empty());
+                assert_eq!(state.core.compositor.focus.window, None);
+                assert!(!state.needs_redraw);
+
+                // 客户端可能晚于输出变化才上传。新 placement 的尺寸和焦点始终优先。
+                state.resize_host((1000, 700).into());
+                client.pump(&mut display, &mut state);
+                assert_eq!(client.events.sizes, [initial]);
+                client.attach_buffer(&surface);
+                client.pump_accepted_image(&mut display, &mut state);
+                let [(_, _, rect)] = state.current_placements()[..] else {
+                    panic!("导入完成后首个窗口应当可见");
+                };
+                assert_eq!(
+                    client.events.sizes.last(),
+                    Some(&(rect.width as i32, rect.height as i32))
+                );
+                assert!(client.events.activated && client.events.enter_serial.is_some());
+            }
+        }
+
+        /// 单窗口协议用例直接检查 Smithay 保存的当前损伤，不能用是否重画推测它已被消费。
+        fn committed_damage_count(state: &NestedCompositor) -> usize {
+            assert_eq!(state.windows.len(), 1);
+            let surface = state.windows.values().next().unwrap().toplevel.wl_surface();
+            with_states(surface, |states| {
+                let mut attrs = states.cached_state.get::<SurfaceAttributes>();
+                attrs.current().damage.len()
+            })
+        }
+
+        #[test]
+        fn empty_role_commits_configure_without_scheduling_a_frame() {
+            // 清掉启动时的首帧请求。未映射角色没有像素，仍须及时响应 XDG 握手。
+            let (mut display, mut state) = server();
+            let mut clock = SceneClock::new();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            let (surface, xdg) = client.xdg_surface();
+            let _role = xdg.get_toplevel(&qh, ());
+            state.needs_redraw = false;
+            surface.frame(&qh, 63);
+            for _ in 0..3 {
+                surface.damage(0, 0, 1, 1);
+                surface.commit();
+                client.pump(&mut display, &mut state);
+                assert_eq!(client.events.configures, 1);
+                assert!(
+                    !clock.prepare(&mut state, true).unwrap(),
+                    "无图角色重复要求整帧绘制"
+                );
+                assert!(client.events.frames.is_empty());
+            }
+
+            assert_eq!(committed_damage_count(&state), 0, "无图提交遗留了损伤");
+
+            // 其它事件已经请求的帧不能被清除，首次提交像素仍要调度并保留等待中的回调。
+            state.needs_redraw = true;
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert!(state.needs_redraw);
+            state.needs_redraw = false;
+            client.attach_buffer(&surface);
+            client.pump_accepted_image(&mut display, &mut state);
+            assert!(clock.prepare(&mut state, true).unwrap());
+            let mut batch = FrameBatch::default();
+            state.collect_frame_callbacks(&mut batch);
+            batch.presented(state.start_time.elapsed());
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.frames, [63]);
+
+            // 已有图像的 frame-only 提交、取消映射都必须让显示后端工作。
+            state.needs_redraw = false;
+            surface.frame(&qh, 64);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert!(state.needs_redraw);
+            state.needs_redraw = false;
+            surface.attach(None, 0, 0);
+            surface.damage_buffer(0, 0, 1, 1);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert!(state.needs_redraw);
+            assert_eq!(committed_damage_count(&state), 0, "取消映射遗留了损伤");
+            state.needs_redraw = false;
+            let count = client.events.configures;
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.configures, count + 1);
+            assert!(!state.needs_redraw);
+        }
+
+        #[test]
+        fn unmapped_toplevel_cannot_hold_focus_or_a_slot_and_can_map_again() {
+            let (mut display, mut state) = server();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            client.events.seat.as_ref().unwrap().get_keyboard(&qh, ());
+            let (surface, xdg) = client.xdg_surface();
+            let _role = xdg.get_toplevel(&qh, ());
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert!(client.events.configures > 0);
+            assert!(state.current_placements().is_empty(), "角色尚未提交像素");
+            assert!(client.events.enter_serial.is_none());
+            let id = *state.windows.keys().next().unwrap();
+            for _ in 0..2 {
+                client.attach_buffer(&surface);
+                client.pump_accepted_image(&mut display, &mut state);
+                assert_eq!(state.current_placements()[0].1, id);
+                assert_eq!(state.core.compositor.focus.window, Some(id));
+                assert!(client.events.enter_serial.is_some());
+                state.move_pointer((100.0, 100.0).into(), 10);
+                assert!(state.seat.get_pointer().unwrap().current_focus().is_some());
+                let pointer = state.seat.get_pointer().unwrap();
+                let button = |state, time| ButtonEvent {
+                    button: 0x110,
+                    state,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                };
+                state.forwarded_buttons.insert(0x110);
+                pointer.button(&mut state, &button(ButtonState::Pressed, 11));
+                assert!(pointer.is_grabbed());
+                // 显式 null attach 只撤销映射，不结束仍存活的角色和连接。
+                surface.attach(None, 0, 0);
+                surface.commit();
+                client.pump(&mut display, &mut state);
+                assert!(state.current_placements().is_empty());
+                assert!(client.events.enter_serial.is_none());
+                assert!(state.seat.get_pointer().unwrap().current_focus().is_none());
+                assert!(!pointer.is_grabbed());
+                assert!(state.forwarded_buttons.is_empty());
+                assert!(state.core.registry.is_alive(id));
+                let before = client.events.configures;
+                surface.commit();
+                client.pump(&mut display, &mut state);
+                assert_eq!(client.events.configures, before + 1);
+            }
+        }
+
+        #[test]
+        fn presentation_completes_only_the_callbacks_captured_at_submission() {
+            // 在第一次提交到显示设备之后、翻页完成之前，客户端又提交了下一批回调。
+            let (mut display, mut state) = server();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            let (surface, xdg) = client.xdg_surface();
+            let _top = xdg.get_toplevel(&qh, ());
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            client.attach_buffer(&surface);
+            surface.frame(&qh, 1);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert!(client.events.frames.is_empty());
+            let mut batch = FrameBatch::default();
+            state.collect_frame_callbacks(&mut batch);
+            surface.frame(&qh, 2);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            batch.presented(state.start_time.elapsed());
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.frames, [1]);
+            state.collect_frame_callbacks(&mut batch);
+            batch.presented(state.start_time.elapsed());
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.frames, [1, 2]);
+        }
+
+        #[test]
+        fn paused_frames_wait_for_a_fresh_presentation_and_ignore_a_disconnected_client() {
+            // 暂停时不能假报已经翻页。保留待发批次，在恢复成功后合并交付。
+            let (mut display, mut state) = server();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            let (surface, xdg) = client.xdg_surface();
+            let _top = xdg.get_toplevel(&qh, ());
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            client.attach_buffer(&surface);
+            let mut batch = FrameBatch::default();
+            for tag in 1..=2 {
+                surface.frame(&qh, tag);
+                surface.commit();
+                client.pump(&mut display, &mut state);
+                state.collect_frame_callbacks(&mut batch);
+                assert!(client.events.frames.is_empty());
+            }
+            batch.presented(state.start_time.elapsed());
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.frames, [1, 2]);
+            surface.frame(&qh, 3);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            state.collect_frame_callbacks(&mut batch);
+            assert_eq!(batch.0.len(), 1);
+            // 主动断开 socket 后销毁客户端的全部协议资源，批次仍应可安全清空。
+            client
+                .conn
+                .as_fd()
+                .try_clone_to_owned()
+                .map(UnixStream::from)
+                .unwrap()
+                .shutdown(std::net::Shutdown::Both)
+                .unwrap();
+            display.dispatch_clients(&mut state).unwrap();
+            assert!(!batch.0[0].1.is_alive());
+            batch.presented(state.start_time.elapsed());
+            assert!(batch.0.is_empty());
+        }
+
+        #[test]
+        #[cfg(feature = "smithay-session")]
+        fn exit_shortcut_is_reserved_only_inside_a_direct_session() {
+            let (_display, mut state) = server();
+            for direct in [false, true] {
+                state.desktop = direct.then(desktop::Desktop::default);
+                state.clear_input_state();
+                state.handle_compositor_shortcut(XKB_KEY_ALT_L, KeyState::Pressed);
+                assert!(!state.handle_compositor_shortcut(XKB_KEY_ESC, KeyState::Pressed));
+                state.handle_compositor_shortcut(XKB_KEY_SHIFT_R, KeyState::Pressed);
+                assert_eq!(
+                    state.handle_compositor_shortcut(XKB_KEY_ESC, KeyState::Pressed),
+                    direct
+                );
+                assert_eq!(state.should_quit, direct);
+            }
+        }
+
+        #[test]
+        fn pending_scanout_does_not_spin_or_consume_a_redraw() {
+            let (_display, mut state) = server();
+            let mut clock = SceneClock::new();
+            clock.last_config_poll = Instant::now();
+            assert!(state.needs_redraw);
+            assert!(clock.timeout(&state, false) > Duration::ZERO);
+            assert!(!clock.prepare(&mut state, false).unwrap());
+            assert!(state.needs_redraw);
+            assert_eq!(clock.timeout(&state, true), Duration::ZERO);
+            assert!(clock.prepare(&mut state, true).unwrap());
+        }
+
         #[test]
         fn nested_starts_with_unallocated_window_ids() {
             let (_display, state) = server();
             assert!(state.windows.is_empty());
             assert_eq!(state.core.registry.next_id(), 1);
             assert!(state.core.registry.get(1).is_none());
+        }
+
+        #[test]
+        fn failed_run_leaves_the_saved_layout_untouched() {
+            // 准备独占的临时路径，运行错误后不能拿半初始化的工作区覆盖之前的内容。
+            let (_display, mut state) = server();
+            let path = std::env::temp_dir()
+                .join(format!("sky-session-preserve-{}.json", std::process::id()));
+            std::fs::File::create_new(&path)
+                .unwrap()
+                .write_all(b"previous session")
+                .unwrap();
+            let failure = state.finish_session(&path, Err("设备已撤权".into()));
+            let restored = state.load_session_from_path(&path);
+            let rejected = state.finish_session(&path, restored);
+            let after = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(failure.unwrap_err().to_string(), "设备已撤权");
+            assert!(rejected.unwrap_err().to_string().contains("停止保存会话"));
+            assert!(after == b"previous session", "失败的会话覆盖了已有文件");
         }
 
         #[test]
@@ -2900,7 +4452,7 @@ mod linux_nested {
             let saved = state.finish_session(&invalid, Ok(())).unwrap_err();
             assert!(saved.to_string().contains("保存会话"));
 
-            // 渲染或协议出错后，随后的保存错误不能吞掉首个故障。资源由作用域回收。
+            // 渲染或协议出错后跳过保存，保留首个故障。资源由作用域回收。
             let failed = state.finish_session(&invalid, Err("帧渲染失败".into()));
             assert_eq!(failed.unwrap_err().to_string(), "帧渲染失败");
         }
@@ -2913,6 +4465,24 @@ mod linux_nested {
             state.handle_compositor_shortcut(XKB_KEY_ALT_L, KeyState::Released);
         }
 
+        /// 通过实际 Seat 发送 x 的一次按下或释放，允许跨事件批次检查客户端实收。
+        fn send_test_x_edge(state: &mut NestedCompositor, edge: KeyState) {
+            let keyboard = state.seat.get_keyboard().unwrap();
+            keyboard.input::<(), _>(
+                state,
+                (45_u32 + 8).into(),
+                edge,
+                SERIAL_COUNTER.next_serial(),
+                0,
+                |_, _, _| FilterResult::Forward,
+            );
+        }
+
+        fn send_test_x(state: &mut NestedCompositor) {
+            send_test_x_edge(state, KeyState::Pressed);
+            send_test_x_edge(state, KeyState::Released);
+        }
+
         /// 逐条独立连接收取真实 wl_keyboard、xdg_toplevel 事件。按键从 Seat 送入，
         /// 只证明协议分发，宿主的物理输入和实际高亮另做图形验收。
         fn assert_key_target(
@@ -2921,17 +4491,7 @@ mod linux_nested {
             clients: &mut [TestClient],
             expected: Option<usize>,
         ) {
-            let keyboard = state.seat.get_keyboard().unwrap();
-            for key_state in [KeyState::Pressed, KeyState::Released] {
-                keyboard.input::<(), _>(
-                    state,
-                    (45_u32 + 8).into(),
-                    key_state,
-                    SERIAL_COUNTER.next_serial(),
-                    0,
-                    |_, _, _| FilterResult::Forward,
-                );
-            }
+            send_test_x(state);
             let mut recipients = Vec::new();
             for (index, client) in clients.iter_mut().enumerate() {
                 client.pump(display, state);
@@ -2960,6 +4520,661 @@ mod linux_nested {
             }
         }
 
+        #[cfg(feature = "smithay-session")]
+        #[test]
+        fn a_keyboard_burst_yields_only_until_the_original_frame_deadline() {
+            // 真实 Seat 和顶层建立焦点。这里仅模拟分类后的按放，整串实收另在独立会话验证。
+            use crate::direct::DirectEvent;
+            let (mut display, mut state) = server();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let _window = client.open_window(&mut display, &mut state);
+            for _ in 0..10 {
+                state.anim.tick(0.1);
+            }
+            let now = Instant::now();
+            let burst = [Some(53), Some(53), Some(54), Some(54)];
+            let mut gate = session::FrameInput::default();
+            let frame = SceneClock::FRAME_INTERVAL;
+            assert!(!gate.yield_to_keys(&state, burst.into_iter(), now, frame));
+            gate.remember_target(&state);
+            for tail in [None, Some(XKB_KEY_ALT_L), Some(XKB_KEY_ALT_R)] {
+                let mut mixed = burst;
+                mixed[3] = tail;
+                assert!(!gate.yield_to_keys(&state, mixed.into_iter(), now, frame));
+            }
+            let keys = |n: usize| burst.into_iter().take(n);
+            assert!(!gate.yield_to_keys(&state, keys(3), now, frame));
+            assert!(!gate.yield_to_keys(&state, keys(1), now, frame));
+            assert!(
+                gate.yield_to_keys(&state, keys(4), now, frame),
+                "绘制前没有让已有的连续输入先走常规分发"
+            );
+            assert!(!gate.yield_to_keys(&state, keys(0), now, frame));
+            let mixed = [Some(53), None];
+            assert!(!gate.yield_to_keys(&state, mixed.into_iter(), now, frame));
+            // 最后一纳秒的新键不能续期。低刷新率也不能放宽硬上限。
+            let at_end = now + frame;
+            assert!(gate.yield_to_keys(&state, keys(1), at_end - Duration::from_nanos(1), frame));
+            assert!(!gate.yield_to_keys(&state, keys(4), at_end, frame));
+            for (reported, nanos) in [
+                (Some(24_000), 16_666_666),
+                (Some(60_000), 16_666_666),
+                (Some(144_000), 6_944_444),
+                (None, 16_666_666),
+            ] {
+                let mut clock = SceneClock::new();
+                clock.sync_direct_mode(&state, reported);
+                let interval = clock.frame_interval;
+                gate.submitted(true, false, now);
+                assert!(!gate.yield_to_keys(&state, keys(1), now, interval));
+                assert!(gate.yield_to_keys(&state, keys(4), now, interval));
+                let end = now + Duration::from_nanos(nanos);
+                assert!(gate.yield_to_keys(
+                    &state,
+                    keys(1),
+                    end - Duration::from_nanos(1),
+                    interval
+                ));
+                assert!(!gate.yield_to_keys(&state, keys(4), end, interval));
+            }
+
+            // 提交失败和撤权都必须结束这一轮。跨租约不能复用旧焦点。
+            gate.submitted(false, false, now);
+            assert!(!gate.yield_to_keys(&state, keys(1), now, frame));
+            assert!(gate.yield_to_keys(&state, keys(4), now, frame));
+            gate.ready(vec![DirectEvent::Pause, DirectEvent::Resume], now)
+                .unwrap();
+            assert!(!gate.yield_to_keys(&state, keys(4), now, frame));
+            gate.remember_target(&state);
+            assert!(!gate.yield_to_keys(&state, keys(1), now, frame));
+        }
+
+        #[cfg(feature = "smithay-session")]
+        #[test]
+        fn only_ordinary_keys_for_the_submitted_surface_can_skip_the_readback() {
+            // 用真实 wl_surface 和 Seat 验证判定。键码序列只模拟批次分类，
+            // libinput 设备、KMS 提交和实际收字留给独立会话回归。
+            let (mut display, mut state) = server();
+            let mut first = TestClient::connect(&mut display, &mut state);
+            let _old = first.open_window(&mut display, &mut state);
+            for _ in 0..10 {
+                state.anim.tick(0.1);
+            }
+            let mut gate = session::FrameInput::default();
+            let normal = |gate: &session::FrameInput, state: &NestedCompositor| {
+                gate.may_type(state, [Some(53), Some(53)])
+            };
+            assert!(!normal(&gate, &state), "尚无已提交的焦点");
+            gate.remember_target(&state);
+            assert!(normal(&gate, &state), "已稳定的普通键仍在等待像素读回");
+            // 同批即使只有最后一个是快捷键或非键盘事件，也不能抽走前面的输入。
+            for other in [Some(XKB_KEY_ALT_L), Some(XKB_KEY_ALT_R), None] {
+                assert!(!gate.may_type(&state, [Some(53), other]));
+            }
+            state.modifiers.update(XKB_KEY_ALT_R, KeyState::Pressed);
+            assert!(!normal(&gate, &state));
+            state.modifiers.update(XKB_KEY_ALT_R, KeyState::Released);
+            state.help_visible = true;
+            assert!(!normal(&gate, &state));
+            state.help_visible = false;
+            assert!(normal(&gate, &state));
+
+            // 新首图、重试和暂停都没有资格绕过队列。恢复后旧提交不再有效。
+            let mut next = TestClient::connect(&mut display, &mut state);
+            let (surface, xdg) = next.xdg_surface();
+            let _top = xdg.get_toplevel(&next.queue.handle(), ());
+            surface.commit();
+            next.pump(&mut display, &mut state);
+            next.attach_buffer(&surface);
+            next.pump(&mut display, &mut state);
+            assert!(gate.before_map(&state));
+            assert!(!normal(&gate, &state));
+            let now = Instant::now();
+            gate.submitted(false, true, now);
+            assert!(!normal(&gate, &state));
+            gate.ready(vec![crate::direct::DirectEvent::Redraw], now)
+                .unwrap();
+            gate.submitted(true, false, now);
+            assert!(!normal(&gate, &state));
+            gate.ready(Vec::new(), now).unwrap();
+            assert!(normal(&gate, &state));
+            next.pump_accepted_image(&mut display, &mut state);
+            for _ in 0..10 {
+                state.anim.tick(0.1);
+            }
+            assert!(!normal(&gate, &state), "另一个窗口不能借用上次提交");
+            gate.remember_target(&state);
+            assert!(normal(&gate, &state));
+            gate.ready(vec![crate::direct::DirectEvent::Pause], now)
+                .unwrap();
+            assert!(!normal(&gate, &state));
+        }
+
+        #[cfg(feature = "smithay-session")]
+        #[test]
+        fn direct_first_image_cannot_steal_queued_input_or_publish_a_partial_frame() {
+            // 两条真实 Wayland 连接。只用 Redraw 代替设备唤醒，不伪造 libinput 对象。
+            // 首次导入由测试夹具确认，按键和焦点经真正的 Seat 与 wl_keyboard 核对。
+            use crate::direct::DirectEvent;
+            let (mut display, mut state) = server();
+            let mut first = TestClient::connect(&mut display, &mut state);
+            let mut next = TestClient::connect(&mut display, &mut state);
+            for client in [&first, &next] {
+                client
+                    .events
+                    .seat
+                    .as_ref()
+                    .unwrap()
+                    .get_keyboard(&client.queue.handle(), ());
+            }
+            let _old = first.open_window(&mut display, &mut state);
+            let (surface, xdg) = next.xdg_surface();
+            let _new = xdg.get_toplevel(&next.queue.handle(), ());
+            surface.commit();
+            next.pump(&mut display, &mut state);
+            next.attach_buffer(&surface);
+            next.pump(&mut display, &mut state);
+            let mut gate = session::FrameInput::default();
+            let now = Instant::now();
+            let before = gate.before_map(&state);
+            if before {
+                send_test_x(&mut state);
+            }
+            assert!(!gate.before_map(&state), "持续输入不能饿死首图");
+            next.pump_accepted_image(&mut display, &mut state);
+            if !before {
+                // 旧路径把已就绪的输入留到绘制之后，这时 Seat 已指向第二个窗口。
+                send_test_x(&mut state);
+            }
+            first.pump(&mut display, &mut state);
+            next.pump(&mut display, &mut state);
+            assert!(next.events.pressed.is_empty(), "未提交的窗口截获了旧按键");
+            assert_eq!(first.events.pressed, [45], "首图前的输入未交给原焦点");
+
+            // 假设无关热拔使首图提交中断。重试不能提前投递，也不能让旧批次跨越暂停。
+            gate.submitted(false, true, now);
+            assert!(
+                gate.ready(vec![DirectEvent::Redraw], now)
+                    .unwrap()
+                    .is_empty()
+            );
+            gate.submitted(false, false, now);
+            assert!(gate.ready(Vec::new(), now).unwrap().is_empty());
+            gate.submitted(true, false, now);
+            let ready = gate.ready(Vec::new(), now).unwrap();
+            assert!(matches!(ready.as_slice(), [DirectEvent::Redraw]));
+            send_test_x(&mut state);
+            next.pump(&mut display, &mut state);
+            assert_eq!(next.events.pressed, [45]);
+            gate.submitted(false, true, now);
+            assert!(
+                gate.ready(vec![DirectEvent::Redraw], now)
+                    .unwrap()
+                    .is_empty()
+            );
+            let paused = gate
+                .ready(vec![DirectEvent::Pause, DirectEvent::Resume], now)
+                .unwrap();
+            assert!(matches!(
+                paused.as_slice(),
+                [DirectEvent::Pause, DirectEvent::Resume]
+            ));
+            gate.submitted(true, false, now);
+            assert!(gate.ready(Vec::new(), now).unwrap().is_empty());
+        }
+
+        /// 用夹具标记一次已成功提交的首图。测试推进截止时间，不等待真实显示器。
+        fn submitted_first_window(state: &mut NestedCompositor) -> SceneClock {
+            let mut clock = SceneClock::new();
+            clock.frame_interval = Duration::from_secs(10);
+            let target = state.seat.get_keyboard().unwrap().current_focus().unwrap();
+            assert!(!state.anim.is_animating());
+            state.finish_nested_frame(&mut clock, FrameBatch::default(), false, Some(target.id()));
+            assert!(state.first_refresh.is_some());
+            clock
+        }
+
+        #[test]
+        fn first_nested_refresh_stops_when_another_role_appears() {
+            let (mut display, mut state) = server();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let _shown = client.open_window(&mut display, &mut state);
+            let _clock = submitted_first_window(&mut state);
+            // 第二个顶层还没有像素。清掉准备中的标记，单独检查宿主重绘不再被延后。
+            let (surface, xdg) = client.xdg_surface();
+            let _new = xdg.get_toplevel(&client.queue.handle(), ());
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert_eq!(state.windows.len(), 2);
+            assert!(state.first_refresh.is_some());
+            state.needs_redraw = false;
+            state.handle_host_event(WinitEvent::Redraw);
+            assert!(state.needs_redraw);
+            assert!(state.first_refresh.is_none());
+        }
+
+        #[test]
+        fn first_nested_frame_folds_only_unchanged_requests_into_the_next_image() {
+            // 顶层与键盘走真实连接，首图上传和宿主提交由夹具替代。两种请求顺序都须覆盖。
+            for host_first in [false, true] {
+                let (mut display, mut state) = server();
+                let mut client = TestClient::connect(&mut display, &mut state);
+                let qh = client.queue.handle();
+                client.events.seat.as_ref().unwrap().get_keyboard(&qh, ());
+                let (surface, xdg) = client.xdg_surface();
+                let _top = xdg.get_toplevel(&qh, ());
+                surface.commit();
+                client.pump(&mut display, &mut state);
+                client.attach_shm(&surface, 8, 8);
+                client.pump_accepted_image(&mut display, &mut state);
+                let mut clock = submitted_first_window(&mut state);
+                for host in [host_first, !host_first] {
+                    if host {
+                        state.handle_host_event(WinitEvent::Redraw);
+                    } else {
+                        surface.commit();
+                        client.pump(&mut display, &mut state);
+                    }
+                    assert!(
+                        !state.needs_redraw,
+                        "首图后无变化的请求单独触发了绘制，host={host}"
+                    );
+                }
+
+                // 等待时照常送键。新图可立即请求绘制，回调只能在成功提交后送达。
+                send_test_x(&mut state);
+                assert!(!clock.prepare(&mut state, true).unwrap());
+                client.receive_pending();
+                assert_eq!(client.events.pressed, [45]);
+                surface.frame(&qh, 71);
+                client.attach_shm(&surface, 8, 8);
+                client.pump(&mut display, &mut state);
+                assert!(clock.prepare(&mut state, true).unwrap());
+                assert!(client.events.frames.is_empty());
+                let mut batch = FrameBatch::default();
+                state.collect_frame_callbacks(&mut batch);
+                state.finish_nested_frame(&mut clock, batch, false, None);
+                state.flush_client_events().unwrap();
+                client.receive_pending();
+                assert_eq!(client.events.frames, [71]);
+                assert!(!state.needs_redraw);
+                state.handle_host_event(WinitEvent::Redraw);
+                assert!(state.needs_redraw, "普通帧不能继承首图的等待条件");
+            }
+        }
+
+        #[test]
+        fn first_nested_refresh_has_one_fixed_deadline_and_never_polls_by_itself() {
+            // 协议夹具替代首图上传，直接推进截止时间，避免依赖线程调度和睡眠精度。
+            for request in [false, true] {
+                let (mut display, mut state) = server();
+                let mut client = TestClient::connect(&mut display, &mut state);
+                let _top = client.open_window(&mut display, &mut state);
+                let mut clock = submitted_first_window(&mut state);
+                let deadline = state.first_refresh.as_ref().unwrap().deadline;
+                if request {
+                    for _ in 0..3 {
+                        state.handle_host_event(WinitEvent::Redraw);
+                        assert!(!state.needs_redraw);
+                        assert_eq!(state.first_refresh.as_ref().unwrap().deadline, deadline);
+                    }
+                }
+
+                // 固定时刻验证 poll 上限，避免普通配置轮询晚到时也把测试跑绿。
+                let first = state.first_refresh.as_ref().unwrap();
+                let wait = Duration::from_millis(20);
+                let left = Duration::from_millis(4);
+                let now = deadline - left;
+                assert_eq!(
+                    first.limit_wait(wait, now),
+                    if request { left } else { wait }
+                );
+                assert_eq!(first.limit_wait(left / 2, now), left / 2);
+                assert_eq!(
+                    first.limit_wait(wait, deadline),
+                    if request { Duration::ZERO } else { wait }
+                );
+
+                // 收到过请求才在到期时补画。未请求时用就绪事件唤醒，不能凭空多画。
+                let mut events = EventLoop::try_new().unwrap();
+                state.first_refresh.as_mut().unwrap().deadline = Instant::now();
+                if !request {
+                    events.handle().insert_idle(|_| ());
+                }
+                assert_eq!(
+                    prepare_nested_frame(&mut events, &mut clock, &mut state).unwrap(),
+                    request
+                );
+                assert!(state.first_refresh.is_none());
+                if request {
+                    state.finish_nested_frame(&mut clock, FrameBatch::default(), false, None);
+                }
+                assert!(!state.needs_redraw);
+                assert!(!clock.timeout(&state, true).is_zero());
+            }
+        }
+
+        #[test]
+        fn first_nested_refresh_never_masks_content_geometry_or_callback_work() {
+            // 同一真实根表面上逐项改变提交条件。各例独立建连，避免借用上一例的重绘标记。
+            for change in [
+                "damage",
+                "frame",
+                "geometry",
+                "scale",
+                "transform",
+                "attach",
+                "detach",
+                "pending",
+                "lost",
+                "other",
+                "focus",
+                "resize",
+            ] {
+                let (mut display, mut state) = server();
+                let mut client = TestClient::connect(&mut display, &mut state);
+                let qh = client.queue.handle();
+                let (surface, xdg) = client.xdg_surface();
+                let _top = xdg.get_toplevel(&qh, ());
+                surface.commit();
+                client.pump(&mut display, &mut state);
+                let buffer = client.attach_shm(&surface, 8, 8);
+                client.pump_accepted_image(&mut display, &mut state);
+                let _clock = submitted_first_window(&mut state);
+                state.handle_host_event(WinitEvent::Redraw);
+                assert!(!state.needs_redraw);
+                match change {
+                    "damage" => surface.damage_buffer(0, 0, 1, 1),
+                    "frame" => {
+                        surface.frame(&qh, 72);
+                    }
+                    "geometry" => xdg.set_window_geometry(1, 1, 6, 6),
+                    "scale" => surface.set_buffer_scale(2),
+                    "transform" => surface
+                        .set_buffer_transform(wayland_client::protocol::wl_output::Transform::_90),
+                    "attach" => surface.attach(Some(&buffer), 0, 0),
+                    "detach" => surface.attach(None, 0, 0),
+                    "pending" => {
+                        client.attach_shm(&surface, 8, 8);
+                        client.pump(&mut display, &mut state);
+                        state.needs_redraw = false;
+                    }
+                    "lost" => state.windows.values_mut().next().unwrap().views.lost(),
+                    "other" => state.needs_redraw = true,
+                    "focus" => state.handle_host_event(WinitEvent::Focus(false)),
+                    "resize" => state.resize_host((640, 480).into()),
+                    _ => unreachable!(),
+                }
+                surface.commit();
+                client.pump(&mut display, &mut state);
+                assert!(state.needs_redraw, "重绘被合并了，{change}");
+                assert!(client.events.frames.is_empty(), "未提交就确认了帧回调");
+            }
+        }
+
+        #[test]
+        fn nested_unfinished_drawing_forwards_ready_keys_without_completing_new_frames() {
+            // 准备一个已经映射的客户端。首图导入由夹具确认，后续走真实 Wayland 连接。
+            let (mut display, mut state) = server();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            client.events.seat.as_ref().unwrap().get_keyboard(&qh, ());
+            let (surface, xdg) = client.xdg_surface();
+            let _top = xdg.get_toplevel(&qh, ());
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            client.attach_buffer(&surface);
+            client.pump_accepted_image(&mut display, &mut state);
+            surface.frame(&qh, 1);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            let mut batch = FrameBatch::default();
+            state.collect_frame_callbacks(&mut batch);
+            assert_eq!(batch.0.len(), 1);
+            state.needs_redraw = false;
+
+            // 等待期间才到达的请求不属于已画出的批次。用同一个事件源确保顺序，
+            // 服务端不额外 flush。旧路径直接进入宿主提交，客户端此时收不到 x。
+            surface.frame(&qh, 2);
+            surface.commit();
+            client.conn.flush().unwrap();
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(b"x").unwrap();
+            let mut events = EventLoop::<NestedCompositor>::try_new().unwrap();
+            events
+                .handle()
+                .insert_source(
+                    Generic::new(reader, Interest::READ, PollMode::Level),
+                    move |_, fd, state| {
+                        let mut cmd = [0];
+                        (&**fd).read_exact(&mut cmd)?;
+                        assert_eq!(cmd, [b'x']);
+                        display.dispatch_clients(state)?;
+                        send_test_x(state);
+                        Ok(PostAction::Remove)
+                    },
+                )
+                .unwrap();
+            let mut ready = false;
+            state
+                .wait_for_nested_drawing(&mut events, |_| std::mem::replace(&mut ready, true))
+                .unwrap();
+            client.receive_pending();
+            assert_eq!(
+                client.events.pressed,
+                [45],
+                "绘制期间可读的首键没有及时送达"
+            );
+            assert!(client.events.frames.is_empty(), "等待不能确认提交");
+            assert!(state.needs_redraw, "新提交的重绘请求丢失");
+
+            // 只模拟宿主已接受提交。用实际收尾和时钟证明迟到的请求能进入下一帧。
+            let mut clock = SceneClock::new();
+            let redraw = state.needs_redraw;
+            state.finish_nested_frame(&mut clock, batch, redraw, None);
+            state.flush_client_events().unwrap();
+            client.receive_pending();
+            assert_eq!(client.events.frames, [1]);
+            assert!(state.needs_redraw, "旧帧提交清掉了新请求");
+            for _ in 0..10 {
+                state.anim.tick(0.1);
+            }
+            assert!(clock.prepare(&mut state, true).unwrap());
+            let mut next = FrameBatch::default();
+            state.collect_frame_callbacks(&mut next);
+            state.finish_nested_frame(&mut clock, next, false, None);
+            state.flush_client_events().unwrap();
+            client.receive_pending();
+            assert_eq!(client.events.frames, [1, 2]);
+            assert!(!state.needs_redraw);
+        }
+
+        #[test]
+        fn nested_drawing_wait_obeys_fence_exit_errors_and_dispatch_budget() {
+            // 每次分发只消费一字节。已完成的绘制不能多泵一轮，关闭后不能继续分发。
+            for command in [b'q', b'e', b'x'] {
+                let (_display, mut state) = server();
+                let mut events = EventLoop::<NestedCompositor>::try_new().unwrap();
+                let (reader, mut writer) = UnixStream::pair().unwrap();
+                writer.write_all(&[command; 21]).unwrap();
+                let count = std::rc::Rc::new(std::cell::Cell::new(0));
+                let seen = count.clone();
+                events
+                    .handle()
+                    .insert_source(
+                        Generic::new(reader, Interest::READ, PollMode::Level),
+                        move |_, fd, state| {
+                            let mut buf = [0];
+                            (&**fd).read_exact(&mut buf)?;
+                            seen.set(seen.get() + 1);
+                            match buf[0] {
+                                b'q' => state.should_quit = true,
+                                b'e' => return Err(std::io::Error::other("绘制等待失败")),
+                                _ => {}
+                            }
+                            Ok(PostAction::Continue)
+                        },
+                    )
+                    .unwrap();
+                state
+                    .wait_for_nested_drawing(&mut events, |_| true)
+                    .unwrap();
+                assert_eq!(count.get(), 0);
+                let result = state.wait_for_nested_drawing(&mut events, |_| false);
+                match command {
+                    b'q' => {
+                        result.unwrap();
+                        assert!(state.should_quit);
+                        assert_eq!(count.get(), 1);
+                    }
+                    b'e' => assert!(result.unwrap_err().to_string().contains("绘制等待失败")),
+                    _ => {
+                        result.unwrap();
+                        assert!((1..=20).contains(&count.get()));
+                    }
+                }
+                // 每项独立创建 socket 和事件循环，退出作用域后释放，不共享注册状态。
+            }
+        }
+
+        #[test]
+        fn nested_close_flushes_the_last_key_release() {
+            // 准备真实连接，先确认客户端已经收到按下。
+            let (mut display, mut state) = server();
+            let mut clock = SceneClock::new();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            client.events.seat.as_ref().unwrap().get_keyboard(&qh, ());
+            let _window = client.open_window(&mut display, &mut state);
+            send_test_x_edge(&mut state, KeyState::Pressed);
+            client.pump(&mut display, &mut state);
+            assert_eq!(
+                client.events.key_edges,
+                [(45, wl_keyboard::KeyState::Pressed)]
+            );
+
+            // 模拟宿主在同一批里先转发释放再通知关闭。不能为此多画一帧。
+            let mut events = EventLoop::<NestedCompositor>::try_new().unwrap();
+            events.handle().insert_idle(|state| {
+                send_test_x_edge(state, KeyState::Released);
+                state.handle_host_event(WinitEvent::CloseRequested);
+            });
+            assert!(!prepare_nested_frame(&mut events, &mut clock, &mut state).unwrap());
+            assert!(state.should_quit && clock.last_frame.is_none());
+
+            // 只读客户端。若服务端直接退出，此处只能看到按下。各端随作用域释放。
+            client.receive_pending();
+            assert_eq!(
+                client.events.key_edges,
+                [
+                    (45, wl_keyboard::KeyState::Pressed),
+                    (45, wl_keyboard::KeyState::Released),
+                ]
+            );
+        }
+
+        /// 用可读的 socket 模拟相邻两个唤醒批次。第二条消息在首批回调内写入，
+        /// 无需计时或睡眠。实际走 Nested 事件循环、Seat 和三个 wl_keyboard。
+        #[test]
+        fn nested_animation_handles_the_next_ready_input_before_paint() {
+            for follow_up in [b'x', b'q', b'e'] {
+                let (mut display, mut state) = server();
+                let mut clock = SceneClock::new();
+                alt(&mut state, XKB_KEY_G);
+                let mut clients = Vec::new();
+                let mut roles = Vec::new();
+                for _ in 0..3 {
+                    let mut client = TestClient::connect(&mut display, &mut state);
+                    client
+                        .events
+                        .seat
+                        .as_ref()
+                        .unwrap()
+                        .get_keyboard(&client.queue.handle(), ());
+                    roles.push(client.open_window(&mut display, &mut state));
+                    clients.push(client);
+                }
+                // 选中的第三格会被分屏隐藏。不能沿用切换前的键盘目标。
+                alt(&mut state, XKB_KEY_3);
+                for _ in 0..10 {
+                    state.anim.tick(0.1);
+                }
+                assert!(!state.anim.is_animating());
+                for client in &mut clients {
+                    client.pump(&mut display, &mut state);
+                    assert!(client.events.pressed.is_empty());
+                }
+
+                assert!(clients[2].events.enter_serial.is_some());
+
+                // 每轮只读一个字节。首帧前若不再分发，x 仍留在 socket 中。
+                let mut events = EventLoop::<NestedCompositor>::try_new().unwrap();
+                let (reader, mut writer) = UnixStream::pair().unwrap();
+                reader.set_nonblocking(true).unwrap();
+                writer.write_all(b"s").unwrap();
+                events
+                    .handle()
+                    .insert_source(
+                        Generic::new(reader, Interest::READ, PollMode::Level),
+                        move |_, fd, state| {
+                            let mut command = [0];
+                            (&**fd).read_exact(&mut command)?;
+                            match command[0] {
+                                b's' => {
+                                    alt(state, XKB_KEY_S);
+                                    assert!(state.anim.is_animating());
+                                    if follow_up == b'q' {
+                                        send_test_x_edge(state, KeyState::Pressed);
+                                    } else if follow_up == b'e' {
+                                        send_test_x(state);
+                                    }
+                                    writer.write_all(&[follow_up, b'!'])?;
+                                }
+                                b'x' => send_test_x(state),
+                                b'q' => {
+                                    send_test_x_edge(state, KeyState::Released);
+                                    state.handle_host_event(WinitEvent::CloseRequested);
+                                }
+                                b'e' => return Err(std::io::Error::other("第二批错误")),
+                                _ => panic!("不能为排空输入而无限推迟绘制"),
+                            }
+                            Ok(PostAction::Continue)
+                        },
+                    )
+                    .unwrap();
+
+                let result = prepare_nested_frame(&mut events, &mut clock, &mut state);
+                match follow_up {
+                    b'x' => assert!(result.unwrap()),
+                    b'q' => assert!(!result.unwrap() && state.should_quit),
+                    _ => assert!(result.unwrap_err().to_string().contains("第二批错误")),
+                }
+                // 只读客户端。不能在断言里替服务端 flush，否则会掩盖关闭前漏发。
+                for (index, client) in clients.iter_mut().enumerate() {
+                    client.receive_pending();
+                    let focused = index == 0;
+                    let expected: &[(u32, wl_keyboard::KeyState)] = if focused {
+                        &[
+                            (45, wl_keyboard::KeyState::Pressed),
+                            (45, wl_keyboard::KeyState::Released),
+                        ]
+                    } else {
+                        &[]
+                    };
+                    assert_eq!(client.events.enter_serial.is_some(), focused);
+                    assert_eq!(client.events.activated, focused);
+                    assert_eq!(
+                        client.events.key_edges,
+                        expected,
+                        "第二批事件 {}，客户端 {index}",
+                        char::from(follow_up)
+                    );
+                }
+                assert_eq!(clock.last_frame.is_some(), follow_up == b'x');
+                // 事件源、各客户端的私有连接和窗口角色随每个用例一并释放。
+            }
+        }
+
         #[test]
         fn split_focus_routes_keys_only_to_visible_clients() {
             // 准备四个独立客户端，按入场顺序各占一格，保留角色句柄测试主动关闭。
@@ -2975,7 +5190,7 @@ mod linux_nested {
                     .as_ref()
                     .unwrap()
                     .get_keyboard(&client.queue.handle(), ());
-                windows.push(client.open_window());
+                windows.push(client.open_window(&mut display, &mut state));
                 client.pump(&mut display, &mut state);
                 clients.push(client);
             }
@@ -3021,7 +5236,7 @@ mod linux_nested {
                     .as_ref()
                     .unwrap()
                     .get_keyboard(&client.queue.handle(), ());
-                client.open_window();
+                client.open_window(&mut display, &mut state);
                 client.pump(&mut display, &mut state);
                 clients.push(client);
                 assert_key_target(&mut display, &mut state, &mut clients, Some(i.min(1)));
@@ -3032,6 +5247,107 @@ mod linux_nested {
             alt(&mut state, XKB_KEY_G);
             alt(&mut state, XKB_KEY_3);
             assert_key_target(&mut display, &mut state, &mut clients, Some(2));
+        }
+
+        #[test]
+        fn committed_window_geometry_maps_hover_drag_and_stationary_pointer() {
+            // 准备带阴影的真实 SHM 顶层，源与槽位不同大，暴露只平移、不缩放的错误。
+            let (mut display, mut state) = server();
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            client.events.seat.as_ref().unwrap().get_pointer(&qh, ());
+            let (surface, xdg) = client.xdg_surface();
+            let _window = xdg.get_toplevel(&qh, ());
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            xdg.set_window_geometry(18, 16, 320, 200);
+            client.attach_shm(&surface, 356, 236);
+            client.pump_accepted_image(&mut display, &mut state);
+            let rect = state.current_placements()[0].2;
+            let point = |x: f64, y: f64| {
+                Point::from((
+                    rect.x as f64 + x * rect.width as f64,
+                    rect.y as f64 + y * rect.height as f64,
+                ))
+            };
+            let pointer = state.seat.get_pointer().unwrap();
+            let click = |state: &mut NestedCompositor, value| {
+                pointer.button(
+                    state,
+                    &ButtonEvent {
+                        button: BTN_LEFT,
+                        state: value,
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time: 1,
+                    },
+                );
+                pointer.frame(state);
+            };
+
+            // 客户端收到的是 surface 局部坐标。隐式抓取不得把缩放退回成 1:1。
+            state.move_pointer(point(0.25, 0.25), 1);
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.pointer_position, Some((98., 66.)));
+            click(&mut state, ButtonState::Pressed);
+            state.move_pointer(point(0.75, 0.75), 2);
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.pointer_position, Some((258., 166.)));
+            click(&mut state, ButtonState::Released);
+
+            // 指针不动，只提交窗口几何。新旧 origin 与 size 都必须参与下一次命中。
+            xdg.set_window_geometry(12, 10, 300, 180);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.pointer_position, Some((237., 145.)));
+            // scale 与 transform 在同一份提交生效，缺省取变换后完整逻辑边界与几何的交集。
+            surface.set_buffer_scale(2);
+            surface.set_buffer_transform(wayland_client::protocol::wl_output::Transform::_90);
+            xdg.set_window_geometry(8, 10, 108, 160);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert_eq!(client.events.pointer_position, Some((89., 130.)));
+        }
+
+        #[test]
+        fn only_the_hovered_root_receives_motion_for_geometry_changes() {
+            // 两个独立客户端分屏。鼠标停在 A 的中心，只有 B 改变客户区。
+            let (mut display, mut state) = server();
+            alt(&mut state, XKB_KEY_S);
+            let mut clients = Vec::new();
+            let mut roles = Vec::new();
+            for _ in 0..2 {
+                let mut client = TestClient::connect(&mut display, &mut state);
+                let qh = client.queue.handle();
+                client.events.seat.as_ref().unwrap().get_pointer(&qh, ());
+                let (surface, shell) = client.xdg_surface();
+                let top = shell.get_toplevel(&qh, ());
+                surface.commit();
+                client.pump(&mut display, &mut state);
+                client.attach_shm(&surface, 320, 240);
+                client.pump_accepted_image(&mut display, &mut state);
+                clients.push(client);
+                roles.push((surface, shell, top));
+            }
+            state.move_pointer((200., 300.).into(), 1);
+            clients[0].pump(&mut display, &mut state);
+            assert_eq!(clients[0].events.pointer_position, Some((160., 120.)));
+            let before = clients[0].events.pointer_motions;
+            for x in 1..=12 {
+                roles[1].1.set_window_geometry(x, 10, 200, 160);
+                roles[1].0.commit();
+                clients[1].pump(&mut display, &mut state);
+                clients[0].pump(&mut display, &mut state);
+            }
+            assert_eq!(
+                clients[0].events.pointer_motions, before,
+                "B 更新几何不应给 A 发送重复移动"
+            );
+            // A 改几何时，静止指针的局部坐标必须仍能跟随更新。
+            roles[0].1.set_window_geometry(16, 10, 200, 160);
+            roles[0].0.commit();
+            clients[0].pump(&mut display, &mut state);
+            assert_eq!(clients[0].events.pointer_motions, before + 1);
+            assert_eq!(clients[0].events.pointer_position, Some((116., 90.)));
         }
 
         #[test]
@@ -3048,7 +5364,7 @@ mod linux_nested {
                     .as_ref()
                     .unwrap()
                     .get_pointer(&client.queue.handle(), ());
-                client.open_window();
+                client.open_window(&mut display, &mut state);
                 client.pump(&mut display, &mut state);
                 clients.push(client);
             }
@@ -3086,10 +5402,10 @@ mod linux_nested {
         fn alt_q_requests_close_only_from_focus_and_waits_for_destroy() {
             let (mut display, mut state) = server();
             let mut first = TestClient::connect(&mut display, &mut state);
-            first.open_window();
+            first.open_window(&mut display, &mut state);
             first.pump(&mut display, &mut state);
             let mut second = TestClient::connect(&mut display, &mut state);
-            let window = second.open_window();
+            let window = second.open_window(&mut display, &mut state);
             second.pump(&mut display, &mut state);
             let focused = state.core.compositor.focus.window.unwrap();
 
@@ -3110,6 +5426,27 @@ mod linux_nested {
             assert_eq!(state.windows.len(), 1);
             assert!(!state.surface_to_window.values().any(|id| *id == focused));
             assert!(!state.toplevel_to_window.values().any(|id| *id == focused));
+        }
+
+        #[cfg(feature = "smithay-session")]
+        #[test]
+        fn direct_mode_and_animation_follow_a_same_size_refresh_change() {
+            let (_display, state) = server();
+            let mut clock = SceneClock::new();
+            assert_eq!(state.output.current_mode().unwrap().refresh, 60_000);
+            for (reported, refresh, ns) in [
+                (Some(59_940), 59_940, 16_683_350),
+                (Some(120_000), 120_000, 8_333_333),
+                (None, 0, 16_666_666),
+            ] {
+                clock.sync_direct_mode(&state, reported);
+                let mode = state.output.current_mode().unwrap();
+                assert_eq!(mode.size, (800, 600).into());
+                assert_eq!(mode.refresh, refresh);
+                assert_eq!(state.output.modes(), vec![mode]);
+                assert_eq!(state.output.preferred_mode(), Some(mode));
+                assert_eq!(clock.frame_interval, Duration::from_nanos(ns));
+            }
         }
 
         #[test]
@@ -3146,10 +5483,10 @@ mod linux_nested {
                 .unwrap()
                 .layout = LayoutMode::Fullscreen;
             let mut first = TestClient::connect(&mut display, &mut state);
-            first.open_window();
+            first.open_window(&mut display, &mut state);
             first.pump(&mut display, &mut state);
             let mut second = TestClient::connect(&mut display, &mut state);
-            second.open_window();
+            second.open_window(&mut display, &mut state);
             second.pump(&mut display, &mut state);
 
             // 全屏布局中第一个窗口已隐藏；两端都应看到扣除间距后的新尺寸。
@@ -3178,7 +5515,7 @@ mod linux_nested {
             let (mut display, mut state) = server();
             let mut first = TestClient::connect(&mut display, &mut state);
             let device = first.bind_data_device();
-            first.open_window();
+            first.open_window(&mut display, &mut state);
             first.pump(&mut display, &mut state);
             let source = first
                 .events
@@ -3193,7 +5530,7 @@ mod linux_nested {
             // 第二个连接取得键盘焦点后，用自己的 offer 和 fd 读取第一个连接写出的字节。
             let mut second = TestClient::connect(&mut display, &mut state);
             second.bind_data_device();
-            second.open_window();
+            second.open_window(&mut display, &mut state);
             second.pump(&mut display, &mut state);
             let offer = second
                 .events
@@ -3244,6 +5581,68 @@ mod linux_nested {
             fn drop(&mut self) {
                 let _ = std::fs::remove_file(&self.0);
             }
+        }
+
+        #[cfg(feature = "smithay-session")]
+        #[test]
+        fn nested_clear_preserves_gl_state_and_matches_the_composited_image()
+        -> Result<(), Box<dyn std::error::Error>> {
+            use crate::direct::Offscreen;
+
+            Offscreen::test_with_software_egl(|| {
+                // 独立子进程独占上下文。先覆盖旧画面，防止漏清时读回上一轮的正确像素。
+                let size = (7, 5).into();
+                let full = Rectangle::from_size(size);
+                let mut output = Offscreen::new(size)?;
+                for bg in [
+                    Color32F::new(0.0, 0.0, 0.0, 1.0),
+                    Color32F::new(0.125, 0.25, 0.375, 0.5),
+                    Color32F::new(1.0, 0.5, 0.0, 1.0),
+                ] {
+                    let mut render = |native| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+                        let image = output.draw(|renderer, target| {
+                            let mut frame = renderer.render(target, size, Transform::Flipped180)?;
+                            frame.clear(Color32F::new(0.0, 1.0, 1.0, 1.0), &[full])?;
+                            if native {
+                                // 原先的整屏矩形会绑定纯色着色器。清屏不应选择着色器或留下新清屏色。
+                                frame.with_context(|gl| {
+                                    // SAFETY: 本线程仍持有该离屏帧，0 表示解除程序绑定。
+                                    unsafe {
+                                        gl.UseProgram(0);
+                                        gl.ClearColor(0.25, 0.5, 0.75, 1.0);
+                                    }
+                                })?;
+                            }
+                            clear_output(&mut frame, bg, full, native)?;
+                            if native {
+                                frame.with_context(|gl| {
+                                    let mut program = -1;
+                                    let mut color = [0.0; 4];
+                                    // SAFETY: 查询分别写一个整数和四个浮点数，存储只在本次调用内借用。
+                                    unsafe {
+                                        gl.GetIntegerv(ffi::CURRENT_PROGRAM, &mut program);
+                                        gl.GetFloatv(ffi::COLOR_CLEAR_VALUE, color.as_mut_ptr());
+                                    }
+                                    assert_eq!(program, 0, "清屏不应绑定绘制程序");
+                                    assert_eq!(color, [0.25, 0.5, 0.75, 1.0]);
+                                })?;
+                            }
+                            // 用半透明覆盖层同时检查后续混合和没有被覆盖的四周。
+                            let rect = Rectangle::new((1, 1).into(), (4, 2).into());
+                            frame.draw_solid(
+                                rect,
+                                &[Rectangle::from_size(rect.size)],
+                                Color32F::new(0.0, 0.25, 0.0, 0.25),
+                            )?;
+                            let _ = frame.finish()?;
+                            Ok(())
+                        })?;
+                        Ok(image.pixels.to_vec())
+                    };
+                    assert_eq!(render(false)?, render(true)?);
+                }
+                Ok(())
+            })
         }
 
         #[test]

@@ -1,0 +1,40 @@
+# 仅供本地 Arch 来宾使用。先由 prepare.sh 固定提交并填入真实 SHA-256。
+pkgname=sky-mirror
+_commit='@COMMIT@'
+pkgver=@VERSION@.r@EPOCH@.g@COMMIT@
+pkgrel=1
+pkgdesc='Sky Mirror Wayland session and nested compositor (local candidate)'
+arch=('x86_64')
+# 上游未声明许可，不能据此分发本地包。
+# xkeyboard-config 提供默认键盘映射，启动器直接调用 Cairo 并选择 DejaVu Sans。
+depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'xkeyboard-config' 'libinput' 'libdrm'
+         'systemd-libs' 'seatd' 'libglvnd' 'mesa' 'cairo' 'ttf-dejavu' 'foot' 'thunar')
+makedepends=('rust' 'pkgconf')
+options=('!debug')
+source=("$pkgname-$_commit.tar")
+sha256sums=('@SHA256@')
+
+build() {
+  cd "$srcdir/$pkgname-$_commit"
+  # 锁文件、离线缓存和单一二进制是两种入口共享的构建边界。
+  export CARGO_TARGET_DIR="$srcdir/target"
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/build --remap-path-prefix=$CARGO_HOME=/cargo"
+  cargo build --release --locked --offline --features smithay-session --bin sky_mirror_nested
+}
+
+package() {
+  local binary="$srcdir/target/release/sky_mirror_nested"
+  # 不能让 panic 位置或编译期路径把用户目录、Cargo 缓存位置带进包。
+  # 除当前用户外，还要拒绝依赖或旧缓存中残留的其他用户目录。
+  if LC_ALL=C grep -aFq -e "$HOME/" -e "$CARGO_HOME/" -e "$srcdir/" \
+      -e '/home/' -e '/Users/' -e '\Users\' -- "$binary"; then
+    printf '拒绝含本机构建路径的可执行文件\n' >&2
+    return 1
+  else
+    # grep 仅返回 1 时表示无匹配。读取错误也必须中止打包。
+    [[ $? == 1 ]] || return 1
+  fi
+  install -Dm755 "$binary" "$pkgdir/usr/bin/sky-mirror"
+  install -Dm644 "$srcdir/$pkgname-$_commit/packaging/arch/sky-mirror.desktop" \
+    "$pkgdir/usr/share/wayland-sessions/sky-mirror.desktop"
+}

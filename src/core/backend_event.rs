@@ -1,17 +1,17 @@
 //! 后端或 protocol 事件到核心命令的纯数据适配层。
 //!
 //! `BackendEvent` 描述外部世界已经发生的事实，`CoreCommand` 描述核心 `State`
-//! 可以执行的命令。未来 Smithay 回调应先转换成不含真实协议对象的
+//! 可以执行的命令。Smithay 回调先转换成不含真实协议对象的
 //! `BackendEvent`，再由本模块翻译为 `CoreCommand`。
 //!
-//! 本阶段不接入 Smithay，不保存 Wayland surface，也不直接修改任何状态。
+//! 本模块不依赖 Smithay，不保存 Wayland surface，也不直接修改任何状态。
 
 use crate::core::{
     action::Action,
     client::{ClientId, ClientKind},
     command::CoreCommand,
     surface::{SurfaceId, SurfaceRole},
-    window::WindowKind,
+    window::{ApplicationLabels, WindowKind},
     workspace::WindowId,
 };
 
@@ -21,10 +21,20 @@ use crate::core::{
 /// map、surface 被销毁或输出尺寸发生变化。
 ///
 /// 它不同于 `CoreCommand`：`BackendEvent` 是输入事实，`CoreCommand` 是核心
-/// `State` 可以执行的命令。本阶段只使用纯数据模拟未来回调，不持有任何真实
-/// Smithay 类型。
+/// `State` 可以执行的命令。两者均不持有平台资源。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendEvent {
+    /// 新应用角色需要稳定的逻辑身份，此时还没有可见图像。
+    ApplicationCreated,
+
+    /// 已知角色的显示名称发生变化，不涉及焦点和布局。
+    ApplicationLabelsChanged {
+        /// 适配层按当前存活角色查到的逻辑编号。
+        window: WindowId,
+        /// 已清理的应用显示文本。
+        labels: ApplicationLabels,
+    },
+
     /// 后端发现一个新的 Wayland client 连接。
     ///
     /// 当前只是纯数据事件，不携带真实连接流，也不会把 client 注册到 Wayland display。
@@ -159,6 +169,10 @@ impl BackendEventTranslator {
     /// Wayland 或 Smithay 对象。
     pub fn translate(event: BackendEvent) -> CoreCommand {
         match event {
+            BackendEvent::ApplicationCreated => CoreCommand::ReserveApplication,
+            BackendEvent::ApplicationLabelsChanged { window, labels } => {
+                CoreCommand::UpdateApplicationLabels { window, labels }
+            }
             BackendEvent::ClientConnected { client, kind, name } => {
                 CoreCommand::RegisterClient { client, kind, name }
             }

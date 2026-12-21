@@ -17,10 +17,10 @@ use crate::core::{
 /// 因此 RenderFrame 可以作为独立快照交给 renderer 消费。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderWindowMetadata {
-    /// 窗口标题。
+    /// 诊断标题。模拟渲染器会打印命令，真实应用的标题在此留空。
     pub title: String,
 
-    /// 应用 ID。
+    /// 诊断用应用 ID，真实应用省略。
     pub app_id: Option<String>,
 
     /// 窗口来源类型。
@@ -77,11 +77,14 @@ impl RenderFrame {
                     window, metadata, ..
                 } => {
                     // registry 缺失记录时 map 返回 None，renderer 仍可使用窗口 ID 和矩形。
-                    *metadata = registry.get(*window).map(|record| RenderWindowMetadata {
-                        title: record.title.clone(),
-                        app_id: record.app_id.clone(),
-                        kind: record.kind.clone(),
-                        alive: record.alive,
+                    *metadata = registry.get(*window).map(|record| {
+                        let (title, app_id) = record.diagnostic_labels();
+                        RenderWindowMetadata {
+                            title,
+                            app_id,
+                            kind: record.kind.clone(),
+                            alive: record.alive,
+                        }
                     });
                 }
             }
