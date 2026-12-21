@@ -8,7 +8,8 @@ pub(super) struct SurfaceView {
     pub(super) scale: i32,
     pub(super) transform: Transform,
     full: Size<i32, Logical>,
-    src: Rectangle<i32, Logical>,
+    /// 子表面与根共用已被接受的逻辑客户区，不能重复计算窗口阴影。
+    pub(super) src: Rectangle<i32, Logical>,
 }
 
 /// 只公开已经导入的像素及其几何。若新缓冲失效，冻结旧视图，

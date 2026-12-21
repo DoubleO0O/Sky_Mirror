@@ -154,6 +154,7 @@ impl FrameInput {
     ) -> Option<WindowId> {
         flight.take().filter(|id| {
             !batch.0.is_empty()
+                && batch.1.is_empty()
                 && batch
                     .0
                     .iter()

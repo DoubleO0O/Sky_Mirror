@@ -45,6 +45,7 @@ mod linux_nested {
     mod popups;
     #[cfg(feature = "smithay-session")]
     mod session;
+    mod subsurfaces;
     mod view;
     use std::{
         collections::{HashMap, HashSet, VecDeque},
@@ -522,10 +523,14 @@ mod linux_nested {
     /// 一次或多次等待重新提交的帧回调。仅在显示后端确认成功后交付。
     /// 回调持有 Wayland 资源身份，晚来的 commit 不会改变已捕获的批次。
     #[derive(Default)]
-    struct FrameBatch(Vec<(Option<WindowId>, WlCallback)>);
+    struct FrameBatch(
+        Vec<(Option<WindowId>, WlCallback)>,
+        subsurfaces::ChildFrames,
+    );
 
     impl FrameBatch {
         fn presented(&mut self, time: Duration) {
+            self.1.presented(time);
             for (window, callback) in self.0.drain(..) {
                 if !callback.is_alive() {
                     continue;
@@ -549,6 +554,7 @@ mod linux_nested {
         seat_state: SeatState<Self>,
         data_device_state: DataDeviceState,
         popups: popups::Popups,
+        subsurfaces: subsurfaces::Subsurfaces,
         ime: ime::InputMethod,
         _output_manager_state: OutputManagerState,
         seat: Seat<Self>,
@@ -680,6 +686,7 @@ mod linux_nested {
                 seat_state,
                 data_device_state,
                 popups: popups::Popups::default(),
+                subsurfaces: subsurfaces::Subsurfaces::default(),
                 ime: ime::InputMethod::default(),
                 _output_manager_state: output_manager_state,
                 seat,
@@ -1923,6 +1930,7 @@ mod linux_nested {
         /// 封存。只有显示后端确认成功才能交付，不能在翻页完成时摘取新请求。
         fn collect_frame_callbacks(&mut self, batch: &mut FrameBatch) {
             self.collect_popup_frames(batch);
+            self.subsurfaces.collect(batch);
             for managed in self.windows.values_mut().filter(|window| window.mapped) {
                 let id = managed.window_id;
                 batch
@@ -2130,6 +2138,7 @@ mod linux_nested {
 
                 poll_devices(self)?;
                 // 按 z_order 收集需要绘制的卡片纹理元素。
+                self.subsurfaces.begin();
                 let mut draw_cards = Vec::new();
                 for (slot, active_win, raw_rect) in &placements {
                     let target_rect = if self.config.animation.enabled {
@@ -2182,14 +2191,21 @@ mod linux_nested {
                                     None,
                                     Kind::Unspecified,
                                 );
-                                draw_cards.push((card.z_order, elem));
+                                self.subsurfaces.append(
+                                    &mut draw_cards,
+                                    renderer,
+                                    managed.toplevel.wl_surface(),
+                                    view,
+                                    card.z_order,
+                                    elem,
+                                );
                             }
                         }
                     }
                 }
                 // Smithay 按从前到后的列表计算遮挡，再反序绘制可见元素。
                 draw_cards.sort_by(|a, b| b.0.cmp(&a.0));
-                let elements: Vec<TextureRenderElement<GlesTexture>> =
+                let elements: Vec<subsurfaces::CardElement> =
                     draw_cards.into_iter().map(|(_, e)| e).collect();
 
                 let bg = rgba_to_color32f(self.config.theme.background);
@@ -2266,6 +2282,7 @@ mod linux_nested {
                         &elements,
                         &[output_damage],
                     )?;
+                    self.subsurfaces.mark_visible(&elements, output_damage);
                 }
 
                 if nested && self.help_visible {
@@ -2431,7 +2448,7 @@ mod linux_nested {
         fn commit(&mut self, surface: &WlSurface) {
             let sid = surface.id();
             let Some(&win_id) = self.surface_to_window.get(&sid) else {
-                if !self.commit_candidate(surface) {
+                if !self.commit_content_child(surface) && !self.commit_candidate(surface) {
                     self.commit_popup(surface);
                 }
                 return;
@@ -2477,6 +2494,7 @@ mod linux_nested {
                 changed
             });
 
+            self.needs_redraw |= subsurfaces::commit_children(surface);
             let previous = managed.views.current;
             managed.update_view();
             if was_mapped && !managed.mapped {
@@ -3043,6 +3061,7 @@ mod linux_nested {
             can_render: bool,
         ) -> Result<bool, Box<dyn std::error::Error>> {
             state.check_input_method();
+            state.needs_redraw |= state.subsurfaces.detached();
             state.prune_disconnected_windows();
             let now = Instant::now();
             if now.saturating_duration_since(self.last_config_poll) >= CONFIG_POLL_INTERVAL {
@@ -4005,6 +4024,9 @@ mod linux_nested {
         mod ime;
 
         mod click_grab;
+
+        #[cfg(feature = "smithay-session")]
+        mod subsurfaces;
 
         #[cfg(feature = "smithay-session")]
         mod desktop_bar;
