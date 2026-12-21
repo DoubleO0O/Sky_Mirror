@@ -809,19 +809,24 @@ mod linux_nested {
                     .and_then(|keyboard| keyboard.current_focus())
                     .and_then(|surface| self.surface_to_window.get(&surface.id()).copied())
             });
-            let mut placements = self
+            let placements = self
                 .core
                 .compositor
                 .layout_with_visible_focus(area, previous);
             let focused_win = self.core.compositor.focus.window;
-            // 布局结果由本次调用独占。动画和 configure 共用留白后的矩形，
-            // 不再另建一份窗口尺寸表，也不改变 Core 中的几何。
-            for placement in &mut placements {
-                placement.rect = self.inset_rect(placement.rect);
+            let mut placed_sizes: Vec<(WindowId, (i32, i32))> =
+                Vec::with_capacity(placements.len());
+
+            for placement in placements {
+                let win_id = placement.window;
+                let rect = self.inset_rect(placement.rect);
                 if self.config.animation.enabled {
-                    self.anim
-                        .set_layout_target(placement.window, rect_to_anim(placement.rect));
+                    self.anim.set_layout_target(win_id, rect_to_anim(rect));
                 }
+                placed_sizes.push((
+                    win_id,
+                    (rect.width.max(1) as i32, rect.height.max(1) as i32),
+                ));
             }
 
             for (&win_id, managed) in &mut self.windows {
@@ -829,10 +834,10 @@ mod linux_nested {
                     // 未映射的角色只响应初始化握手，不能跟着其它窗口接收布局和焦点。
                     continue;
                 }
-                let placement_size = placements
+                let placement_size = placed_sizes
                     .iter()
-                    .find(|p| p.window == win_id)
-                    .map(|p| (p.rect.width.max(1) as i32, p.rect.height.max(1) as i32));
+                    .find(|(id, _)| *id == win_id)
+                    .map(|(_, size)| *size);
                 let is_focused = self.host_focused && focused_win == Some(win_id);
 
                 let decision = if let Some(bounds) = resized_bounds {
