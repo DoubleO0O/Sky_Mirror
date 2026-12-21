@@ -1,0 +1,323 @@
+//! text-input-v3 和 input-method-v2 的双缓冲边界。先按同一提交的内容类型
+//! 决定是否允许输入法，再传上下文。旧预编辑不能跨编辑器、密码框或 VT。
+use super::*;
+
+/// 一项编辑器资源有独立的 commit 计数；离焦只清空上下文，不能归零这个计数。
+pub(super) struct Editor {
+    pub(super) object: Text,
+    serial: u32,
+    pending: Change,
+    current: Change,
+}
+
+type Surrounding = (String, u32, u32);
+type Purpose = (ti::ContentHint, ti::ContentPurpose);
+
+#[derive(Default)]
+struct Change {
+    enabled: Option<bool>,
+    content: Option<Purpose>,
+    invalid_content: bool,
+    surrounding: Option<Surrounding>,
+    cause: Option<ti::ChangeCause>,
+    cursor: Option<(i32, i32, i32, i32)>,
+}
+
+impl Editor {
+    pub(super) fn reset(&mut self) {
+        self.pending = Change::default();
+        self.current = Change::default();
+    }
+
+    fn sensitive(&self) -> bool {
+        self.current.invalid_content
+            || self.current.content.is_some_and(|(hint, purpose)| {
+                hint.intersects(ti::ContentHint::HiddenText | ti::ContentHint::SensitiveData)
+                    || matches!(
+                        purpose,
+                        ti::ContentPurpose::Password | ti::ContentPurpose::Pin
+                    )
+            })
+    }
+}
+
+/// 输入法的三种编辑请求属于同一事务，在 commit 前不发给任何应用。
+#[derive(Default)]
+pub(super) struct Edits {
+    pub(super) preedit: Option<(String, i32, i32)>,
+    pub(super) commit: Option<String>,
+    pub(super) delete: Option<(u32, u32)>,
+}
+
+impl InputMethod {
+    pub(super) fn cursor_rect(&self) -> (i32, i32, i32, i32) {
+        self.active
+            .as_ref()
+            .and_then(|id| self.texts.get(id))
+            .and_then(|editor| editor.current.cursor)
+            .unwrap_or_default()
+    }
+
+    fn done(&mut self) {
+        if let Some(method) = &self.method {
+            self.serial = self.serial.wrapping_add(1);
+            method.done();
+        }
+    }
+
+    pub(super) fn commit_edits(&mut self, serial: u32) {
+        let edits = std::mem::take(&mut self.edits);
+        let Some(first) = self.activation else { return };
+        // 同一激活期内可能已有光标更新在途，按 v2 继续交付。跨入下一代或
+        // 超前的 serial 不属于当前编辑器，绝不能写入；差值也适用于 u32 回绕。
+        if serial.wrapping_sub(first) > self.serial.wrapping_sub(first) {
+            return;
+        }
+        let Some(editor) = self.active.as_ref().and_then(|id| self.texts.get(id)) else {
+            return;
+        };
+        let target = &editor.object;
+        if let Some((before, after)) = edits.delete {
+            target.delete_surrounding_text(before, after);
+        }
+        if let Some(value) = edits.commit {
+            target.commit_string(Some(value));
+        }
+        if let Some((value, start, end)) = edits.preedit {
+            target.preedit_string(Some(value), start, end);
+        }
+        target.done(editor.serial);
+    }
+}
+
+impl NestedCompositor {
+    /// 先撤下可见候选和本代键盘通路，随后才允许激活下一编辑器。
+    pub(super) fn deactivate_method(&mut self) {
+        self.ime.edits = Edits::default();
+        self.balance_ime_keys();
+        self.ime.keys.revoke();
+        if let Some(candidate) = &mut self.ime.popup
+            && candidate.hide()
+        {
+            self.needs_redraw = true;
+            self.sync_pointer_focus();
+        }
+        if self.ime.activation.take().is_some()
+            && let Some(method) = &self.ime.method
+        {
+            method.deactivate();
+            self.ime.done();
+        }
+    }
+
+    pub(super) fn end_editing(&mut self) {
+        self.deactivate_method();
+        if let Some(id) = self.ime.active.take()
+            && let Some(editor) = self.ime.texts.get_mut(&id)
+        {
+            editor.reset();
+        }
+    }
+
+    pub(super) fn update_method(&mut self, force: bool) {
+        let Some(id) = &self.ime.active else { return };
+        let Some(editor) = self.ime.texts.get_mut(id) else {
+            return;
+        };
+        let Some(method) = &self.ime.method else {
+            return;
+        };
+        if editor.sensitive() {
+            // 敏感属性即使在同一提交的 surrounding 之后到达，也不能泄露文本。
+            editor.current.surrounding = None;
+            self.deactivate_method();
+            return;
+        }
+        let activate = self.ime.activation.is_none();
+        if activate {
+            method.activate();
+            self.ime.activation = Some(self.ime.serial.wrapping_add(1));
+        }
+        let changes = if force || activate {
+            &editor.current
+        } else {
+            &editor.pending
+        };
+        if let Some((text, cursor, anchor)) = &changes.surrounding {
+            method.surrounding_text(text.clone(), *cursor, *anchor);
+        }
+        if let Some(cause) = changes.cause {
+            method.text_change_cause(cause);
+        }
+        if let Some((hint, purpose)) = changes.content {
+            method.content_type(hint, purpose);
+        }
+        self.ime.done();
+        if activate {
+            self.sync_ime_modifiers();
+        }
+        self.position_candidate();
+    }
+
+    fn commit_text(&mut self, id: ObjectId) {
+        if self.ime.active.as_ref().is_some_and(|active| active != &id) {
+            // 同一席位同时只允许一个活跃文本对象，非拥有者的 disable 也不得抢占。
+            self.ime.texts.get_mut(&id).unwrap().pending = Change::default();
+            return;
+        }
+        let enable = self.ime.texts[&id].pending.enabled;
+        if enable == Some(false) {
+            self.end_editing();
+            self.ime.texts.get_mut(&id).unwrap().reset();
+            return;
+        }
+        if enable == Some(true) {
+            self.deactivate_method();
+            self.ime.active = Some(id.clone());
+            self.ime.texts.get_mut(&id).unwrap().current = Change::default();
+        } else if self.ime.active.is_none() {
+            self.ime.texts.get_mut(&id).unwrap().pending = Change::default();
+            return;
+        }
+        let editor = self.ime.texts.get_mut(&id).unwrap();
+        let pending = &editor.pending;
+        let current = &mut editor.current;
+        if pending.content.is_some() || pending.invalid_content {
+            current.content = pending.content;
+            current.invalid_content = pending.invalid_content;
+        }
+        if pending.surrounding.is_some() {
+            current.surrounding.clone_from(&pending.surrounding);
+        }
+        if pending.cursor.is_some() {
+            current.cursor = pending.cursor;
+        }
+        current.cause = pending.cause;
+        if editor.sensitive() {
+            editor.current.surrounding = None;
+        }
+        self.update_method(false);
+        self.ime.texts.get_mut(&id).unwrap().pending = Change::default();
+    }
+}
+
+impl GlobalDispatch<TextManager, ()> for NestedCompositor {
+    fn bind(
+        _: &mut Self,
+        _: &DisplayHandle,
+        _: &Client,
+        resource: New<TextManager>,
+        _: &(),
+        init: &mut DataInit<'_, Self>,
+    ) {
+        init.init(resource, ());
+    }
+}
+
+impl Dispatch<TextManager, ()> for NestedCompositor {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &TextManager,
+        request: text_manager::Request,
+        _: &(),
+        _: &DisplayHandle,
+        init: &mut DataInit<'_, Self>,
+    ) {
+        if let text_manager::Request::GetTextInput { id, seat } = request {
+            let object = init.init(id, ());
+            if !state.seat.owns(&seat) || state.ime.channel.is_none() {
+                return;
+            }
+            if let Some(focus) = &state.ime.focus
+                && object.id().same_client_as(&focus.id())
+                && focus.is_alive()
+            {
+                object.enter(focus);
+            }
+            state.ime.texts.insert(
+                object.id(),
+                Editor {
+                    object,
+                    serial: 0,
+                    pending: Change::default(),
+                    current: Change::default(),
+                },
+            );
+        }
+    }
+}
+
+impl Dispatch<Text, ()> for NestedCompositor {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        object: &Text,
+        request: ti::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+        let Some(editor) = state.ime.texts.get_mut(&object.id()) else {
+            return;
+        };
+        if matches!(request, ti::Request::Commit) {
+            editor.serial = editor.serial.wrapping_add(1);
+        }
+        if !state
+            .ime
+            .focus
+            .as_ref()
+            .is_some_and(|s| s.is_alive() && object.id().same_client_as(&s.id()))
+        {
+            return;
+        }
+        let pending = &mut editor.pending;
+        match request {
+            ti::Request::Enable | ti::Request::Disable => {
+                *pending = Change {
+                    enabled: Some(matches!(request, ti::Request::Enable)),
+                    ..Default::default()
+                };
+            }
+            ti::Request::SetContentType { hint, purpose } => {
+                pending.content = match (hint, purpose) {
+                    (WEnum::Value(hint), WEnum::Value(purpose)) => Some((hint, purpose)),
+                    _ => None,
+                };
+                pending.invalid_content = pending.content.is_none();
+            }
+            ti::Request::SetTextChangeCause {
+                cause: WEnum::Value(cause),
+            } => pending.cause = Some(cause),
+            ti::Request::SetCursorRectangle {
+                x,
+                y,
+                width,
+                height,
+            } => pending.cursor = Some((x, y, width, height)),
+            ti::Request::SetSurroundingText {
+                text,
+                cursor,
+                anchor,
+            } => {
+                // v3 用 UTF-8 字节偏移。越界或位于码点中段的下标不能强转后透传。
+                if text.len() <= 4000
+                    && text.is_char_boundary(cursor as usize)
+                    && text.is_char_boundary(anchor as usize)
+                {
+                    pending.surrounding = Some((text, cursor as u32, anchor as u32));
+                }
+            }
+            ti::Request::Commit => state.commit_text(object.id()),
+            _ => {}
+        }
+    }
+
+    fn destroyed(state: &mut Self, _: WlClientId, object: &Text, _: &()) {
+        if state.ime.active.as_ref() == Some(&object.id()) {
+            state.end_editing();
+        }
+        state.ime.texts.remove(&object.id());
+    }
+}

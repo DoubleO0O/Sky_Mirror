@@ -40,6 +40,8 @@ mod linux_nested {
     mod cursor_shape;
     #[cfg(feature = "smithay-session")]
     mod desktop;
+    mod ime;
+    mod ime_launcher;
     mod popups;
     #[cfg(feature = "smithay-session")]
     mod session;
@@ -481,11 +483,21 @@ mod linux_nested {
     #[derive(Default)]
     struct NestedClientData {
         compositor_state: CompositorClientState,
+        /// 普通客户端始终为 None。断连回调只能撤权，不能授予权限。
+        input_method_closed: Option<Arc<std::sync::atomic::AtomicBool>>,
+        #[cfg(test)]
+        disconnected_reason: std::sync::OnceLock<DisconnectReason>,
     }
 
     impl ClientData for NestedClientData {
         fn initialized(&self, _client_id: WlClientId) {}
-        fn disconnected(&self, _client_id: WlClientId, _reason: DisconnectReason) {}
+        fn disconnected(&self, _client_id: WlClientId, _reason: DisconnectReason) {
+            #[cfg(test)]
+            let _ = self.disconnected_reason.set(_reason);
+            if let Some(closed) = &self.input_method_closed {
+                closed.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
 
     /// 单个已接入客户端窗口在合成器侧的运行时资源。
@@ -537,6 +549,7 @@ mod linux_nested {
         seat_state: SeatState<Self>,
         data_device_state: DataDeviceState,
         popups: popups::Popups,
+        ime: ime::InputMethod,
         _output_manager_state: OutputManagerState,
         seat: Seat<Self>,
         output: Output,
@@ -667,6 +680,7 @@ mod linux_nested {
                 seat_state,
                 data_device_state,
                 popups: popups::Popups::default(),
+                ime: ime::InputMethod::default(),
                 _output_manager_state: output_manager_state,
                 seat,
                 output,
@@ -873,6 +887,7 @@ mod linux_nested {
             }
             self.reconcile_popups();
             self.sync_keyboard_focus();
+            self.position_candidate();
             // 布局会在静止指针下移动或隐藏窗口，下一次点击不会自带 motion。
             self.sync_pointer_focus();
             self.needs_redraw = true;
@@ -901,6 +916,7 @@ mod linux_nested {
                 // Smithay 0.7 的 leave 分支没有 focus_changed(None) 回调。
                 if keyboard.current_focus().is_none() {
                     set_data_device_focus(&self.display_handle, &self.seat, None);
+                    self.sync_text_focus(None);
                 }
             }
         }
@@ -1294,6 +1310,9 @@ mod linux_nested {
                 }
                 _ => {}
             }
+            if previous != current {
+                self.position_candidate();
+            }
         }
 
         /// 丢弃已经收到 destroy callback 的待导入 buffer。
@@ -1355,6 +1374,7 @@ mod linux_nested {
                     return true;
                 }
                 self.help_visible = !self.help_visible;
+                self.refresh_text_focus();
                 self.needs_redraw = true;
                 self.consumed_shortcuts.insert(keycode);
                 return true;
@@ -1621,6 +1641,29 @@ mod linux_nested {
             }
         }
 
+        /// 快捷键先于输入法。普通键和修饰键都由实际的 Seat 维护按放状态。
+        fn dispatch_key(
+            &mut self,
+            keycode: smithay::input::keyboard::Keycode,
+            state: KeyState,
+            time: u32,
+        ) {
+            if let Some(keyboard) = self.seat.get_keyboard() {
+                let serial = SERIAL_COUNTER.next_serial();
+                keyboard.input::<(), _>(self, keycode, state, serial, time, |this, mods, _| {
+                    if this.finish_revoked_key(keycode, state, serial, mods)
+                        || this.ime.route_key(keycode, state, time, serial, mods)
+                    {
+                        return FilterResult::Intercept(());
+                    }
+                    if state == KeyState::Pressed {
+                        this.remember_press(serial, keyboard.current_focus());
+                    }
+                    FilterResult::Forward
+                });
+            }
+        }
+
         /// Winit 和 libinput 在 Smithay 层均已转为 XKB 键码，不能再加一次偏移。
         fn handle_input<B: InputBackend>(&mut self, event: SmithayInputEvent<B>) {
             match event {
@@ -1630,16 +1673,7 @@ mod linux_nested {
                     if self.handle_compositor_shortcut(keycode.raw(), state) {
                         return;
                     }
-                    if let Some(keyboard) = self.seat.get_keyboard() {
-                        let serial = SERIAL_COUNTER.next_serial();
-                        let time = event.time_msec();
-                        if state == KeyState::Pressed {
-                            self.remember_press(serial, keyboard.current_focus());
-                        }
-                        keyboard.input::<(), _>(self, keycode, state, serial, time, |_, _, _| {
-                            FilterResult::Forward
-                        });
-                    }
+                    self.dispatch_key(keycode, state, event.time_msec());
                 }
                 SmithayInputEvent::PointerMotionAbsolute { event } => {
                     let size = (
@@ -2397,7 +2431,9 @@ mod linux_nested {
         fn commit(&mut self, surface: &WlSurface) {
             let sid = surface.id();
             let Some(&win_id) = self.surface_to_window.get(&sid) else {
-                self.commit_popup(surface);
+                if !self.commit_candidate(surface) {
+                    self.commit_popup(surface);
+                }
                 return;
             };
             let Some(managed) = self.windows.get_mut(&win_id) else {
@@ -2525,6 +2561,16 @@ mod linux_nested {
         }
 
         fn new_toplevel(&mut self, surface: ToplevelSurface) {
+            // 受信服务的 UI 只使用 input-popup。即使它误建普通窗口，也不能抢占
+            // 编辑器、消耗待启动应用的槽位或得到普通客户端的键盘焦点。
+            if surface
+                .wl_surface()
+                .client()
+                .is_some_and(|c| self.ime.trusted(&c))
+            {
+                surface.send_close();
+                return;
+            }
             let CommandResult::ApplicationReserved(Some(win_id)) = self.core.handle_command(
                 BackendEventTranslator::translate(BackendEvent::ApplicationCreated),
             ) else {
@@ -2647,6 +2693,7 @@ mod linux_nested {
         }
 
         fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+            self.sync_text_focus(focused);
             // 跟随实际键盘焦点，把 selection offer 交给该 surface 所属客户端。
             set_data_device_focus(
                 &self.display_handle,
@@ -2995,6 +3042,7 @@ mod linux_nested {
             state: &mut NestedCompositor,
             can_render: bool,
         ) -> Result<bool, Box<dyn std::error::Error>> {
+            state.check_input_method();
             state.prune_disconnected_windows();
             let now = Instant::now();
             if now.saturating_duration_since(self.last_config_poll) >= CONFIG_POLL_INTERVAL {
@@ -3114,6 +3162,7 @@ mod linux_nested {
         let (listening_socket, socket_name) = bind_wayland_socket()?;
         let mut state =
             NestedCompositor::new(display_handle, config, socket_name.clone(), initial_size)?;
+        state.start_input_method();
         let restored = state.load_session_from_path(&session_path);
 
         // 把 Winit 和客户端的可读事件交给同一个 poll，不再让新输入等下一次固定休眠。
@@ -3175,6 +3224,7 @@ mod linux_nested {
         };
 
         // 先解除 poll 注册并停止接受连接，再落盘和回收启动中的子进程。
+        state.stop_input_method();
         drop(handle);
         drop(events);
         state.finish_session(&session_path, outcome.and(restored))?;
@@ -3221,9 +3271,15 @@ mod linux_nested {
             shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
             #[cfg(feature = "smithay-session")]
             shape_registry: Option<(wl_registry::WlRegistry, u32)>,
+            ime_registry: ime::Registry,
+            ime_events: ime::Events,
             pressed: Vec<u32>,
             // 记录客户端实收顺序，不能由一次按下推断释放也已到达。
             key_edges: Vec<(u32, wl_keyboard::KeyState)>,
+            last_press_serial: Option<u32>,
+            keyboard_mods: Vec<(u32, u32, u32, u32)>,
+            // 合并序号可还原原始顺序，不能从两张独立列表推断按键与修饰键的先后。
+            keyboard_timeline: Vec<(usize, usize)>,
             pointer_enter: Option<u32>,
             pointer_enters: usize,
             pointer_leaves: usize,
@@ -3318,6 +3374,7 @@ mod linux_nested {
                     version,
                 } = event
                 {
+                    state.ime_registry.observe(registry, name, &interface);
                     match interface.as_str() {
                         // wl_surface 的 transform、scale、damage_buffer 分别从 v2、v3、v4 起可用。
                         "wl_compositor" => {
@@ -3467,13 +3524,35 @@ mod linux_nested {
                 match event {
                     wl_keyboard::Event::Enter { serial, .. } => state.enter_serial = Some(serial),
                     wl_keyboard::Event::Leave { .. } => state.enter_serial = None,
+                    wl_keyboard::Event::Modifiers {
+                        mods_depressed,
+                        mods_latched,
+                        mods_locked,
+                        group,
+                        ..
+                    } => {
+                        state.keyboard_mods.push((
+                            mods_depressed,
+                            mods_latched,
+                            mods_locked,
+                            group,
+                        ));
+                        state
+                            .keyboard_timeline
+                            .push((state.key_edges.len(), state.keyboard_mods.len()));
+                    }
                     wl_keyboard::Event::Key {
+                        serial,
                         key,
                         state: wayland_client::WEnum::Value(edge),
                         ..
                     } => {
                         state.key_edges.push((key, edge));
+                        state
+                            .keyboard_timeline
+                            .push((state.key_edges.len(), state.keyboard_mods.len()));
                         if edge == wl_keyboard::KeyState::Pressed {
+                            state.last_press_serial = Some(serial);
                             state.pressed.push(key);
                         }
                     }
@@ -3923,6 +4002,7 @@ mod linux_nested {
 
         #[cfg(feature = "smithay-session")]
         mod first_image;
+        mod ime;
 
         mod click_grab;
 

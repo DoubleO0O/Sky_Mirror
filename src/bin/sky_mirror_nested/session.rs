@@ -53,7 +53,7 @@ fn validate_runtime(path: &Path, uid: u32) -> Result<()> {
 
 impl NestedCompositor {
     /// 设备重建不会补发暂停期间的释放事件。先撤销焦点，再清空 seat 内的按键状态。
-    fn pause_seat(&mut self) {
+    pub(super) fn pause_seat(&mut self) {
         self.clear_host_focus();
         let time = self.start_time.elapsed().as_millis() as u32;
         if let Some(keyboard) = self.seat.get_keyboard() {
@@ -553,6 +553,7 @@ pub(super) fn run() -> Result<()> {
     clock.sync_direct_mode(&state, backend.refresh_millihz());
     state.desktop = Some(desktop::Desktop::on_display(&state.display_handle));
     state.pointer_location = (f64::from(size.w) * 0.5, f64::from(size.h) * 0.5).into();
+    state.start_input_method();
     let path = session_path();
     let restored = state.load_session_from_path(&path);
     eprintln!("[Sky Mirror] 独立会话已初始化，Alt+Shift+Esc 退出");
@@ -566,6 +567,7 @@ pub(super) fn run() -> Result<()> {
     );
     // 停止接受新连接，尽力通知现有客户端，保留实际运行错误与保存错误。
     drop(listener);
+    state.stop_input_method();
     for window in state.windows.values().filter(|w| w.toplevel.alive()) {
         window.toplevel.send_close();
     }

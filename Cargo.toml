@@ -9,6 +9,7 @@ smithay-probe = []
 smithay-linux = [
     "smithay-probe",
     "dep:smithay",
+    "dep:libc",
     "smithay/renderer_test",
     "smithay/backend_winit",
     "smithay/desktop",
@@ -24,7 +25,6 @@ smithay-session = [
     "smithay/backend_udev",
     "dep:cairo-rs",
     "dep:drm-ffi",
-    "dep:libc",
     "dep:memmap2",
 ]
 
@@ -41,3 +41,7 @@ memmap2 = { version = "0.9", optional = true }
 smithay = { version = "0.7", optional = true, default-features = false, features = ["wayland_frontend"] }
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", features = ["client"], optional = true }
+
+# 专用服务的客户端绑定仅用于协议对端测试。运行时沿用 Smithay 的服务端绑定。
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
