@@ -27,6 +27,14 @@ pub enum BackendEvent {
     /// 新应用角色需要稳定的逻辑身份，此时还没有可见图像。
     ApplicationCreated,
 
+    /// 预留的应用角色已接受首幅图像，可以分配格位。
+    ApplicationMapped {
+        /// 创建角色时取得的 Core 窗口 ID。
+        window: WindowId,
+        /// 只在首次映射时使用经启动进程身份匹配的指定格位。
+        launch_slot: Option<u8>,
+    },
+
     /// 已知角色的显示名称发生变化，不涉及焦点和布局。
     ApplicationLabelsChanged {
         /// 适配层按当前存活角色查到的逻辑编号。
@@ -170,6 +178,13 @@ impl BackendEventTranslator {
     pub fn translate(event: BackendEvent) -> CoreCommand {
         match event {
             BackendEvent::ApplicationCreated => CoreCommand::ReserveApplication,
+            BackendEvent::ApplicationMapped {
+                window,
+                launch_slot,
+            } => CoreCommand::MapApplication {
+                window,
+                launch_slot,
+            },
             BackendEvent::ApplicationLabelsChanged { window, labels } => {
                 CoreCommand::UpdateApplicationLabels { window, labels }
             }

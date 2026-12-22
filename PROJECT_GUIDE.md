@@ -33,9 +33,19 @@ MockRenderer、DummyRenderer、InputSimulator、source guard、回调计数、�
 
 WSLg 和 Arch 虚拟机的受控验证覆盖了多个独立终端、窗口高亮和键盘实际接收者。分屏只显示前两格。新焦点可见时使用它，否则保留仍可见的旧目标，再按布局顺序回退。没有可见窗口时撤销键盘焦点。切换布局也会重新命中静止指针。可用 `cargo test --locked --features smithay-linux --bin sky_mirror_nested linux_nested::protocol_tests` 复核协议分发。截图与真实客户端收键仍需在图形会话里同时确认。
 
+按住鼠标按钮拖过相邻窗口或分隔条时，应用的隐式抓取会持续到最后一个按钮松开。期间追加按键沿用起点，不另行切换键盘焦点或启动分隔条拖动。可用 `cargo test --locked --features smithay-linux --bin sky_mirror_nested -- chorded_click` 验证两个客户端收到的按放顺序、交错松开和空白处起按。该受控测试不覆盖实体鼠标或多设备同时操作。
+
+布局同步按窗口 ID 匹配尺寸，隐藏窗口在输出变化时仍按完整内容区调整。用 `cargo test --locked --features smithay-session --bin sky_mirror_nested resize_configures_visible_and_hidden_toplevels` 可检查全屏、奇数宽分屏的两端配置与动画终点。该测试观察真实客户端协议，图像接收由夹具模拟，未测显示延迟。
+
 在按住鼠标期间，合成器保留原窗口的隐式抓取。顶层关闭、弹窗角色销毁或弹窗不再映射时，撤销相应抓取并按当前布局重新命中指针。普通松开、拖放结束及原窗口关闭各有独立的协议测试。可用 `cargo test --locked --features smithay-session --bin sky_mirror_nested protocol_tests::click_grab` 检查。这些受控测试使用真实客户端连接，顶层图像接受由测试模拟。
 
 该入口使用 Winit 宿主窗口、GLES 和独立的 Wayland 监听器。输入、连接与客户端请求可以唤醒事件循环。动画以 60 Hz 为目标，帧回调在成功提交后发送。下文的 R2、有限批次驱动和默认 main 的限制各自适用于对应入口。上述证据属于 controlled proof，未覆盖物理显卡、屏幕实际呈现时刻或长时间桌面可靠性。
+
+Nested 和独立会话的共用绘制循环按格位借用 `CardAnimationEngine::frame_cards` 的单层或双层结果。翻卡时每个窗口沿用自己的布局，未登记的退场卡跟随活动卡当前的插值矩形。停用动画时只画原始格位中的活动卡。`sample_slot_cards` 保留原有的 `Vec` 接口。可用 `cargo test --locked --features smithay-linux --bin sky_mirror_nested core::card_animation::tests` 检查层序与几何。逐格采样省去的临时分配不代表整帧无分配，也不能据此判断输入和显示延迟。
+
+通过 `Alt+Shift+Enter` 在当前格打开终端时，新窗口收到首张有效图像后直接进入目标格。即使四格都已占用，其他格之前翻到的卡片也应保持原位。等待首图时切到分屏，隐藏格不能抢走可见窗口的键盘焦点。取消映射后，同一角色重新映射按普通窗口分配，不重复使用首次启动的格号。可用 `cargo test --locked --features smithay-session --bin sky_mirror_nested -- targeted_launch_preserves_the_active_card_in_other_full_slots hidden_launch_keeps_visible_keys_and_consumes_the_target_only_once` 核对。两项测试使用真实协议连接和模拟图像接收，属于 controlled proof。
+
+翻卡期间若入场卡已不再是原格活动卡，或退场卡已离开原堆栈，布局同步会撤销这一对过渡。全屏下暂时隐藏的其他格仍保留有效动画。可用 `cargo test --locked --features smithay-session --bin sky_mirror_nested -- interrupted_flip_keeps_only_pairs_owned_by_the_current_stack replacing_a_flipping_stack_must_paint_its_new_active_window` 检查移卡、取消映射和销毁后的选层，以及另一张卡移入后的首帧颜色。前者模拟图像接收，后者读取软件 GLES 的离屏像素，均为 controlled proof，未验证物理显示时序。
 
 Nested 和独立会话都先区分桌面快捷键、应用组合键与单独点按。未交付的 Alt 前缀等到组合动作或松键时决定归属，不使用固定延时。桌面操作不能让编辑器只收到 Alt 按放，应用组合仍按顺序交付。焦点切换撤销旧前缀，宿主失焦或席位暂停时清理已按键。普通字符不进入前缀队列。
 
@@ -196,6 +206,10 @@ Wayland socket 测试必须使用短、存在且权限为 0700 的 XDG_RUNTIME_D
     cargo check --locked --all-features
     cargo test --locked --all-features
     cargo clippy --locked --all-features --tests
+
+`smithay-probe` 的六项 `core_and_backend_do_not_depend_on_` 测试按职责分别检查 `src/core` 与 `src/backend`，各自一次读取每个 Rust 文件。发现禁用引用、目录项不可读或源码不能按 UTF-8 读取时会报告相关路径并失败。它们检查源码文本，无法证明运行时行为或完整的类型依赖关系。
+
+Linux 的 `nested_runtime_loop_stop_when_idle_resumes_prequeued_admissions_fifo` 在没有新客户端回调时，向同一协调器预先加入两个请求。第一批只消费队首并按预算退出，第二批消费余项后再确认空闲。测试核对映射、剩余队列、状态校验和套接字释放后重绑。它和原有双窗、取消映射用例共同检查提前退出，取代对局部变量及布尔表达式写法的检查。此受控验证不涉及桌面输入或显示性能。
 
 历史基线（此前某轮）：default 352 tests、smithay-probe 634 tests。
 

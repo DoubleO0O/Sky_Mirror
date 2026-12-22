@@ -219,7 +219,7 @@ const fn status_name(status: BackendSurfaceAdmissionPipelineStatus) -> &'static 
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
+    use std::fs;
 
     use super::{
         BackendSurfaceAdmissionContractScenario, BackendSurfaceAdmissionContractSnapshot,
@@ -241,25 +241,6 @@ mod tests {
             .next()
             .expect("模块必须包含测试边界")
             .to_string()
-    }
-
-    /// 递归检查 Rust 源码树是否包含指定文本。
-    fn rust_tree_contains(path: &Path, needle: &str) -> bool {
-        fs::read_dir(path)
-            .expect("必须能读取源码目录")
-            .filter_map(Result::ok)
-            .any(|entry| {
-                let path = entry.path();
-                if path.is_dir() {
-                    rust_tree_contains(&path, needle)
-                } else if path.extension().and_then(|value| value.to_str()) == Some("rs") {
-                    fs::read_to_string(path)
-                        .map(|source| source.contains(needle))
-                        .unwrap_or(false)
-                } else {
-                    false
-                }
-            })
     }
 
     /// 生成指定场景的契约快照。
@@ -614,17 +595,11 @@ mod tests {
     /// 验证核心和通用后端源码没有反向依赖契约类型。
     #[test]
     fn core_and_backend_do_not_depend_on_contract_types() {
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-
-        for directory in ["src/core", "src/backend"] {
-            let path = manifest_dir.join(directory);
-            assert!(!rust_tree_contains(&path, "surface_admission_contract"));
-            assert!(!rust_tree_contains(
-                &path,
-                "BackendSurfaceAdmissionContract"
-            ));
-            assert!(!rust_tree_contains(&path, "SurfaceAdmissionContractRunner"));
-        }
+        super::super::assert_no_reverse_dependencies(&[
+            "surface_admission_contract",
+            "BackendSurfaceAdmissionContract",
+            "SurfaceAdmissionContractRunner",
+        ]);
     }
 
     /// 验证契约快照保持可克隆和可直接比较。

@@ -432,8 +432,6 @@ impl Default for BackendSurfaceRegistry {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
-
     use super::{
         BackendSurfaceId, BackendSurfaceLifecycleError, BackendSurfaceLifecycleEvent,
         BackendSurfaceLifecycleState, BackendSurfaceRegistry, BackendSurfaceSize,
@@ -1062,45 +1060,15 @@ mod tests {
     /// 验证 core 和 backend 源码没有反向依赖本模块类型。
     #[test]
     fn core_and_backend_do_not_depend_on_surface_lifecycle_model() {
-        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-
-        for relative_dir in ["src/core", "src/backend"] {
-            assert_directory_has_no_lifecycle_dependency(&manifest_dir.join(relative_dir));
-        }
-    }
-
-    /// 递归检查 Rust 源文件中的生命周期模型反向依赖。
-    fn assert_directory_has_no_lifecycle_dependency(directory: &Path) {
-        for entry in fs::read_dir(directory).expect("源码目录应可读取") {
-            let path = entry.expect("源码目录项应可读取").path();
-
-            if path.is_dir() {
-                assert_directory_has_no_lifecycle_dependency(&path);
-                continue;
-            }
-
-            if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
-                continue;
-            }
-
-            let source = fs::read_to_string(&path).expect("Rust 源文件应可读取");
-            let forbidden_references = [
-                "smithay_backend::surface_lifecycle",
-                "BackendSurfaceId",
-                "BackendSurfaceSize",
-                "BackendSurfaceLifecycleState",
-                "BackendSurfaceLifecycleEvent",
-                "BackendSurfaceLifecycleError",
-                "BackendSurfaceRecord",
-                "BackendSurfaceRegistry",
-            ];
-            assert!(
-                forbidden_references
-                    .iter()
-                    .all(|reference| !source.contains(reference)),
-                "{} 不应依赖 smithay_backend surface 生命周期模型",
-                path.display()
-            );
-        }
+        super::super::assert_no_reverse_dependencies(&[
+            "smithay_backend::surface_lifecycle",
+            "BackendSurfaceId",
+            "BackendSurfaceSize",
+            "BackendSurfaceLifecycleState",
+            "BackendSurfaceLifecycleEvent",
+            "BackendSurfaceLifecycleError",
+            "BackendSurfaceRecord",
+            "BackendSurfaceRegistry",
+        ]);
     }
 }

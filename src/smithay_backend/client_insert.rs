@@ -355,67 +355,61 @@ mod tests {
         ));
     }
 
-    /// 验证 connected-only drain 不会提前消费 Phase 51J-A 的 disconnect callback。
+    // 让两个方向使用同样的场景和独立的预期值。单个匹配项无法识别取出或保留时倒序。
+    fn assert_selective_drain(
+        take: fn(&NestedClientCallbackEventQueue) -> Vec<NestedClientSessionEvent>,
+        selected: impl Fn(u64) -> NestedClientSessionEvent,
+        retained: impl Fn(u64) -> NestedClientSessionEvent,
+    ) {
+        let (a, b) = (selected(54), selected(55));
+        let (x, y) = (retained(56), retained(57));
+        for (name, input, expected, remaining) in [
+            ("空队列", &[][..], &[][..], &[][..]),
+            ("全部匹配", &[a, b], &[a, b], &[]),
+            ("全部保留", &[x, y], &[], &[x, y]),
+            ("先到的异类事件", &[x, a], &[a], &[x]),
+            ("交错且重复", &[a, x, b, y, b], &[a, b, b], &[x, y]),
+        ] {
+            let queue = NestedClientCallbackEventQueue::new();
+            let callbacks = queue.clone();
+            for &event in input {
+                callbacks.push(event);
+            }
+
+            assert_eq!(take(&queue), expected, "{name}：取出的事件或顺序错误");
+            assert_eq!(callbacks.len(), remaining.len(), "{name}：剩余数量错误");
+            // 通过回调侧的句柄观察剩余队列，随后确认两端都已排空。
+            assert_eq!(callbacks.drain(), remaining, "{name}：待处理事件或顺序错误");
+            assert!(take(&queue).is_empty(), "{name}：同一事件被交付两次");
+            assert!(queue.is_empty(), "{name}：清空后仍有事件");
+        }
+    }
+
     #[test]
     fn connected_only_drain_preserves_disconnected_events() {
-        // Arrange
-        let connected_session = session(54);
-        let disconnected_session = session(55);
-        let events = NestedClientCallbackEventQueue::new();
-        events.push(NestedClientSessionEvent::Disconnected {
-            session: disconnected_session,
-        });
-        events.push(NestedClientSessionEvent::Connected {
-            session: connected_session,
-        });
-
-        // Act
-        let connected = events.drain_connected();
-
-        // Assert
-        assert_eq!(
-            connected,
-            vec![NestedClientSessionEvent::Connected {
-                session: connected_session
-            }]
-        );
-        assert_eq!(
-            events.drain(),
-            vec![NestedClientSessionEvent::Disconnected {
-                session: disconnected_session
-            }]
+        use NestedClientSessionEvent::{Connected, Disconnected};
+        assert_selective_drain(
+            NestedClientCallbackEventQueue::drain_connected,
+            |n| Connected {
+                session: session(n),
+            },
+            |n| Disconnected {
+                session: session(n),
+            },
         );
     }
 
-    /// 验证 disconnected-only drain 不会消费仍待 connected coordinator 注册的事件。
     #[test]
     fn disconnected_only_drain_preserves_connected_events() {
-        // Arrange
-        let connected_session = session(56);
-        let disconnected_session = session(57);
-        let events = NestedClientCallbackEventQueue::new();
-        events.push(NestedClientSessionEvent::Connected {
-            session: connected_session,
-        });
-        events.push(NestedClientSessionEvent::Disconnected {
-            session: disconnected_session,
-        });
-
-        // Act
-        let disconnected = events.drain_disconnected();
-
-        // Assert
-        assert_eq!(
-            disconnected,
-            vec![NestedClientSessionEvent::Disconnected {
-                session: disconnected_session
-            }]
-        );
-        assert_eq!(
-            events.drain(),
-            vec![NestedClientSessionEvent::Connected {
-                session: connected_session
-            }]
+        use NestedClientSessionEvent::{Connected, Disconnected};
+        assert_selective_drain(
+            NestedClientCallbackEventQueue::drain_disconnected,
+            |n| Disconnected {
+                session: session(n),
+            },
+            |n| Connected {
+                session: session(n),
+            },
         );
     }
 

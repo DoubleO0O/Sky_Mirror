@@ -13,7 +13,7 @@ struct Mouse;
 
 impl InputBackend for Mouse {
     type Device = WinitVirtualDevice;
-    type PointerButtonEvent = Sample<ButtonState>;
+    type PointerButtonEvent = Sample<(u32, ButtonState)>;
     type PointerAxisEvent = Sample<(Axis, f64)>;
     type KeyboardKeyEvent = UnusedEvent;
     type PointerMotionEvent = UnusedEvent;
@@ -51,13 +51,13 @@ impl<T> Event<Mouse> for Sample<T> {
     }
 }
 
-impl PointerButtonEvent<Mouse> for Sample<ButtonState> {
+impl PointerButtonEvent<Mouse> for Sample<(u32, ButtonState)> {
     fn button_code(&self) -> u32 {
-        BTN_LEFT
+        self.1.0
     }
 
     fn state(&self) -> ButtonState {
-        self.1
+        self.1.1
     }
 }
 
@@ -83,6 +83,7 @@ impl PointerAxisEvent<Mouse> for Sample<(Axis, f64)> {
 #[derive(Debug, PartialEq)]
 enum Receipt {
     Button(wl_pointer::ButtonState),
+    OtherButton(u32, wl_pointer::ButtonState),
     Axis(wl_pointer::Axis, f64),
 }
 
@@ -105,6 +106,11 @@ impl Dispatch<wl_pointer::WlPointer, Trace> for ClientEvents {
                 button: BTN_LEFT,
                 ..
             } => Receipt::Button(edge),
+            wl_pointer::Event::Button {
+                state: Value(edge),
+                button,
+                ..
+            } => Receipt::OtherButton(button, edge),
             wl_pointer::Event::Axis {
                 axis: Value(axis),
                 value,
@@ -141,10 +147,14 @@ impl Scene {
     }
 
     fn button(&mut self, edge: ButtonState) {
+        self.coded_button(BTN_LEFT, edge);
+    }
+
+    fn coded_button(&mut self, code: u32, edge: ButtonState) {
         self.time += 1;
         self.state
             .handle_input::<Mouse>(SmithayInputEvent::PointerButton {
-                event: Sample(self.time, edge),
+                event: Sample(self.time, (code, edge)),
             });
         self.flush_mouse();
     }
@@ -663,4 +673,219 @@ fn a_still_held_desktop_alt_can_modify_x_after_a_separate_shift_tap() {
         .unwrap();
     assert_eq!(events.keyboard_mods[n - 1].0, 8);
     assert_eq!(events.keyboard_mods.last().unwrap().0, 0);
+}
+
+const BTN_RIGHT: u32 = 0x111;
+
+#[test]
+fn chorded_click_keeps_keyboard_with_the_client_receiving_both_buttons() {
+    use wl_pointer::ButtonState as Edge;
+
+    // 两个独立连接。首次左键按下选择 A，并保有其隐式抓取。
+    let mut scene = Scene::new(2);
+    scene.state.config.animation.enabled = false;
+    let a = scene.mouse(0, (100., 100.));
+    let b = scene.mouse(1, (100., 100.));
+    scene.button(ButtonState::Pressed);
+    assert_eq!(scene.state.core.compositor.focus.slot, 0);
+    let pointer = scene.state.seat.get_pointer().unwrap();
+    assert!(pointer.is_grabbed());
+    let owner = pointer.current_focus().unwrap();
+    assert_eq!(owner.client().unwrap().id(), scene.clients[0].server_id);
+
+    // 跨窗拖动时再按右键。记录客户实际收到的按放与文本，不只检查 Core。
+    scene.time += 1;
+    scene.state.move_pointer((600., 100.).into(), scene.time);
+    scene.flush_mouse();
+    assert_eq!(scene.state.slot_at((600., 100.).into()), Some(1));
+    assert_eq!(pointer.current_focus().as_ref(), Some(&owner));
+    scene.coded_button(BTN_RIGHT, ButtonState::Pressed);
+    let during = scene.state.core.compositor.focus.slot;
+    scene.send(&[(X, Down), (X, Up)]);
+    scene.coded_button(BTN_RIGHT, ButtonState::Released);
+    scene.button(ButtonState::Released);
+
+    // 最后松开才交还指针。下一次独立点击不需再移动，B 必须可以正常收键。
+    assert!(!pointer.is_grabbed());
+    assert!(scene.state.forwarded_buttons.is_empty());
+    scene.button(ButtonState::Pressed);
+    scene.button(ButtonState::Released);
+    const Y: u32 = 21 + 8;
+    scene.send(&[(Y, Down), (Y, Up)]);
+    assert_eq!(
+        *a.0.lock().unwrap(),
+        [
+            (Receipt::Button(Edge::Pressed), 0),
+            (Receipt::OtherButton(BTN_RIGHT, Edge::Pressed), 0),
+            (Receipt::OtherButton(BTN_RIGHT, Edge::Released), 0),
+            (Receipt::Button(Edge::Released), 0),
+        ]
+    );
+    assert_eq!(
+        *b.0.lock().unwrap(),
+        [
+            (Receipt::Button(Edge::Pressed), 0),
+            (Receipt::Button(Edge::Released), 0)
+        ]
+    );
+    let keys = |i: usize| scene.clients[i].events.key_edges.as_slice();
+    assert_eq!(
+        (during, keys(0), keys(1)),
+        (
+            0,
+            &[(45, Pressed), (45, Released)][..],
+            &[(21, Pressed), (21, Released)][..]
+        )
+    );
+    assert_eq!(scene.state.core.compositor.focus.slot, 1);
+}
+
+#[test]
+fn chorded_click_cannot_start_a_divider_drag_inside_an_application_grab() {
+    use wl_pointer::ButtonState as Edge;
+
+    // A 持有右键。左键恰好在分隔条按下，仍归同一个隐式抓取。
+    let mut scene = Scene::new(2);
+    scene.state.config.animation.enabled = false;
+    scene.state.core.dispatch_action(Action::SetLayoutSplit);
+    scene.state.sync_layout_and_configure();
+    let a = scene.mouse(0, (100., 120.));
+    let b = scene.mouse(1, (100., 120.));
+    scene.coded_button(BTN_RIGHT, ButtonState::Pressed);
+    assert!(scene.state.seat.get_pointer().unwrap().is_grabbed());
+    let before = scene.state.current_split_ratio();
+    scene.time += 1;
+    scene.state.move_pointer((400., 120.).into(), scene.time);
+    scene.button(ButtonState::Pressed);
+    let captured = scene.state.dragging_divider;
+    scene.time += 1;
+    scene.state.move_pointer((510., 120.).into(), scene.time);
+    scene.button(ButtonState::Released);
+    scene.coded_button(BTN_RIGHT, ButtonState::Released);
+
+    // 同一段移动应只供原客户使用。普通拖分隔条由既有相同位置的正控覆盖。
+    assert_eq!(
+        (
+            captured,
+            scene.state.current_split_ratio(),
+            a.0.lock().unwrap().as_slice()
+        ),
+        (
+            false,
+            before,
+            &[
+                (Receipt::OtherButton(BTN_RIGHT, Edge::Pressed), 0),
+                (Receipt::Button(Edge::Pressed), 0),
+                (Receipt::Button(Edge::Released), 0),
+                (Receipt::OtherButton(BTN_RIGHT, Edge::Released), 0),
+            ][..]
+        )
+    );
+    assert!(b.0.lock().unwrap().is_empty());
+    assert!(scene.state.forwarded_buttons.is_empty());
+    assert!(!scene.state.seat.get_pointer().unwrap().is_grabbed());
+    scene.expect_plain_x(0);
+}
+
+#[test]
+fn chorded_click_releasing_the_first_button_keeps_alt_and_the_second_with_a() {
+    use wl_pointer::ButtonState as Edge;
+
+    // A 按住左键后才按 Alt。越过 B 追加右键，并先松开最早按下的左键。
+    let mut scene = Scene::new(2);
+    scene.state.config.animation.enabled = false;
+    let a = scene.mouse(0, (100., 100.));
+    let b = scene.mouse(1, (100., 100.));
+    scene.button(ButtonState::Pressed);
+    let pointer = scene.state.seat.get_pointer().unwrap();
+    let owner = pointer.current_focus().unwrap();
+    assert_eq!(owner.client().unwrap().id(), scene.clients[0].server_id);
+    scene.send(&[(XKB_KEY_ALT_L, Down)]);
+    scene.time += 1;
+    scene.state.move_pointer((600., 100.).into(), scene.time);
+    assert_eq!(scene.state.slot_at(scene.state.pointer_location), Some(1));
+    scene.coded_button(BTN_RIGHT, ButtonState::Pressed);
+    scene.button(ButtonState::Released);
+    assert!(pointer.is_grabbed());
+    assert_eq!(pointer.current_focus().as_ref(), Some(&owner));
+    assert_eq!(scene.state.core.compositor.focus.slot, 0);
+    assert_eq!(scene.state.forwarded_buttons.len(), 1);
+    assert!(scene.state.forwarded_buttons.contains(&BTN_RIGHT));
+
+    // 最后一次释放时 Alt 已经抬起。指针返回 B，键盘与两对按钮均留给 A。
+    scene.send(&[(XKB_KEY_ALT_L, Up)]);
+    scene.coded_button(BTN_RIGHT, ButtonState::Released);
+    assert!(!pointer.is_grabbed());
+    assert!(scene.state.forwarded_buttons.is_empty());
+    assert_eq!(
+        pointer.current_focus().unwrap().client().unwrap().id(),
+        scene.clients[1].server_id
+    );
+    assert_eq!(scene.state.core.compositor.focus.slot, 0);
+    assert_eq!(
+        scene.clients[0].events.key_edges,
+        [(56, Pressed), (56, Released)]
+    );
+    assert!(scene.clients[1].events.key_edges.is_empty());
+    assert_eq!(
+        *a.0.lock().unwrap(),
+        [
+            (Receipt::Button(Edge::Pressed), 0),
+            (Receipt::OtherButton(BTN_RIGHT, Edge::Pressed), 8),
+            (Receipt::Button(Edge::Released), 8),
+            (Receipt::OtherButton(BTN_RIGHT, Edge::Released), 0),
+        ]
+    );
+    assert!(b.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn chorded_click_from_an_empty_cell_cannot_select_the_crossed_window() {
+    use wl_pointer::ButtonState as Edge;
+
+    // 空格起按没有客户端。确认实际建立无目标抓取，避免把夹具未命中算作通过。
+    let mut scene = Scene::new(2);
+    scene.state.config.animation.enabled = false;
+    let a = scene.mouse(0, (600., 450.));
+    let b = scene.mouse(1, (600., 450.));
+    assert_eq!(scene.state.core.compositor.focus.slot, 1);
+    assert!(scene.state.slot_at(scene.state.pointer_location).is_none());
+    let pointer = scene.state.seat.get_pointer().unwrap();
+    assert!(pointer.current_focus().is_none());
+    scene.button(ButtonState::Pressed);
+    assert!(pointer.is_grabbed());
+    assert!(pointer.grab_start_data().unwrap().focus.is_none());
+
+    // 拖入 A 期间的追加按放不得穿透，也不能把键盘从 B 切走。
+    scene.time += 1;
+    scene.state.move_pointer((100., 100.).into(), scene.time);
+    assert_eq!(scene.state.slot_at(scene.state.pointer_location), Some(0));
+    scene.coded_button(BTN_RIGHT, ButtonState::Pressed);
+    assert_eq!(scene.state.core.compositor.focus.slot, 1);
+    scene.button(ButtonState::Released);
+    assert!(pointer.is_grabbed());
+    assert!(pointer.current_focus().is_none());
+    scene.coded_button(BTN_RIGHT, ButtonState::Released);
+    assert!(!pointer.is_grabbed());
+    assert!(scene.state.forwarded_buttons.is_empty());
+    assert_eq!(
+        pointer.current_focus().unwrap().client().unwrap().id(),
+        scene.clients[0].server_id
+    );
+    assert_eq!(scene.state.core.compositor.focus.slot, 1);
+    assert!(a.0.lock().unwrap().is_empty());
+    assert!(b.0.lock().unwrap().is_empty());
+
+    // 没有额外指针位移，新点击可选中 A 并真实收键。
+    scene.button(ButtonState::Pressed);
+    scene.button(ButtonState::Released);
+    assert_eq!(
+        *a.0.lock().unwrap(),
+        [
+            (Receipt::Button(Edge::Pressed), 0),
+            (Receipt::Button(Edge::Released), 0)
+        ]
+    );
+    assert!(b.0.lock().unwrap().is_empty());
+    scene.expect_plain_x(0);
 }

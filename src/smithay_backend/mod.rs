@@ -748,6 +748,46 @@ pub fn smithay_compile_probe() -> &'static str {
     "smithay-backend-probe"
 }
 
+/// 六组架构约束各自保留独立入口。每个入口只读取一次每份源码，
+/// 在同一份内容上核对本组全部禁用引用。无法完整检查时必须让测试失败。
+#[cfg(all(test, feature = "smithay-probe"))]
+fn assert_no_reverse_dependencies(forbidden: &[&str]) {
+    use std::{fs, path::Path};
+
+    fn check_directory(directory: &Path, forbidden: &[&str]) {
+        let entries = fs::read_dir(directory)
+            .unwrap_or_else(|err| panic!("不能读取源码目录 {}: {err}", directory.display()));
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|err| {
+                panic!("不能读取源码目录 {} 的条目: {err}", directory.display())
+            });
+            let path = entry.path();
+            let metadata = path
+                .metadata()
+                .unwrap_or_else(|err| panic!("不能读取源码路径 {} 的属性: {err}", path.display()));
+            if metadata.is_dir() {
+                check_directory(&path, forbidden);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                assert!(metadata.is_file(), "{} 不是普通源码文件", path.display());
+                let source = fs::read_to_string(&path)
+                    .unwrap_or_else(|err| panic!("不能读取 Rust 源码 {}: {err}", path.display()));
+                for &reference in forbidden {
+                    assert!(
+                        !source.contains(reference),
+                        "{} 不应引用 {reference}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for directory in ["src/core", "src/backend"] {
+        check_directory(&manifest.join(directory), forbidden);
+    }
+}
+
 #[cfg(all(test, feature = "smithay-probe"))]
 mod tests {
     use super::{SmithayBackendProbe, smithay_compile_probe};
@@ -1500,9 +1540,8 @@ mod nested_socket_probe_gate_tests {
             "NestedRuntimeLiveUnmapRunSummary",
             "live_unmap",
             "from_live_admission_unmap",
-            "let live_unmap_has_progress = observed_report.live_unmap.has_progress();",
-            "&& !live_admission_has_progress",
-            "&& !live_unmap_has_progress",
+            // 保留原双窗与 unmap 的验证入口。独立消费进展、退出原因和剩余队列由 Linux 行为测试核对。
+            "nested_runtime_loop_stop_when_idle_drains_live_admission_backlog",
             "nested_runtime_loop_drains_live_toplevel_unmap",
             "nested_runtime_loop_stop_when_idle_counts_live_unmap_progress",
         ] {
@@ -2044,29 +2083,6 @@ mod nested_socket_probe_gate_tests {
         }
     }
 
-    /// Phase 53I 的 bounded loop idle 判断必须把 live admission progress 计入非 idle。
-    #[test]
-    fn nested_runtime_loop_idle_source_accounts_for_live_admission_progress() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let loop_source =
-            std::fs::read_to_string(root.join("src/smithay_backend/nested_runtime_loop.rs"))
-                .expect("Nested runtime loop 必须存在");
-
-        for required in [
-            "fn has_progress(&self) -> bool",
-            "let live_admission_has_progress = observed_report.live_admission.has_progress();",
-            "let live_unmap_has_progress = observed_report.live_unmap.has_progress();",
-            "&& !live_admission_has_progress",
-            "&& !live_unmap_has_progress",
-            "nested_runtime_loop_stop_when_idle_drains_live_admission_backlog",
-        ] {
-            assert!(
-                loop_source.contains(required),
-                "Phase 53I loop idle/backlog seam 缺少证据项: {required}"
-            );
-        }
-    }
-
     /// 验证真实 disconnect callback bridge 的模块声明与公共导出都保持 Linux-only。
     #[test]
     fn real_disconnect_callback_bridge_is_linux_only() {
@@ -2302,34 +2318,6 @@ mod nested_socket_probe_gate_tests {
         }
     }
 
-    /// 验证 insertion queue 提供只消费 Connected、保留 Disconnected 的窄接口。
-    #[test]
-    fn client_insert_queue_exposes_connected_only_drain() {
-        let source = include_str!("client_insert.rs");
-        let production = source
-            .split_once("#[cfg(test)]")
-            .map_or(source, |(production, _)| production);
-
-        // Phase 51I-C 只能推进 connected；真实 disconnect 必须留给 Phase 51J-A。
-        assert!(production.contains("pub fn drain_connected"));
-        assert!(production.contains("NestedClientSessionEvent::Connected"));
-        assert!(production.contains("deferred.push_back(event)"));
-    }
-
-    /// 验证 insertion queue 提供只消费 Disconnected、保留 Connected 的窄接口。
-    #[test]
-    fn client_insert_queue_exposes_disconnected_only_drain() {
-        let source = include_str!("client_insert.rs");
-        let production = source
-            .split_once("#[cfg(test)]")
-            .map_or(source, |(production, _)| production);
-
-        // disconnect coordinator 只能取走 Disconnected，不能吞掉稍后仍需注册的 Connected。
-        assert!(production.contains("pub fn drain_disconnected"));
-        assert!(production.contains("NestedClientSessionEvent::Disconnected"));
-        assert!(production.contains("connected.push_back(event)"));
-    }
-
     /// 验证 inserted-client 编译边界的模块声明与公共导出都保持 Linux-only。
     #[test]
     fn client_insert_compile_boundary_is_linux_only() {
@@ -2372,6 +2360,9 @@ mod nested_socket_probe_gate_tests {
             "impl ClientData for NestedClientDataOwner",
             "DisplayHandle",
             ".insert_client(stream, owner)",
+            // 非 Linux 构建仍需守住公开接口；取出和保留的顺序由 Linux 队列行为测试验证。
+            "pub fn drain_connected",
+            "pub fn drain_disconnected",
             "NestedClientSessionEvent::Connected",
             "NestedClientSessionEvent::Disconnected",
             "display_handle_available: true",

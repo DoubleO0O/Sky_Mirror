@@ -8,6 +8,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::workspace::{SlotContent, Workspace};
+
 const DEFAULT_FLIP_DURATION_MS: u64 = 240;
 const MIN_FLIP_DURATION_MS: u64 = 60;
 const MAX_FLIP_DURATION_MS: u64 = 800;
@@ -211,6 +213,35 @@ pub struct CardLayerTransform {
     pub opacity: f32,
     /// 绘制层级，数值越大越靠上。
     pub z_order: i32,
+}
+
+/// 每个格位只显示一张稳定卡，或翻页中的退场卡与入场卡。
+/// 按帧返回定长值，不持有窗口或纹理，也不为每个格位分配临时堆空间。
+pub(crate) enum FrameCards {
+    Single([CardLayerTransform; 1]),
+    Flip([CardLayerTransform; 2]),
+}
+
+impl FrameCards {
+    fn single(window_id: u64, rect: AnimRect, z_order: i32) -> Self {
+        Self::Single([CardLayerTransform {
+            window_id,
+            rect,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            scale: 1.0,
+            opacity: 1.0,
+            z_order,
+        }])
+    }
+
+    /// 只读视图沿用从低到高的绘制次序，不暴露未使用的层。
+    pub(crate) fn as_slice(&self) -> &[CardLayerTransform] {
+        match self {
+            Self::Single(card) => card,
+            Self::Flip(pair) => pair,
+        }
+    }
 }
 
 /// 一个卡片层的几何与透明度插值端点。
@@ -621,6 +652,22 @@ impl CardAnimationEngine {
         );
     }
 
+    /// 仅保留入场窗口仍在原格活动、退场窗口仍属同一堆栈的翻卡。
+    /// 移动、取消映射或销毁后立即丢弃旧过渡，避免窗口移回时旧层再次出现。
+    /// 窗口自身的布局插值独立保留，堆栈仍由工作区管理。
+    pub(crate) fn retain_workspace_flips(&mut self, workspace: Option<&Workspace>) {
+        self.slot_animations.retain(|slot, flip| {
+            let Some(SlotContent::Stack(stack)) = workspace
+                .and_then(|ws| ws.slots.iter().find(|s| s.id == *slot))
+                .map(|s| &s.content)
+            else {
+                return false;
+            };
+            stack.active_window() == Some(flip.to_window)
+                && stack.windows.contains(&flip.from_window)
+        });
+    }
+
     /// 为窗口设置新的布局矩形，并以约 `200ms` 平滑过渡到该矩形。
     ///
     /// 首次设置某个窗口时，当前矩形就是该次传入的矩形；后续设置会从上次
@@ -692,34 +739,51 @@ impl CardAnimationEngine {
         fallback_window: u64,
         target_rect: AnimRect,
     ) -> Vec<CardLayerTransform> {
+        // 保留原有拥有型接口。绘制循环直接借用 frame_cards 的内联结果。
+        self.slot_layers(slot, fallback_window, target_rect)
+            .as_slice()
+            .to_vec()
+    }
+
+    /// 按当前格位给出绘制所需的层。退场卡尚无布局时，跟随活动卡当下的
+    /// 插值矩形，不能提前跳到终点。关闭动画时完全绕过旧动画和布局状态。
+    pub(crate) fn frame_cards(
+        &self,
+        slot: u8,
+        active: u64,
+        raw_rect: AnimRect,
+        enabled: bool,
+    ) -> FrameCards {
+        if !enabled {
+            return FrameCards::single(active, raw_rect, 1);
+        }
+        let current = self.sample_window_rect(active, raw_rect);
+        self.slot_layers(slot, active, current)
+    }
+
+    fn slot_layers(&self, slot: u8, fallback_window: u64, target_rect: AnimRect) -> FrameCards {
         let target_rect = sanitize_rect(target_rect);
         let Some(animation) = self.slot_animations.get(&slot).copied() else {
-            return vec![CardLayerTransform {
-                window_id: fallback_window,
-                rect: self.sample_window_rect(fallback_window, target_rect),
-                offset_x: 0.0,
-                offset_y: 0.0,
-                scale: 1.0,
-                opacity: 1.0,
-                z_order: 0,
-            }];
+            return FrameCards::single(
+                fallback_window,
+                self.sample_window_rect(fallback_window, target_rect),
+                0,
+            );
         };
 
-        let mut layers = animation
-            .sample_layers()
-            .into_iter()
-            .map(|layer| CardLayerTransform {
-                window_id: layer.window_id,
-                rect: self.sample_window_rect(layer.window_id, target_rect),
-                offset_x: layer.values.offset_x,
-                offset_y: layer.values.offset_y,
-                scale: layer.values.scale,
-                opacity: layer.values.opacity,
-                z_order: layer.values.z_order,
-            })
-            .collect::<Vec<_>>();
-        layers.sort_by_key(|layer| layer.z_order);
-        layers
+        let mut layers = animation.sample_layers().map(|layer| CardLayerTransform {
+            window_id: layer.window_id,
+            rect: self.sample_window_rect(layer.window_id, target_rect),
+            offset_x: layer.values.offset_x,
+            offset_y: layer.values.offset_y,
+            scale: layer.values.scale,
+            opacity: layer.values.opacity,
+            z_order: layer.values.z_order,
+        });
+        if layers[0].z_order > layers[1].z_order {
+            layers.swap(0, 1);
+        }
+        FrameCards::Flip(layers)
     }
 
     /// 返回窗口当前帧的布局矩形。
@@ -947,6 +1011,93 @@ mod tests {
         assert!(transform.offset_y.is_finite());
         assert!(transform.scale.is_finite());
         assert!(transform.opacity.is_finite());
+    }
+
+    #[test]
+    fn missing_workspace_cancels_flips_without_resetting_layout_progress() {
+        use crate::core::workspace::{SlotContent, Stack, Workspace};
+
+        // 准备仍有效的翻卡和独立的窗口位移，先采样到中途，避免只比较初始状态。
+        let mut ws = Workspace::new(1);
+        ws.slots[0].content = SlotContent::Stack(Stack::new(10, 20));
+        let mut engine = CardAnimationEngine::new();
+        let goal = AnimRect {
+            x: 420.0,
+            ..TARGET_RECT
+        };
+        engine.set_layout_target(20, TARGET_RECT);
+        engine.set_layout_target(20, goal);
+        engine.trigger_card_flip(0, 10, 20, CardFlipDirection::Next, goal);
+        engine.tick(0.05);
+        let current = engine.sample_window_rect(20, goal);
+        assert!(TARGET_RECT.x < current.x && current.x < goal.x);
+        engine.retain_workspace_flips(Some(&ws));
+        assert_eq!(engine.frame_cards(0, 20, goal, true).as_slice().len(), 2);
+
+        // 工作区缺席时撤销过渡。即使恢复同一堆栈，旧退场层也不能复活。
+        engine.retain_workspace_flips(None);
+        engine.retain_workspace_flips(Some(&ws));
+        let cards = engine.frame_cards(0, 20, goal, true);
+        let [active] = cards.as_slice() else {
+            panic!("恢复工作区后仍画了撤销的翻卡");
+        };
+        assert_eq!(active.window_id, 20);
+        assert_rect_close(active.rect, current);
+        engine.tick(0.05);
+        assert!(engine.sample_window_rect(20, goal).x > current.x);
+    }
+
+    #[test]
+    fn frame_cards_keep_the_active_layout_fallback_and_each_known_window_rect() {
+        // 翻卡与布局切换同时发生。未登记的退场卡跟随活动卡当前帧，
+        // 已有稳定布局的退场卡则保留自己的矩形，不能统一用目标矩形。
+        let mut engine = CardAnimationEngine::new();
+        let old = AnimRect {
+            x: 120.0,
+            ..TARGET_RECT
+        };
+        let goal = AnimRect {
+            x: 420.0,
+            ..TARGET_RECT
+        };
+        engine.set_layout_target(20, TARGET_RECT);
+        engine.set_layout_target(20, goal);
+        engine.trigger_card_flip(1, 10, 20, CardFlipDirection::Next, goal);
+        engine.tick(0.05);
+        let current = engine.sample_window_rect(20, goal);
+        assert!(TARGET_RECT.x < current.x && current.x < goal.x);
+        for known in [false, true] {
+            if known {
+                engine.set_layout_target(10, old);
+            }
+            let cards = engine.frame_cards(1, 20, goal, true);
+            let [back, front] = cards.as_slice() else {
+                panic!("翻卡中必须恰好保留两层，known={known}");
+            };
+            assert_eq!((back.window_id, front.window_id), (10, 20));
+            assert_eq!((back.z_order, front.z_order), (0, 1));
+            assert_eq!(back.rect, if known { old } else { current });
+            assert_eq!(front.rect, current);
+        }
+
+        // 关闭动画时即使引擎仍在插值，也只画原始格位中的活动卡。
+        let disabled = engine.frame_cards(1, 20, goal, false);
+        let [only] = disabled.as_slice() else {
+            panic!("关闭动画不应留下退场卡");
+        };
+        assert_eq!((only.window_id, only.rect, only.z_order), (20, goal, 1));
+        assert_eq!(
+            (only.offset_x, only.offset_y, only.scale, only.opacity),
+            (0.0, 0.0, 1.0, 1.0)
+        );
+        for _ in 0..3 {
+            engine.tick(0.1);
+        }
+        let settled = engine.frame_cards(1, 20, goal, true);
+        let [card] = settled.as_slice() else {
+            panic!("收敛后只绘制活动卡");
+        };
+        assert_eq!((card.window_id, card.rect, card.z_order), (20, goal, 0));
     }
 
     #[test]

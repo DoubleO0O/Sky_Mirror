@@ -796,6 +796,12 @@ mod linux_nested {
 
         /// 根据最新布局向所有受管窗口同步尺寸与 `Activated` 状态，并更新动画目标矩形。
         fn sync_layout_and_configure(&mut self) {
+            // 先按完整堆栈清除失效翻卡。全屏切焦只会暂时隐藏其它格，不能据此取消它们。
+            if self.anim.is_animating() {
+                self.anim
+                    .retain_workspace_flips(self.core.compositor.current_workspace());
+            }
+
             let size = self.core.compositor.current_output_size();
             // 只在输出尺寸变化时强制通知所有窗口。隐藏窗口先取输出内容区，
             // 重新可见时再由 placement 给出槽位的精确尺寸。
@@ -1250,22 +1256,12 @@ mod linux_nested {
             if let Some(desktop) = &mut self.desktop {
                 desktop.cancel_press();
             }
-            if !self.core.compositor.assign_window_to_current_workspace(id) {
-                return;
-            }
-            if let Some(slot) = self
-                .core
-                .compositor
-                .current_workspace()
-                .and_then(|workspace| {
-                    (0..workspace.slots.len() as u8).find(|&s| workspace.slot_window(s) == Some(id))
-                })
-            {
-                self.core.dispatch_action(Action::FocusSlot(slot));
-                if let Some(target) = launch_slot.filter(|&t| t != slot) {
-                    self.core.move_focused_window_to_slot(target);
-                }
-            }
+            let event = BackendEvent::ApplicationMapped {
+                window: id,
+                launch_slot,
+            };
+            self.core
+                .handle_command(BackendEventTranslator::translate(event));
         }
 
         /// 没有可绘制区域的角色不能占有槽位、抓取或焦点。仅 null attach 重置
@@ -1662,12 +1658,19 @@ mod linux_nested {
                         }
                         return;
                     }
-                    // 点击另一个窗口时按正常点击顺序转移键盘焦点，布局同步会先撤销
-                    // 原有菜单抓取。命中跨槽的菜单本身则绝不向下穿透。
-                    let menu = self.popup_under(self.pointer_location).is_some();
+                    // 隐式抓取仍把后续按钮交给起点。拖过邻窗或分隔条时，
+                    // 不能让第二个按下切走键盘焦点或另起一次分隔条拖动。
+                    // 弹窗可以跨格，命中菜单本身也不能落到背后的格位。
+                    let keep_target = self.popup_under(self.pointer_location).is_some()
+                        || (event.state() == ButtonState::Pressed
+                            && !self.forwarded_buttons.is_empty()
+                            && self.seat.get_pointer().is_some_and(|pointer| {
+                                pointer.with_grab(|_, grab| grab.is::<ClickGrab<Self>>())
+                                    == Some(true)
+                            }));
                     let divider_owned = match event.state() {
                         ButtonState::Pressed => {
-                            !menu
+                            !keep_target
                                 && self.popup_owner().is_none()
                                 && self.begin_divider_drag(event.button_code())
                         }
@@ -1679,15 +1682,14 @@ mod linux_nested {
                         self.dragging_divider = false;
                         self.divider_drag_button = None;
                     }
-                    if event.state() == ButtonState::Pressed {
-                        if divider_owned || menu {
-                            // 弹窗可跨槽位，不能先把键盘焦点交给背后的窗口。
-                        } else if let Some(slot) = self.slot_at(self.pointer_location)
-                            && self.core.compositor.focus.slot != slot
-                        {
-                            self.core.dispatch_action(Action::FocusSlot(slot));
-                            self.sync_layout_and_configure();
-                        }
+                    if event.state() == ButtonState::Pressed
+                        && !divider_owned
+                        && !keep_target
+                        && let Some(slot) = self.slot_at(self.pointer_location)
+                        && self.core.compositor.focus.slot != slot
+                    {
+                        self.core.dispatch_action(Action::FocusSlot(slot));
+                        self.sync_layout_and_configure();
                     }
                     if divider_owned {
                         // 释放只结束本次抓取，不能吞掉最后一次移动后新按的修饰键。
@@ -2130,28 +2132,13 @@ mod linux_nested {
                 // 按 z_order 收集需要绘制的卡片纹理元素。
                 let mut draw_cards = Vec::new();
                 for (slot, active_win, raw_rect) in &placements {
-                    let target_rect = if self.config.animation.enabled {
-                        self.anim
-                            .sample_window_rect(*active_win, rect_to_anim(*raw_rect))
-                    } else {
-                        rect_to_anim(*raw_rect)
-                    };
-
-                    let cards = if self.config.animation.enabled {
-                        self.anim.sample_slot_cards(*slot, *active_win, target_rect)
-                    } else {
-                        vec![crate::core::card_animation::CardLayerTransform {
-                            window_id: *active_win,
-                            rect: target_rect,
-                            offset_x: 0.0,
-                            offset_y: 0.0,
-                            scale: 1.0,
-                            opacity: 1.0,
-                            z_order: 1,
-                        }]
-                    };
-
-                    for card in cards {
+                    let cards = self.anim.frame_cards(
+                        *slot,
+                        *active_win,
+                        rect_to_anim(*raw_rect),
+                        self.config.animation.enabled,
+                    );
+                    for card in cards.as_slice() {
                         if let Some(managed) = self.windows.get(&card.window_id) {
                             if let (Some(tex), Some(view)) =
                                 (managed.texture.clone(), managed.views.current)
@@ -3982,6 +3969,7 @@ mod linux_nested {
         mod first_image;
 
         mod alt_shortcuts;
+        mod card_flip;
         mod click_grab;
 
         #[cfg(feature = "smithay-session")]
@@ -5508,6 +5496,32 @@ mod linux_nested {
                     height: 700
                 }
             );
+
+            // 奇数宽分屏让两个窗口的尺寸不同，能抓到查错窗口、重复扣间距，
+            // 以及动画终点和客户端实际收到的 configure 不一致。
+            state.config.animation.enabled = true;
+            alt(&mut state, XKB_KEY_S);
+            state.resize_host((1001, 701).into());
+            for _ in 0..20 {
+                if !state.anim.is_animating() {
+                    break;
+                }
+                state.anim.tick(0.1);
+            }
+            assert!(!state.anim.is_animating());
+            let placements = state.current_placements();
+            assert_eq!(placements.len(), 2);
+            for (index, client) in [&mut first, &mut second].into_iter().enumerate() {
+                client.pump(&mut display, &mut state);
+                let (_, id, rect) = placements[index];
+                let expected = (500 + index as i32 - gap, 701 - gap);
+                assert_eq!(client.events.sizes.last(), Some(&expected));
+                assert_eq!((rect.width as i32, rect.height as i32), expected);
+                assert_eq!(
+                    state.anim.sample_window_rect(id, AnimRect::default()),
+                    rect_to_anim(rect)
+                );
+            }
         }
 
         #[test]
