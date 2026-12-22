@@ -339,3 +339,184 @@ fn bar_split_hides_third_editor_after_completed_pair_and_revokes_repress() {
 fn bar_split_preserves_late_grab_in_the_visible_second_editor() {
     bar_split_handoff(false);
 }
+
+// 受控协议回归。逐条核对目标应用额外绑定的 wl_keyboard 与原键盘，
+// 避免最后一份掩码正确时掩盖中间多发、少发或顺序错误。每例随夹具关闭连接。
+mod revoked_modifiers {
+    use super::*;
+
+    type Mask = (u32, u32, u32, u32);
+    const CLEAR: Mask = (0, 0, 0, 0);
+
+    #[derive(Debug, PartialEq)]
+    enum Notice {
+        Enter(u32, Vec<u8>),
+        Modifiers(u32, Mask),
+        Key(u32),
+        Leave,
+    }
+
+    #[derive(Clone, Default)]
+    struct Trace(Arc<Mutex<Vec<Notice>>>);
+
+    impl Trace {
+        fn take(&self) -> Vec<Notice> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+
+        fn assert_enter(&self, app: &Editor, mask: Mask) -> u32 {
+            let serial = app.app.events.enter_serial.unwrap();
+            assert_eq!(
+                self.take(),
+                [
+                    Notice::Enter(serial, vec![]),
+                    Notice::Modifiers(serial, mask)
+                ]
+            );
+            assert_eq!(app.app.events.keyboard_mods, [mask]);
+            assert!(app.app.events.key_edges.is_empty());
+            serial
+        }
+    }
+
+    impl Dispatch<wl_keyboard::WlKeyboard, Trace> for ClientEvents {
+        fn event(
+            _: &mut Self,
+            _: &wl_keyboard::WlKeyboard,
+            event: wl_keyboard::Event,
+            trace: &Trace,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            let notice = match event {
+                wl_keyboard::Event::Enter { serial, keys, .. } => Notice::Enter(serial, keys),
+                wl_keyboard::Event::Modifiers {
+                    serial,
+                    mods_depressed,
+                    mods_latched,
+                    mods_locked,
+                    group,
+                    ..
+                } => Notice::Modifiers(serial, (mods_depressed, mods_latched, mods_locked, group)),
+                wl_keyboard::Event::Key { key, .. } => Notice::Key(key),
+                wl_keyboard::Event::Leave { .. } => Notice::Leave,
+                _ => return,
+            };
+            trace.0.lock().unwrap().push(notice);
+        }
+    }
+
+    fn watch(x: &mut Exchange, next: &mut Editor) -> (Trace, wl_keyboard::WlKeyboard) {
+        x.pump(next);
+        assert!(next.app.events.enter_serial.is_none());
+        let trace = Trace::default();
+        let seat = next.app.events.seat.as_ref().unwrap();
+        let keyboard = seat.get_keyboard(&next.app.queue.handle(), trace.clone());
+        x.pump(next);
+        assert!(trace.take().is_empty());
+        next.app.events.keyboard_mods.clear();
+        (trace, keyboard)
+    }
+
+    fn release_text(held: u32) {
+        let mut x = late_panel();
+        x.state.config.animation.enabled = false;
+        alt(&mut x.state, XKB_KEY_G);
+        let mut next = x.editor();
+        let mut old = x.editor();
+        let (trace, _keyboard) = watch(&mut x, &mut next);
+        x.activate(&mut old);
+        x.state.handle_key_edge((X + 8).into(), Down, 70);
+        x.state.handle_key_edge((X + 8).into(), Up, 71);
+        x.state.handle_key_edge((held + 8).into(), Down, 72);
+        x.pump(&mut old);
+        assert!(x.state.ime.has_held_keys());
+        assert!(old.app.events.key_edges.is_empty());
+
+        x.state.handle_key_edge(XKB_KEY_ALT_L.into(), Down, 73);
+        x.state.handle_key_edge(XKB_KEY_1.into(), Down, 74);
+        x.state.handle_key_edge(XKB_KEY_1.into(), Up, 75);
+        x.state.handle_key_edge(XKB_KEY_ALT_L.into(), Up, 76);
+        x.pump(&mut next);
+        x.pump(&mut old);
+        assert!(old.app.events.enter_serial.is_none());
+        assert_eq!(old.app.events.key_edges, X_EDGES);
+        trace.assert_enter(&next, CLEAR);
+
+        // 负控。旧目标没有收到后缀 down，新目标也不能收到 up 或重复的零掩码。
+        x.state.handle_key_edge((held + 8).into(), Up, 77);
+        x.pump(&mut next);
+        x.pump(&mut old);
+        assert_eq!(trace.take(), Vec::<Notice>::new());
+        assert_eq!(next.app.events.keyboard_mods, [CLEAR]);
+        assert!(next.app.events.key_edges.is_empty());
+        assert_eq!(old.app.events.key_edges, X_EDGES);
+        // 确认新焦点仍能交付同码的新按放，不能靠丢掉后续输入达成隔离。
+        x.state.handle_key_edge((held + 8).into(), Down, 78);
+        x.state.handle_key_edge((held + 8).into(), Up, 79);
+        x.pump(&mut next);
+        assert_eq!(
+            next.app.events.key_edges,
+            [
+                (held, wl_keyboard::KeyState::Pressed),
+                (held, wl_keyboard::KeyState::Released)
+            ]
+        );
+        assert_eq!(next.app.events.keyboard_mods, [CLEAR]);
+    }
+
+    #[test]
+    fn held_h_release_does_not_repeat_the_enter_mask() {
+        release_text(H);
+    }
+
+    #[test]
+    fn repressed_x_release_does_not_repeat_the_enter_mask() {
+        release_text(X);
+    }
+
+    #[test]
+    fn grabbed_alt_release_clears_the_inherited_mask_exactly_once() {
+        let mut x = Exchange::new();
+        x.state.config.animation.enabled = false;
+        alt(&mut x.state, XKB_KEY_G);
+        let mut next = x.editor();
+        let mut old = x.editor();
+        let (trace, _keyboard) = watch(&mut x, &mut next);
+        x.activate(&mut old);
+        // 正控。此处需要经过 Seat 的真实 Alt 按下，不能让延迟的快捷键前缀
+        // 替代已交给旧抓取的修饰键。切焦前直接核对服务收到的按下和掩码。
+        assert!(!x.state.handle_compositor_shortcut(XKB_KEY_ALT_L, Down));
+        x.state.dispatch_key(XKB_KEY_ALT_L.into(), Down, 91);
+        x.pump(&mut old);
+        assert_eq!(x.panel_events().grab, [(91, 56, 1)]);
+        let alt_mask = *x.panel_events().grab_mods.last().unwrap();
+        assert_ne!(alt_mask.0, 0);
+        assert!(x.state.handle_compositor_shortcut(XKB_KEY_1, Down));
+        assert!(x.state.handle_compositor_shortcut(XKB_KEY_1, Up));
+        x.pump(&mut next);
+        x.pump(&mut old);
+        assert!(old.app.events.enter_serial.is_none());
+        assert_eq!(x.panel_events().deactivated, 1);
+        let enter = trace.assert_enter(&next, alt_mask);
+
+        assert!(!x.state.handle_compositor_shortcut(XKB_KEY_ALT_L, Up));
+        x.state.dispatch_key(XKB_KEY_ALT_L.into(), Up, 94);
+        x.pump(&mut next);
+        x.pump(&mut old);
+        let after = trace.take();
+        assert!(
+            matches!(after.as_slice(), [Notice::Modifiers(serial, CLEAR)] if *serial != enter),
+            "{after:?}"
+        );
+        assert_eq!(next.app.events.keyboard_mods, [alt_mask, CLEAR]);
+        assert!(next.app.events.key_edges.is_empty());
+        assert!(old.app.events.key_edges.is_empty());
+        assert_eq!(x.panel_events().grab, [(91, 56, 1)]);
+        x.state.dispatch_key((X + 8).into(), Down, 95);
+        x.state.dispatch_key((X + 8).into(), Up, 96);
+        x.pump(&mut next);
+        assert_eq!(next.app.events.key_edges, X_EDGES);
+        assert_eq!(next.app.events.keyboard_mods, [alt_mask, CLEAR]);
+    }
+}

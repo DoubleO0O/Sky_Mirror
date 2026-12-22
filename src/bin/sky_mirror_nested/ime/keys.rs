@@ -710,14 +710,16 @@ impl NestedCompositor {
         }
     }
 
-    /// 已被旧抓取消费的按下不应在新目标产生孤立释放。实际修饰状态仍须
-    /// 同步给当前目标，例如按 Alt 切槽后，新窗口从 enter 继承了 Alt 掩码。
+    /// 旧抓取已消费按下，释放只结清旧账。若这次释放未改变修饰状态，
+    /// 不能越过新抓取，把尚未回送的物理掩码提前交给当前焦点。
+    /// 真正的变化仍须同步，例如松开切槽前已按下、由新窗口继承的 Alt。
     pub(in super::super) fn finish_revoked_key(
         &mut self,
         code: Keycode,
         state: KeyState,
         serial: Serial,
         mods: &ModifiersState,
+        changed: bool,
     ) -> bool {
         if state != KeyState::Released
             || self.ime.keys.revoked.is_empty()
@@ -725,7 +727,8 @@ impl NestedCompositor {
         {
             return false;
         }
-        if let Some(keyboard) = self.seat.get_keyboard()
+        if changed
+            && let Some(keyboard) = self.seat.get_keyboard()
             && let Some(focus) = keyboard.current_focus()
         {
             use smithay::input::keyboard::KeyboardTarget;

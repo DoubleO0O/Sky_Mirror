@@ -1705,7 +1705,7 @@ mod linux_nested {
                     }
                 }
                 let serial = SERIAL_COUNTER.next_serial();
-                if self.finish_revoked_key(keycode, state, serial, &mods)
+                if self.finish_revoked_key(keycode, state, serial, &mods, changed)
                     || self.ime.route_key(keycode, state, time, serial, &mods)
                 {
                     return;

@@ -548,3 +548,92 @@ fn late_repeat_cannot_revive_a_key_balanced_by_the_super_ack() {
     assert_eq!(&app.app.events.key_edges[..4], &paired);
     assert_eq!(&app.app.events.key_edges[4..], &X_EDGES);
 }
+
+// 受控协议回归。旧代普通键松开时，Seat 的当前物理状态可与同一编辑器已收到的
+// 修饰状态不同。两条时间线各自重建抓取与虚拟设备，不要求另一用例先运行。
+fn revoked_text_during_shift(returned_down: bool) {
+    const H: u32 = 35;
+    const SHIFT: u32 = 42;
+    let (mut x, mut app, vk) = setup();
+    let enter = app.app.events.enter_serial.unwrap();
+    physical(&mut x, H, KeyState::Pressed, 100);
+    x.pump(&mut app);
+    assert_eq!(x.panel_events().grab, [(100, H, 1)]);
+    app.input.disable();
+    app.input.commit();
+    x.pump(&mut app);
+    assert_eq!(x.panel_events().deactivated, 1);
+    x.activate(&mut app);
+    assert_eq!(app.app.events.enter_serial, Some(enter));
+    assert!(app.app.events.key_edges.is_empty());
+    assert_eq!(x.panel_events().grab_mods.last(), Some(&(0, 0, 0, 0)));
+    // 同焦点撤权本身可能结清上一代的掩码。只观察重新启用后的交接。
+    app.app.events.keyboard_mods.clear();
+    app.app.events.keyboard_timeline.clear();
+    x.panel.events.ime_events.grab_mods.clear();
+    physical(&mut x, SHIFT, KeyState::Pressed, 101);
+    x.pump(&mut app);
+    let shifted = *x.panel_events().grab_mods.last().unwrap();
+    assert_ne!(shifted.0, 0);
+    assert!(app.app.events.keyboard_timeline.is_empty());
+
+    let up_at = if returned_down {
+        // 服务已收到完整按放，应用仅收到回送的按下。物理归零不能代替回送释放。
+        physical(&mut x, SHIFT, KeyState::Released, 102);
+        x.pump(&mut app);
+        assert_eq!(x.panel_events().grab_mods, [shifted, (0, 0, 0, 0)]);
+        vk.key(101, SHIFT, 1);
+        vk.modifiers(shifted.0, shifted.1, shifted.2, shifted.3);
+        x.pump(&mut app);
+        assert_eq!(app.app.events.key_edges, [(SHIFT, Pressed)]);
+        assert_eq!(app.app.events.keyboard_mods, [shifted]);
+        102
+    } else {
+        // 反向对照。物理仍按下，但抓取尚未回送，编辑器不应提前看到非零掩码。
+        104
+    };
+    let before = app.app.events.keyboard_timeline.clone();
+    physical(&mut x, H, KeyState::Released, 103);
+    x.pump(&mut app);
+    assert_eq!(app.app.events.enter_serial, Some(enter));
+    assert_eq!(app.app.events.keyboard_timeline, before);
+    if !returned_down {
+        assert_eq!(x.panel_events().grab_mods, [shifted]);
+        vk.key(101, SHIFT, 1);
+        vk.modifiers(shifted.0, shifted.1, shifted.2, shifted.3);
+        x.pump(&mut app);
+        assert_eq!(app.app.events.key_edges, [(SHIFT, Pressed)]);
+        assert_eq!(app.app.events.keyboard_mods, [shifted]);
+        physical(&mut x, SHIFT, KeyState::Released, up_at);
+        x.pump(&mut app);
+    }
+
+    // 旧代 H 的释放只结清旧债。新代 Shift 必须仍能按序完整回送，且各边沿仅一次。
+    assert_eq!(
+        x.panel_events().grab,
+        [(100, H, 1), (101, SHIFT, 1), (up_at, SHIFT, 0)]
+    );
+    assert_eq!(x.panel_events().grab_mods, [shifted, (0, 0, 0, 0)]);
+    vk.key(up_at, SHIFT, 0);
+    vk.modifiers(0, 0, 0, 0);
+    x.pump(&mut app);
+    assert_eq!(
+        app.app.events.key_edges,
+        [(SHIFT, Pressed), (SHIFT, Released)]
+    );
+    assert_eq!(app.app.events.keyboard_mods, [shifted, (0, 0, 0, 0)]);
+    assert_eq!(
+        app.app.events.keyboard_timeline,
+        [(1, 0), (1, 1), (2, 1), (2, 2)]
+    );
+}
+
+#[test]
+fn revoked_text_release_cannot_overtake_an_unreturned_shift_up() {
+    revoked_text_during_shift(true);
+}
+
+#[test]
+fn revoked_text_release_cannot_reveal_an_unreturned_shift_down() {
+    revoked_text_during_shift(false);
+}
