@@ -376,3 +376,6 @@ fn review_unfocused_client_and_cursor_update_do_not_cancel_a_chord() {
     other.pump(&mut x.display, &mut x.state);
     assert!(other.events.key_edges.is_empty());
 }
+
+#[cfg(feature = "smithay-session")]
+mod bar_handoff;
