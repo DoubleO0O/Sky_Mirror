@@ -1658,12 +1658,19 @@ mod linux_nested {
                         }
                         return;
                     }
-                    // 点击另一个窗口时按正常点击顺序转移键盘焦点，布局同步会先撤销
-                    // 原有菜单抓取。命中跨槽的菜单本身则绝不向下穿透。
-                    let menu = self.popup_under(self.pointer_location).is_some();
+                    // 隐式抓取仍把后续按钮交给起点。拖过邻窗或分隔条时，
+                    // 不能让第二个按下切走键盘焦点或另起一次分隔条拖动。
+                    // 弹窗可以跨格，命中菜单本身也不能落到背后的格位。
+                    let keep_target = self.popup_under(self.pointer_location).is_some()
+                        || (event.state() == ButtonState::Pressed
+                            && !self.forwarded_buttons.is_empty()
+                            && self.seat.get_pointer().is_some_and(|pointer| {
+                                pointer.with_grab(|_, grab| grab.is::<ClickGrab<Self>>())
+                                    == Some(true)
+                            }));
                     let divider_owned = match event.state() {
                         ButtonState::Pressed => {
-                            !menu
+                            !keep_target
                                 && self.popup_owner().is_none()
                                 && self.begin_divider_drag(event.button_code())
                         }
@@ -1675,15 +1682,14 @@ mod linux_nested {
                         self.dragging_divider = false;
                         self.divider_drag_button = None;
                     }
-                    if event.state() == ButtonState::Pressed {
-                        if divider_owned || menu {
-                            // 弹窗可跨槽位，不能先把键盘焦点交给背后的窗口。
-                        } else if let Some(slot) = self.slot_at(self.pointer_location)
-                            && self.core.compositor.focus.slot != slot
-                        {
-                            self.core.dispatch_action(Action::FocusSlot(slot));
-                            self.sync_layout_and_configure();
-                        }
+                    if event.state() == ButtonState::Pressed
+                        && !divider_owned
+                        && !keep_target
+                        && let Some(slot) = self.slot_at(self.pointer_location)
+                        && self.core.compositor.focus.slot != slot
+                    {
+                        self.core.dispatch_action(Action::FocusSlot(slot));
+                        self.sync_layout_and_configure();
                     }
                     if divider_owned {
                         // 释放只结束本次抓取，不能吞掉最后一次移动后新按的修饰键。
