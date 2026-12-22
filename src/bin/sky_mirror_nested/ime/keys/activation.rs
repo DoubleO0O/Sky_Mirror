@@ -7,13 +7,13 @@ use super::*;
 const RESPONSE_LIMIT: Duration = Duration::from_millis(250);
 const MAX_EDGES: usize = 64;
 
-/// 只有输入法已就绪时才允许尝试抓取。点击换格与原窗内回退的区别在于
+/// 只有输入法已就绪时才允许尝试抓取。主动换焦与原窗内回退的区别在于
 /// 新焦点不能通过 enter 继承尚未分发的按下。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Delivery {
     TryGrab,
     OriginalFocus,
-    BeforeSlotChange,
+    BeforeFocusChange,
 }
 
 struct Edge {
@@ -189,10 +189,10 @@ impl NestedCompositor {
         self.settle_activation(Delivery::OriginalFocus);
     }
 
-    /// 点击另一可见格时，先在原编辑器仍有权收键的时点结算完整按放。
-    pub(in crate::linux_nested) fn finish_keys_before_slot_click(&mut self) {
+    /// 用户主动换焦时，在原编辑器仍有权收键的时点结算完整按放。
+    pub(in crate::linux_nested) fn finish_keys_before_focus_change(&mut self) {
         if self.ime.has_held_keys() {
-            self.settle_activation(Delivery::BeforeSlotChange);
+            self.settle_activation(Delivery::BeforeFocusChange);
         }
     }
 
@@ -229,7 +229,7 @@ impl NestedCompositor {
         while let Some(e) = edges.next() {
             // 权限检查必须先看完整序列。若先摘走末尾的同键按下，再取消较早
             // 的一对，旧释放会抹掉尚欠的新释放。暂存内同码按放交替且至多 MAX_EDGES。
-            if delivery == Delivery::BeforeSlotChange
+            if delivery == Delivery::BeforeFocusChange
                 && e.state == KeyState::Pressed
                 && !edges.as_slice().iter().any(|later| later.code == e.code)
             {

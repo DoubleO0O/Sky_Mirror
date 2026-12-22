@@ -403,7 +403,7 @@ impl NestedCompositor {
                     LayoutMode::Split => Action::SetLayoutSplit,
                     LayoutMode::Fullscreen => Action::SetLayoutFullscreen,
                 });
-                self.sync_layout_and_configure();
+                self.sync_layout_for(LayoutChange::Navigation);
             }
             Some(Target::Bar(Control::Background) | Target::Backdrop) | None => {}
         }

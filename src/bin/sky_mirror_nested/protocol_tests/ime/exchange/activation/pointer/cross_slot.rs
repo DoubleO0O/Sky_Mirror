@@ -152,3 +152,190 @@ fn overlapping_pairs_reach_the_old_focus_in_wire_order() {
         &[(X, Pressed), (H, Pressed), (X, Released), (H, Released)],
     );
 }
+
+// 复用独立键盘观察资源。普通键与快捷键都从真实按键归属入口进入，禁止在
+// 测试中主动结算或绕过 Alt 前缀。每例的编辑器、抓取和观察资源随连接销毁。
+fn shortcut_handoff(trigger: u32, third_slot: bool, leaves: bool) {
+    let mut x = late_panel();
+    x.state.config.animation.enabled = false;
+    alt(&mut x.state, XKB_KEY_G);
+    let mut next = x.editor();
+    let _middle = third_slot.then(|| x.editor());
+    let mut old = x.editor();
+    if trigger == XKB_KEY_J {
+        // 沿用 motion::check_flip 的两卡准备，实际翻卡必须由下面的组合键执行。
+        assert!(x.state.core.move_focused_window_to_slot(0));
+        x.state.sync_layout_and_configure();
+    }
+    x.pump(&mut next);
+    let (from, _old_keyboard) = observe(&old);
+    let (to, _new_keyboard) = observe(&next);
+    x.pump(&mut old);
+    x.pump(&mut next);
+    from.0.lock().unwrap().clear();
+    assert!(to.0.lock().unwrap().is_empty());
+    x.activate(&mut old);
+    let held = trigger == XKB_KEY_J;
+    x.state.handle_key_edge((X + 8).into(), Down, 70);
+    x.state.handle_key_edge((X + 8).into(), Up, 71);
+    if held {
+        x.state.handle_key_edge((H + 8).into(), Down, 72);
+    }
+    x.pump(&mut old);
+    assert!(x.state.ime.has_held_keys());
+    assert!(old.app.events.key_edges.is_empty());
+
+    x.state.handle_key_edge(XKB_KEY_ALT_L.into(), Down, 73);
+    x.state.handle_key_edge(trigger.into(), Down, 74);
+    x.state.handle_key_edge(trigger.into(), Up, 75);
+    x.state.handle_key_edge(XKB_KEY_ALT_L.into(), Up, 76);
+    x.pump(&mut next);
+    x.pump(&mut old);
+    if trigger == XKB_KEY_S {
+        let ws = x.state.core.compositor.current_workspace().unwrap();
+        assert_eq!(ws.layout, LayoutMode::Split);
+    }
+    assert_eq!(old.app.events.enter_serial.is_none(), leaves);
+    assert_eq!(next.app.events.enter_serial.is_some(), leaves);
+
+    if !leaves {
+        // 第二格切分屏仍可见。同焦点的首次输入不能因快捷键提前回退为英文。
+        assert!(from.0.lock().unwrap().is_empty());
+        assert!(to.0.lock().unwrap().is_empty());
+        accept_keys(&mut x, &mut old);
+        assert_eq!(x.panel_events().grab, [(70, X, 1), (71, X, 0)]);
+        assert!(old.app.events.key_edges.is_empty());
+        return;
+    }
+
+    x.activate(&mut next);
+    accept_keys(&mut x, &mut next);
+    if held {
+        x.state.handle_key_edge((H + 8).into(), Up, 77);
+    }
+    x.pump(&mut next);
+    assert_eq!(*to.0.lock().unwrap(), [Edge::Enter(vec![])]);
+    assert!(next.app.events.key_edges.is_empty());
+    assert!(x.panel_events().grab.is_empty());
+    x.state.handle_key_edge((X + 8).into(), Down, 78);
+    x.state.handle_key_edge((X + 8).into(), Up, 79);
+    x.pump(&mut next);
+    assert_eq!(x.panel_events().grab, [(78, X, 1), (79, X, 0)]);
+    x.pump(&mut old);
+    assert_eq!(
+        *from.0.lock().unwrap(),
+        [
+            Edge::Key(X, wl_keyboard::KeyState::Pressed),
+            Edge::Key(X, wl_keyboard::KeyState::Released),
+            Edge::Leave
+        ]
+    );
+    assert_eq!(old.app.events.key_edges, X_EDGES);
+}
+
+#[test]
+fn shortcut_slot_preserves_completed_input_before_leave() {
+    shortcut_handoff(XKB_KEY_1, false, true);
+}
+
+#[test]
+fn shortcut_flip_preserves_pair_but_not_held_suffix() {
+    shortcut_handoff(XKB_KEY_J, false, true);
+}
+
+#[test]
+fn shortcut_split_preserves_pair_before_hiding_third_editor() {
+    shortcut_handoff(XKB_KEY_S, true, true);
+}
+
+#[test]
+fn shortcut_split_keeps_pending_grab_for_visible_second_editor() {
+    shortcut_handoff(XKB_KEY_S, false, false);
+}
+
+// 顶栏在按钮释放时执行布局操作。复用真实的鼠标分派、输入法和两个键盘观察器，
+// 避免直接调用布局函数掩盖进入不同同步分支的问题。所有连接随 Exchange 销毁。
+fn bar_split_handoff(hide_third: bool) {
+    let mut x = late_panel();
+    x.state.config.animation.enabled = false;
+    x.state.desktop = Some(desktop::Desktop::default());
+    alt(&mut x.state, XKB_KEY_G);
+    let mut next = x.editor();
+    let _middle = hide_third.then(|| x.editor());
+    let mut old = x.editor();
+    x.pump(&mut next);
+    let (from, _old_keyboard) = observe(&old);
+    let (to, _new_keyboard) = observe(&next);
+    x.pump(&mut old);
+    x.pump(&mut next);
+    from.0.lock().unwrap().clear();
+    assert!(to.0.lock().unwrap().is_empty());
+
+    // 默认 800×600 输出上的紧凑顶栏。先验证实际命中的是 Split。
+    x.state.move_pointer((508., 22.).into(), 69);
+    assert_eq!(
+        x.state.desktop_target(),
+        Some(desktop::Target::Bar(crate::direct::Control::Layout(
+            LayoutMode::Split
+        )))
+    );
+    x.activate(&mut old);
+    x.state.handle_key_edge((X + 8).into(), Down, 70);
+    x.state.handle_key_edge((X + 8).into(), Up, 71);
+    if hide_third {
+        // 同码再次按住，新焦点既不能从 enter 继承它，也不能收到孤立释放。
+        x.state.handle_key_edge((X + 8).into(), Down, 72);
+    }
+    x.state.bar_pointer_button(73, ButtonState::Pressed);
+    x.pump(&mut old);
+    assert!(x.state.ime.has_held_keys());
+    assert!(!x.state.is_split_layout());
+    assert!(from.0.lock().unwrap().is_empty());
+    x.state.bar_pointer_button(74, ButtonState::Released);
+    x.pump(&mut next);
+    x.pump(&mut old);
+    assert!(x.state.is_split_layout());
+    assert_eq!(old.app.events.enter_serial.is_none(), hide_third);
+    assert_eq!(next.app.events.enter_serial.is_some(), hide_third);
+
+    if !hide_third {
+        // 第二格仍有焦点，输入法晚到时必须交给抓取，不能提前向原窗回退。
+        assert!(from.0.lock().unwrap().is_empty());
+        assert!(to.0.lock().unwrap().is_empty());
+        accept_keys(&mut x, &mut old);
+        assert_eq!(x.panel_events().grab, [(70, X, 1), (71, X, 0)]);
+        assert!(old.app.events.key_edges.is_empty());
+        return;
+    }
+
+    x.activate(&mut next);
+    accept_keys(&mut x, &mut next);
+    x.state.handle_key_edge((X + 8).into(), Up, 75);
+    x.pump(&mut next);
+    assert_eq!(*to.0.lock().unwrap(), [Edge::Enter(vec![])]);
+    assert!(x.panel_events().grab.is_empty());
+    assert!(next.app.events.key_edges.is_empty());
+    x.state.handle_key_edge((X + 8).into(), Down, 76);
+    x.state.handle_key_edge((X + 8).into(), Up, 77);
+    x.pump(&mut next);
+    assert_eq!(x.panel_events().grab, [(76, X, 1), (77, X, 0)]);
+    assert_eq!(
+        *from.0.lock().unwrap(),
+        [
+            Edge::Key(X, wl_keyboard::KeyState::Pressed),
+            Edge::Key(X, wl_keyboard::KeyState::Released),
+            Edge::Leave
+        ]
+    );
+    assert_eq!(old.app.events.key_edges, X_EDGES);
+}
+
+#[test]
+fn bar_split_hides_third_editor_after_completed_pair_and_revokes_repress() {
+    bar_split_handoff(true);
+}
+
+#[test]
+fn bar_split_preserves_late_grab_in_the_visible_second_editor() {
+    bar_split_handoff(false);
+}

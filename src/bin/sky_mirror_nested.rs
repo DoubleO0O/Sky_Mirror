@@ -186,6 +186,14 @@ mod linux_nested {
     /// `Alt+Shift+Enter` 期望新窗口进入指定槽位的最长等待窗口期。
     const PENDING_SPAWN_TTL: Duration = Duration::from_secs(5);
 
+    /// 只有用户主动切格、改布局或翻卡时，才可能在换焦前结算原窗口的输入。
+    /// 常规同步还用于撤权、销毁和恢复，不能借机补发按键。
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LayoutChange {
+        Reconcile,
+        Navigation,
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct WindowConfigureDecision {
         size: Option<(i32, i32)>,
@@ -818,6 +826,11 @@ mod linux_nested {
 
         /// 根据最新布局向所有受管窗口同步尺寸与 `Activated` 状态，并更新动画目标矩形。
         fn sync_layout_and_configure(&mut self) {
+            self.sync_layout_for(LayoutChange::Reconcile);
+        }
+
+        /// 以 Core 校准后的可见窗口为准，避免对仍留在原窗口的快捷键提前结束输入法交接。
+        fn sync_layout_for(&mut self, change: LayoutChange) {
             let size = self.core.compositor.current_output_size();
             // 只在输出尺寸变化时强制通知所有窗口。隐藏窗口先取输出内容区，
             // 重新可见时再由 placement 给出槽位的精确尺寸。
@@ -839,6 +852,15 @@ mod linux_nested {
                 .compositor
                 .layout_with_visible_focus(area, previous);
             let focused_win = self.core.compositor.focus.window;
+            // 此时 Core 已选定新目标，Seat 还没有向原窗口发送 leave。
+            // 弹窗及其抓取仍走原有撤权路径，不能按父窗口身份为弹窗结算。
+            if change == LayoutChange::Navigation
+                && previous.is_some()
+                && previous != focused_win
+                && self.popup_owner().is_none()
+            {
+                self.finish_keys_before_focus_change();
+            }
             let mut placed_sizes: Vec<(WindowId, (i32, i32))> =
                 Vec::with_capacity(placements.len());
 
@@ -1038,7 +1060,7 @@ mod linux_nested {
                     );
                 }
             }
-            self.sync_layout_and_configure();
+            self.sync_layout_for(LayoutChange::Navigation);
         }
 
         /// 应用合法热重载后的配置，并同步翻页风格、Split 比例及布局重绘。
@@ -1436,7 +1458,7 @@ mod linux_nested {
                     } else {
                         self.core.dispatch_action(Action::FocusSlot(0));
                     }
-                    self.sync_layout_and_configure();
+                    self.sync_layout_for(LayoutChange::Navigation);
                     true
                 }
                 XKB_KEY_2 => {
@@ -1445,7 +1467,7 @@ mod linux_nested {
                     } else {
                         self.core.dispatch_action(Action::FocusSlot(1));
                     }
-                    self.sync_layout_and_configure();
+                    self.sync_layout_for(LayoutChange::Navigation);
                     true
                 }
                 XKB_KEY_3 => {
@@ -1454,7 +1476,7 @@ mod linux_nested {
                     } else {
                         self.core.dispatch_action(Action::FocusSlot(2));
                     }
-                    self.sync_layout_and_configure();
+                    self.sync_layout_for(LayoutChange::Navigation);
                     true
                 }
                 XKB_KEY_4 => {
@@ -1463,7 +1485,7 @@ mod linux_nested {
                     } else {
                         self.core.dispatch_action(Action::FocusSlot(3));
                     }
-                    self.sync_layout_and_configure();
+                    self.sync_layout_for(LayoutChange::Navigation);
                     true
                 }
                 XKB_KEY_SPACE | XKB_KEY_L => {
@@ -1471,25 +1493,25 @@ mod linux_nested {
                     if let Some(ws) = self.core.compositor.current_workspace() {
                         println!("[Sky Mirror] 布局已切换为: {:?}", ws.layout);
                     }
-                    self.sync_layout_and_configure();
+                    self.sync_layout_for(LayoutChange::Navigation);
                     true
                 }
                 XKB_KEY_F => {
                     self.core.dispatch_action(Action::SetLayoutFullscreen);
                     println!("[Sky Mirror] 布局已切换为: Fullscreen");
-                    self.sync_layout_and_configure();
+                    self.sync_layout_for(LayoutChange::Navigation);
                     true
                 }
                 XKB_KEY_S => {
                     self.core.dispatch_action(Action::SetLayoutSplit);
                     println!("[Sky Mirror] 布局已切换为: Split");
-                    self.sync_layout_and_configure();
+                    self.sync_layout_for(LayoutChange::Navigation);
                     true
                 }
                 XKB_KEY_G => {
                     self.core.dispatch_action(Action::SetLayoutGrid);
                     println!("[Sky Mirror] 布局已切换为: Grid");
-                    self.sync_layout_and_configure();
+                    self.sync_layout_for(LayoutChange::Navigation);
                     true
                 }
                 XKB_KEY_V => {
@@ -1746,7 +1768,7 @@ mod linux_nested {
                         {
                             // 只有明确点击另一可见格时，才在旧焦点仍有权收键时结算。
                             // 宿主失焦、席位暂停、菜单和销毁仍沿用原撤权路径。
-                            self.finish_keys_before_slot_click();
+                            self.finish_keys_before_focus_change();
                             self.core.dispatch_action(Action::FocusSlot(slot));
                             self.sync_layout_and_configure();
                         }
