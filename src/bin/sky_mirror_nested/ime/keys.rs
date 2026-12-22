@@ -26,6 +26,8 @@ mod activation;
 /// 分配，不能由虚拟键盘自行指定。它只在本代两份有限历史中用于相互核对。
 #[derive(Clone, Copy)]
 struct ModifierRelease {
+    // 只有返回路径确实交付了这次松键才置位。历史逐出或 IME 消费均不算交付。
+    returned: bool,
     serial: Serial,
     time: u32,
     key: u32,
@@ -49,12 +51,17 @@ struct CapturedKey {
     state: u32,
     serial: Serial,
     confirmed_by: Option<ObjectId>,
+    // 仅标记此前已交付按下的真实松键。早先的其他设备尚未释放时原位等候。
+    retiring: bool,
+    // 普通键松开无需扫描掩码历史。
+    changes_mask: bool,
 }
 
 /// 一步最多退休到一个回包。孤立释放也能解除其他确认的等待，必须和
 /// 没有任何回包可推进的状态区别开来。
 enum ReturnStep {
     Deliver(u32, u32, KeyState),
+    Retire(u32, u32, Option<SerializedMods>),
     Consumed,
 }
 
@@ -167,21 +174,108 @@ impl Routing {
         }
     }
 
-    /// 设备销毁或失去有效键图时撤销它还未交付的确认。保留真实抓取产生的记录。
-    fn revoke_confirmations(&mut self, owner: &ObjectId) {
-        for event in &mut self.pending {
+    /// 销毁或键图失效后，撤销尚未交付的回包。已交付按下仍需配平，不能
+    /// 用撤权当作新确认。保留真实松键的队列位置，只给尚未松开的键补发。
+    fn retire_device(&mut self, owner: &ObjectId) -> (Vec<u32>, bool) {
+        let mut held: HashSet<_> = self
+            .delivered
+            .iter()
+            .filter_map(|(&key, id)| (id == owner).then_some(key))
+            .collect();
+        let delivered = held.len();
+        self.pending.retain_mut(|event| {
             if event.confirmed_by.as_ref() == Some(owner) {
                 event.confirmed_by = None;
             }
-        }
+            if !held.contains(&event.key) {
+                return true;
+            }
+            // 首个松键前的连发不能在配平后复活。后续独立按放仍能正常回送。
+            if event.state != 0 {
+                return false;
+            }
+            held.remove(&event.key);
+            event.retiring = true;
+            true
+        });
         for change in &mut self.pending_modifiers {
             if change.confirmed_by.as_ref() == Some(owner) {
                 change.confirmed_by = None;
             }
         }
+        let queued = held.len() != delivered;
+        for key in &held {
+            self.delivered.remove(key);
+        }
+        (held.into_iter().collect(), queued)
     }
 
-    fn remember_edge(&mut self, time: u32, key: u32, state: u32, serial: Serial) -> bool {
+    /// 设备已显式回送松键，却可能在归还掩码前退出。只同步已越过的释放，
+    /// 不能取最新的 Seat 状态，否则会把后续尚未回送的按下提前到普通键之前。
+    fn take_released_modifiers(&mut self) -> Option<SerializedMods> {
+        let mut settled = None;
+        for (index, change) in self.pending_modifiers.iter().enumerate() {
+            if change.confirmed_by.is_some() {
+                break;
+            }
+            if change.release.is_some_and(|up| up.returned) {
+                settled = Some(index);
+            }
+        }
+        let at = settled?;
+        let mods = self.pending_modifiers[at].mods;
+        self.pending_modifiers.drain(..=at);
+        Some(mods)
+    }
+
+    /// 显式回送和同一设备后续按键补出的松键都属于已交付的真实释放。
+    /// 设备撤权时只补发这次释放对应的掩码，不因待回送历史缺项而推断已交付。
+    fn returned_release(&mut self, edge: CapturedKey) -> ReturnStep {
+        if edge.changes_mask
+            && let Some(up) = self
+                .pending_modifiers
+                .iter_mut()
+                .filter_map(|change| change.release.as_mut())
+                .find(|up| (up.serial, up.time, up.key) == (edge.serial, edge.time, edge.key))
+        {
+            up.returned = true;
+        }
+        ReturnStep::Deliver(edge.time, edge.key, KeyState::Released)
+    }
+
+    /// 只消费旧按下的首次真实松键，不能像显式按键回包一样消耗整个前缀。
+    /// 掩码与按下可以来自不同虚拟键盘，匹配依据是本次抓取的真实边沿。
+    fn take_retiring_release(&mut self, index: usize) -> Option<ReturnStep> {
+        let edge = self.pending.remove(index)?;
+        debug_assert_eq!(edge.state, 0);
+        if self.delivered.remove(&edge.key).is_none() {
+            return Some(ReturnStep::Consumed);
+        }
+        let at = self
+            .pending_modifiers
+            .iter()
+            .take_while(|m| m.confirmed_by.is_none())
+            .position(|m| {
+                m.release.is_some_and(|up| {
+                    (up.serial, up.time, up.key) == (edge.serial, edge.time, edge.key)
+                })
+            });
+        let mods = at.map(|i| {
+            let current = self.pending_modifiers[i].mods;
+            self.pending_modifiers.drain(..=i);
+            current
+        });
+        Some(ReturnStep::Retire(edge.time, edge.key, mods))
+    }
+
+    fn remember_edge(
+        &mut self,
+        time: u32,
+        key: u32,
+        state: u32,
+        serial: Serial,
+        changes_mask: bool,
+    ) -> bool {
         if self.pending.len() == RETURN_HISTORY_LIMIT {
             // 若按下已交付，逐出其首个真实释放会让应用一直认为该键仍被按住。
             // 仅在历史满时检查队首。每个键最多保护一次，重复敲击不能挤满历史。
@@ -204,6 +298,8 @@ impl Routing {
             state,
             serial,
             confirmed_by: None,
+            retiring: false,
+            changes_mask,
         });
         true
     }
@@ -248,7 +344,7 @@ impl Routing {
         let mut owed = false;
         for event in self.pending.iter().take(last + 1) {
             // 已获确认的更早回包必须先交付，不能被稍晚的掩码越过或吞掉。
-            if event.confirmed_by.is_some() {
+            if event.retiring || event.confirmed_by.is_some() {
                 return false;
             }
             if event.state == 0
@@ -307,7 +403,7 @@ impl Routing {
             .enumerate()
             .filter(|(_, e)| e.key == key)
         {
-            if (e.time, e.state) == (time, state) {
+            if !e.retiring && (e.time, e.state) == (time, state) {
                 if e.confirmed_by.as_ref() == Some(owner) {
                     return None;
                 }
@@ -334,7 +430,10 @@ impl Routing {
     /// 但仍继续检查后面的合法回送。另一设备尚未结清的释放保留在原位。
     fn take_return(&mut self) -> Option<ReturnStep> {
         use std::collections::hash_map::Entry;
-        let index = self.pending.iter().position(|e| e.confirmed_by.is_some())?;
+        let index = self
+            .pending
+            .iter()
+            .position(|e| e.retiring || e.confirmed_by.is_some())?;
         // 输入法可以省略显式释放。若一个较早的松键挡住了别的设备，
         // 原设备自己的后续真实回包也能确认该松键，但不能抢先交付后续键。
         if let Some((at, prior)) = self
@@ -351,21 +450,18 @@ impl Routing {
             {
                 return None;
             }
-            let edge = ReturnStep::Deliver(prior.time, prior.key, KeyState::Released);
             self.delivered.remove(&prior.key);
-            self.pending.drain(..=at);
+            let edge = self.pending.drain(..=at).next_back()?;
             // 每个边沿后都重新核对掩码，避免下个普通字符沿用旧的 Super。
-            return Some(edge);
+            return Some(self.returned_release(edge));
+        }
+        if self.pending[index].retiring {
+            return self.take_retiring_release(index);
         }
         self.pending.drain(..index);
-        let CapturedKey {
-            time,
-            key,
-            state,
-            confirmed_by,
-            ..
-        } = self.pending.pop_front()?;
-        let owner = confirmed_by?;
+        let mut edge = self.pending.pop_front()?;
+        let owner = edge.confirmed_by.take()?;
+        let (time, key, state) = (edge.time, edge.key, edge.state);
         Some(match (state, self.delivered.entry(key)) {
             (1, Entry::Vacant(slot)) => {
                 slot.insert(owner);
@@ -373,7 +469,7 @@ impl Routing {
             }
             (0, Entry::Occupied(slot)) if slot.get() == &owner => {
                 slot.remove();
-                ReturnStep::Deliver(time, key, KeyState::Released)
+                self.returned_release(edge)
             }
             _ => ReturnStep::Consumed,
         })
@@ -421,17 +517,25 @@ impl InputMethod {
             KeyState::Released => {}
         }
         grab.key(serial.into(), time, key, edge.into());
-        let retained =
-            self.keys
-                .remember_edge(time, key, u32::from(edge == KeyState::Pressed), serial);
         // 初始同步、旧代释放以及纯锁定状态变化都不是本次抓取的松键凭据。
-        let release = (retained
-            && edge == KeyState::Released
+        let changes_mask = edge == KeyState::Released
             && self
                 .keys
                 .modifiers
-                .is_some_and(|old| old.depressed & !mods.serialized.depressed != 0))
-        .then_some(ModifierRelease { serial, time, key });
+                .is_some_and(|old| old.depressed & !mods.serialized.depressed != 0);
+        let retained = self.keys.remember_edge(
+            time,
+            key,
+            u32::from(edge == KeyState::Pressed),
+            serial,
+            changes_mask,
+        );
+        let release = (retained && changes_mask).then_some(ModifierRelease {
+            serial,
+            time,
+            key,
+            returned: false,
+        });
         self.keys.send_modifiers(mods.serialized, serial, release);
         true
     }
@@ -445,22 +549,18 @@ impl NestedCompositor {
         self.balance_returned_keys(None);
     }
 
-    /// 抓取结束时清算全部按下。单独销毁某台虚拟键盘时仅清算其回送的键，
-    /// 并且只在它持有应用最后收到的修饰掩码时，才替它同步在途的修饰变化。
+    /// 抓取结束时清算全部按下。某台设备退出时只处理它的回送，已到达
+    /// 的真实释放沿用原顺序，不能越过其他设备待确认的按键。
     fn balance_returned_keys(&mut self, device: Option<&ObjectId>) {
         let keys = &mut self.ime.keys;
-        if let Some(id) = device {
-            keys.revoke_confirmations(id);
-        }
-        let pending: Vec<_> = keys
-            .delivered
-            .extract_if(|_, owner| device.is_none_or(|id| id == &*owner))
-            .map(|(key, _)| key)
-            .collect();
+        let (pending, queued) = match device {
+            Some(id) => keys.retire_device(id),
+            None => (keys.delivered.drain().map(|(key, _)| key).collect(), false),
+        };
         let owns_modifiers = device.is_none() || device == keys.modifier_owner.as_ref();
         if owns_modifiers {
             keys.modifier_owner = None;
-        } else if pending.is_empty() {
+        } else if pending.is_empty() && !queued {
             return;
         }
         let Some(client) = self.ime.focus.as_ref().and_then(Resource::client) else {
@@ -469,6 +569,12 @@ impl NestedCompositor {
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
+        let settled = (device.is_some() && owns_modifiers)
+            .then(|| self.ime.keys.take_released_modifiers())
+            .flatten();
+        if let Some(mods) = settled {
+            Self::send_returned_modifiers(&keyboard, &client, mods);
+        }
         let time = self.start_time.elapsed().as_millis() as u32;
         for key in pending {
             let serial: u32 = SERIAL_COUNTER.next_serial().into();
@@ -484,22 +590,17 @@ impl NestedCompositor {
         let keys = &mut self.ime.keys;
         // 若另一台设备已经交付新的掩码，旧 owner 不能继续代它同步。
         if owns_modifiers
+            && settled.is_none()
+            && !queued
             && keys.modifier_owner.is_none()
+            // 上一份掩码的发送者未必也是按下者。保留仍有主人的松键凭据。
+            && !keys.pending_modifiers.iter().filter_map(|m| m.release).any(|r| keys.delivered.contains_key(&r.key))
             && !keys.pending_modifiers.is_empty()
             && let Some(mods) = keys.modifiers
         {
             // 最新的真实状态已经交付，其他设备不能再回送更旧的掩码。
             keys.pending_modifiers.clear();
-            let serial = SERIAL_COUNTER.next_serial().into();
-            for target in keyboard.client_keyboards(&client) {
-                target.modifiers(
-                    serial,
-                    mods.depressed,
-                    mods.latched,
-                    mods.locked,
-                    mods.layout_effective,
-                );
-            }
+            Self::send_returned_modifiers(&keyboard, &client, mods);
         }
     }
 
@@ -514,8 +615,9 @@ impl NestedCompositor {
             if self.flush_one_modifier(keyboard, target) {
                 continue;
             }
-            let (time, key, edge) = match self.ime.keys.take_return() {
-                Some(ReturnStep::Deliver(time, key, edge)) => (time, key, edge),
+            let (time, key, edge, mods) = match self.ime.keys.take_return() {
+                Some(ReturnStep::Deliver(time, key, edge)) => (time, key, edge, None),
+                Some(ReturnStep::Retire(time, key, mods)) => (time, key, KeyState::Released, mods),
                 Some(ReturnStep::Consumed) => continue,
                 None => break,
             };
@@ -526,6 +628,9 @@ impl NestedCompositor {
             }
             for kbd in keyboard.client_keyboards(target) {
                 kbd.key(serial.into(), time, key, edge.into());
+            }
+            if let Some(mods) = mods {
+                Self::send_returned_modifiers(keyboard, target, mods);
             }
         }
     }
@@ -557,7 +662,11 @@ impl NestedCompositor {
             .pending
             .iter()
             .position(|e| e.serial == serial)
-            .is_some_and(|end| keys.pending.range(..=end).any(|e| e.confirmed_by.is_some()))
+            .is_some_and(|end| {
+                keys.pending
+                    .range(..=end)
+                    .any(|e| e.retiring || e.confirmed_by.is_some())
+            })
         {
             return false;
         }
@@ -579,6 +688,16 @@ impl NestedCompositor {
         let mods = keys.pending_modifiers[index].mods;
         keys.pending_modifiers.drain(..=index);
         keys.modifier_owner = Some(owner);
+        Self::send_returned_modifiers(keyboard, target, mods);
+        true
+    }
+
+    /// 修饰变化在相应边沿交付之后发送，和普通回包使用相同的客户端及序号来源。
+    fn send_returned_modifiers(
+        keyboard: &smithay::input::keyboard::KeyboardHandle<Self>,
+        target: &Client,
+        mods: SerializedMods,
+    ) {
         let serial = SERIAL_COUNTER.next_serial().into();
         for kbd in keyboard.client_keyboards(target) {
             kbd.modifiers(
@@ -589,7 +708,6 @@ impl NestedCompositor {
                 mods.layout_effective,
             );
         }
-        true
     }
 
     /// 已被旧抓取消费的按下不应在新目标产生孤立释放。实际修饰状态仍须
@@ -803,7 +921,7 @@ impl Dispatch<VirtualKeyboard, Device> for NestedCompositor {
         if let vk::Request::Keymap { format, fd, size } = request {
             let valid = format == KeymapFormat::XkbV1 as u32 && state.matches_seat_keymap(fd, size);
             if data.same_map.swap(valid, Ordering::Relaxed) && !valid {
-                state.ime.keys.revoke_confirmations(&resource.id());
+                state.balance_returned_keys(Some(&resource.id()));
                 state.retire_virtual_prefix(&client.id());
             }
             return;

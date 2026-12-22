@@ -1,5 +1,6 @@
 use super::*;
 mod interleaved;
+mod keymap_loss;
 use wl_keyboard::KeyState::{Pressed, Released};
 
 const SUPER: u32 = 125;
