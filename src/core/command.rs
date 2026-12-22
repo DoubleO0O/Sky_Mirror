@@ -49,6 +49,14 @@ pub enum CoreCommand {
     /// 仅分配应用角色的逻辑身份，不占用工作区或创建占位 surface。
     ReserveApplication,
 
+    /// 为存活且未入格的应用选择最终格位并请求焦点，不重新分配窗口 ID。
+    MapApplication {
+        /// 被映射的既有逻辑窗口。
+        window: WindowId,
+        /// 无指定或超界时按工作区默认顺序分配。
+        launch_slot: Option<u8>,
+    },
+
     /// 只更新仍存活的应用记录，过期通知不能恢复关闭的窗口。
     UpdateApplicationLabels {
         /// 应用角色对应的逻辑窗口。
@@ -211,6 +219,9 @@ pub enum CommandResult {
     /// 已分配的应用身份，ID 耗尽时返回 None。
     ApplicationReserved(Option<WindowId>),
 
+    /// 只有新入格的存活角色返回 true，重复、过期或无工作区时返回 false。
+    ApplicationMapped(bool),
+
     /// 仅在存活应用的显示文本确实改变时返回 true。
     ApplicationLabelsUpdated(bool),
 
@@ -353,6 +364,10 @@ impl CommandHandler {
             CoreCommand::ReserveApplication => {
                 CommandResult::ApplicationReserved(state.reserve_application())
             }
+            CoreCommand::MapApplication {
+                window,
+                launch_slot,
+            } => CommandResult::ApplicationMapped(state.map_application(window, launch_slot)),
             CoreCommand::UpdateApplicationLabels { window, labels } => {
                 CommandResult::ApplicationLabelsUpdated(
                     state.update_application_labels(window, labels),
@@ -465,6 +480,77 @@ mod tests {
     use crate::core::{
         action::Action, client::ClientKind, state::State, surface::SurfaceRole, window::WindowKind,
     };
+
+    #[test]
+    fn mapping_keeps_application_identity_and_ignores_stale_or_duplicate_requests() {
+        use crate::core::backend_event::{BackendEvent, BackendEventTranslator};
+
+        // 默认工作区的三个演示窗口不具备真实应用角色，先在空工作区按指定位置入格。
+        let mut state = State::new();
+        assert!(state.compositor.switch_workspace(1));
+        let reserve = |state: &mut State| {
+            let CommandResult::ApplicationReserved(Some(id)) =
+                state.handle_command(CoreCommand::ReserveApplication)
+            else {
+                panic!("预留角色失败")
+            };
+            id
+        };
+        let map = |state: &mut State, window, launch_slot| {
+            let event = BackendEvent::ApplicationMapped {
+                window,
+                launch_slot,
+            };
+            state.handle_command(BackendEventTranslator::translate(event))
+        };
+        let a = reserve(&mut state);
+        let b = reserve(&mut state);
+        for window in [a, b] {
+            assert_eq!(
+                map(&mut state, window, Some(3)),
+                CommandResult::ApplicationMapped(true)
+            );
+            assert_eq!(state.compositor.focus.slot, 3);
+            assert_eq!(state.compositor.focus.window, Some(window));
+        }
+        // A 被 B 遮挡，重复通知不能让它在其他格位或另一工作区再出现，也不能换焦。
+        let focus = state.compositor.focus;
+        assert_eq!(
+            map(&mut state, a, Some(0)),
+            CommandResult::ApplicationMapped(false)
+        );
+        assert_eq!(state.compositor.focus, focus);
+        assert!(state.compositor.switch_workspace(2));
+        for window in [a, b, 1, b + 1] {
+            assert_eq!(
+                map(&mut state, window, None),
+                CommandResult::ApplicationMapped(false)
+            );
+        }
+        assert!(state.compositor.focus.window.is_none());
+        // 取消映射保留角色。超界的首次请求同普通映射一样落到首个空格。
+        assert!(state.compositor.remove_window(a));
+        assert_eq!(
+            map(&mut state, a, Some(u8::MAX)),
+            CommandResult::ApplicationMapped(true)
+        );
+        assert_eq!(state.compositor.focus.slot, 0);
+        assert_eq!(state.compositor.focus.window, Some(a));
+        state.close_window(a);
+        assert_eq!(
+            map(&mut state, a, Some(2)),
+            CommandResult::ApplicationMapped(false)
+        );
+        assert!(state.compositor.focus.window.is_none());
+        // 最后登记的角色命中末项时，也必须检查存活状态，不能因快速查找恢复死窗口。
+        state.close_window(b);
+        let focus = state.compositor.focus;
+        assert_eq!(
+            map(&mut state, b, Some(1)),
+            CommandResult::ApplicationMapped(false)
+        );
+        assert_eq!(state.compositor.focus, focus);
+    }
 
     #[test]
     fn application_labels_are_bounded_and_only_update_live_application_roles() {

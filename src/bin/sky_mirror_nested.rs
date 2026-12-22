@@ -1256,22 +1256,12 @@ mod linux_nested {
             if let Some(desktop) = &mut self.desktop {
                 desktop.cancel_press();
             }
-            if !self.core.compositor.assign_window_to_current_workspace(id) {
-                return;
-            }
-            if let Some(slot) = self
-                .core
-                .compositor
-                .current_workspace()
-                .and_then(|workspace| {
-                    (0..workspace.slots.len() as u8).find(|&s| workspace.slot_window(s) == Some(id))
-                })
-            {
-                self.core.dispatch_action(Action::FocusSlot(slot));
-                if let Some(target) = launch_slot.filter(|&t| t != slot) {
-                    self.core.move_focused_window_to_slot(target);
-                }
-            }
+            let event = BackendEvent::ApplicationMapped {
+                window: id,
+                launch_slot,
+            };
+            self.core
+                .handle_command(BackendEventTranslator::translate(event));
         }
 
         /// 没有可绘制区域的角色不能占有槽位、抓取或焦点。仅 null attach 重置

@@ -41,6 +41,8 @@ WSLg 和 Arch 虚拟机的受控验证覆盖了多个独立终端、窗口高亮
 
 Nested 和独立会话的共用绘制循环按格位借用 `CardAnimationEngine::frame_cards` 的单层或双层结果。翻卡时每个窗口沿用自己的布局，未登记的退场卡跟随活动卡当前的插值矩形。停用动画时只画原始格位中的活动卡。`sample_slot_cards` 保留原有的 `Vec` 接口。可用 `cargo test --locked --features smithay-linux --bin sky_mirror_nested core::card_animation::tests` 检查层序与几何。逐格采样省去的临时分配不代表整帧无分配，也不能据此判断输入和显示延迟。
 
+通过 `Alt+Shift+Enter` 在当前格打开终端时，新窗口收到首张有效图像后直接进入目标格。即使四格都已占用，其他格之前翻到的卡片也应保持原位。等待首图时切到分屏，隐藏格不能抢走可见窗口的键盘焦点。取消映射后，同一角色重新映射按普通窗口分配，不重复使用首次启动的格号。可用 `cargo test --locked --features smithay-session --bin sky_mirror_nested -- targeted_launch_preserves_the_active_card_in_other_full_slots hidden_launch_keeps_visible_keys_and_consumes_the_target_only_once` 核对。两项测试使用真实协议连接和模拟图像接收，属于 controlled proof。
+
 翻卡期间若入场卡已不再是原格活动卡，或退场卡已离开原堆栈，布局同步会撤销这一对过渡。全屏下暂时隐藏的其他格仍保留有效动画。可用 `cargo test --locked --features smithay-session --bin sky_mirror_nested -- interrupted_flip_keeps_only_pairs_owned_by_the_current_stack replacing_a_flipping_stack_must_paint_its_new_active_window` 检查移卡、取消映射和销毁后的选层，以及另一张卡移入后的首帧颜色。前者模拟图像接收，后者读取软件 GLES 的离屏像素，均为 controlled proof，未验证物理显示时序。
 
 Nested 和独立会话都先区分桌面快捷键、应用组合键与单独点按。未交付的 Alt 前缀等到组合动作或松键时决定归属，不使用固定延时。桌面操作不能让编辑器只收到 Alt 按放，应用组合仍按顺序交付。焦点切换撤销旧前缀，宿主失焦或席位暂停时清理已按键。普通字符不进入前缀队列。

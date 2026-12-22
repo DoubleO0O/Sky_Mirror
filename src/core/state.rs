@@ -897,6 +897,38 @@ impl State {
             .try_create_with_metadata("", None, WindowKind::Application)
     }
 
+    /// 把已预留身份的应用放到最终格位，后续可见性与键盘焦点仍由布局同步核对。
+    /// 重复映射和已关闭角色必须在任何入栈、换焦之前拒绝。取消映射后可复用同一身份。
+    pub(super) fn map_application(&mut self, window: WindowId, launch_slot: Option<u8>) -> bool {
+        // 首图通常属于最后登记的角色，先核对末项，避免扫过此前关闭的窗口。
+        // 提交可以乱序，恢复后的 ID 也可能不连续，未命中时仍按完整 ID 查找。
+        let Some(record) = self
+            .registry
+            .records()
+            .last()
+            .filter(|record| record.id == window)
+            .or_else(|| self.registry.get(window))
+        else {
+            return false;
+        };
+        if !record.alive
+            || record.kind != WindowKind::Application
+            || self
+                .compositor
+                .workspaces
+                .iter()
+                .any(|workspace| workspace.contains_window(window))
+        {
+            return false;
+        }
+        let Some(workspace) = self.compositor.current_workspace_mut() else {
+            return false;
+        };
+        let slot = workspace.assign_window_at(window, launch_slot);
+        self.compositor.focus_slot(slot);
+        true
+    }
+
     /// 只认存活应用的逻辑编号。过期或重复的通知不会改变元数据和布局。
     pub(super) fn update_application_labels(
         &mut self,

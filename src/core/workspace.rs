@@ -101,6 +101,28 @@ pub struct Slot {
     pub content: SlotContent,
 }
 
+impl Slot {
+    /// 检查整个堆栈，避免再次映射已经在背面的窗口。
+    fn contains_window(&self, window: WindowId) -> bool {
+        match &self.content {
+            SlotContent::Empty => false,
+            SlotContent::Single(existing) => *existing == window,
+            SlotContent::Stack(stack) => stack.windows.contains(&window),
+        }
+    }
+
+    /// 新窗口入格与已有窗口移入共用同一套堆叠及激活规则。
+    fn push_window(&mut self, window: WindowId) {
+        match &mut self.content {
+            SlotContent::Empty => self.content = SlotContent::Single(window),
+            SlotContent::Single(existing) => {
+                self.content = SlotContent::Stack(Stack::new(*existing, window));
+            }
+            SlotContent::Stack(stack) => stack.push(window),
+        }
+    }
+}
+
 /// 同一 slot 内的 Z 轴窗口堆栈。
 ///
 /// `windows` 保留所有逻辑窗口，`active` 指向当前可见并可聚焦的窗口。
@@ -305,49 +327,41 @@ impl Workspace {
     /// 优先使用第一个 Empty slot；四个 slot 都被占用后，固定将新窗口加入
     /// slot 0 的 stack。该策略保持 slot 数量不变，并为 Z 轴堆叠提供确定性入口。
     pub fn assign_window(&mut self, window: WindowId) {
-        // 新窗口先寻找独立空位，避免在仍有可用 slot 时过早创建 stack。
-        for slot in &mut self.slots {
-            if matches!(slot.content, SlotContent::Empty) {
-                println!(
-                    "[Workspace] Assigned window {} to workspace {}, slot {}",
-                    window, self.id, slot.id
-                );
-                slot.content = SlotContent::Single(window);
-                // 已完成唯一一次分配，立即返回以避免继续进入 stack fallback。
-                return;
-            }
-        }
+        self.assign_window_at(window, None);
+    }
 
-        // 所有 slot 均已占用，固定使用 slot 0 承载额外窗口。
-        match &mut self.slots[0].content {
-            // 第一次溢出时，把原 Single 和新窗口转换为二元素 Stack。
-            SlotContent::Single(existing) => {
-                // 复制旧 ID 后再替换整个枚举值，避免丢失原窗口。
-                let existing = *existing;
-                self.slots[0].content = SlotContent::Stack(Stack::new(existing, window));
-                println!(
-                    "[Workspace] Added window {} to stack in workspace {}, slot 0",
-                    window, self.id
-                );
-            }
-            // slot 0 已经是 Stack 时直接追加，并由 push 将新窗口设为 active。
-            SlotContent::Stack(stack) => {
-                stack.push(window);
-                println!(
-                    "[Workspace] Added window {} to stack in workspace {}, slot 0",
-                    window, self.id
-                );
-            }
-            // 正常流程下四个 slot 已满，因此该分支是防御性 fallback。
-            // 即使状态被外部恢复为不一致，也仍可安全保存新窗口而不 panic。
-            SlotContent::Empty => {
-                self.slots[0].content = SlotContent::Single(window);
-                println!(
-                    "[Workspace] Assigned window {} to workspace {}, slot 0",
-                    window, self.id
-                );
-            }
+    /// 已指定格位的应用直接入格，否则按默认顺序分配。返回最终激活的格号。
+    ///
+    /// 不能先用第一格临时承接新窗口再移出，移走末卡会让该格原先选中的卡片丢失。
+    pub(super) fn assign_window_at(&mut self, window: WindowId, preferred: Option<u8>) -> u8 {
+        let index = preferred
+            .filter(|&id| id < 4)
+            .and_then(|id| self.slots.iter().position(|slot| slot.id == id))
+            .or_else(|| {
+                self.slots
+                    .iter()
+                    .position(|slot| matches!(slot.content, SlotContent::Empty))
+            })
+            .unwrap_or(0);
+        let slot = &mut self.slots[index];
+        if matches!(slot.content, SlotContent::Empty) {
+            println!(
+                "[Workspace] Assigned window {} to workspace {}, slot {}",
+                window, self.id, slot.id
+            );
+        } else {
+            println!(
+                "[Workspace] Added window {} to stack in workspace {}, slot {}",
+                window, self.id, slot.id
+            );
         }
+        slot.push_window(window);
+        slot.id
+    }
+
+    /// 角色重新映射前只读核对全部格位，不能因窗口被遮挡而重复入栈。
+    pub(super) fn contains_window(&self, window: WindowId) -> bool {
+        self.slots.iter().any(|slot| slot.contains_window(window))
     }
 
     /// 从 workspace 的全部固定 slot 或 stack 中删除指定窗口。
@@ -448,11 +462,7 @@ impl Workspace {
             .slots
             .iter()
             .find(|slot| slot.id == target_slot)
-            .is_some_and(|slot| match &slot.content {
-                SlotContent::Empty => false,
-                SlotContent::Single(existing) => *existing == window,
-                SlotContent::Stack(stack) => stack.windows.contains(&window),
-            });
+            .is_some_and(|slot| slot.contains_window(window));
         if target_contains_window || !self.remove_window_from_slot(window, from_slot) {
             return false;
         }
@@ -462,15 +472,7 @@ impl Workspace {
         let Some(target) = self.slots.iter_mut().find(|slot| slot.id == target_slot) else {
             return false;
         };
-        let content = std::mem::replace(&mut target.content, SlotContent::Empty);
-        target.content = match content {
-            SlotContent::Empty => SlotContent::Single(window),
-            SlotContent::Single(existing) => SlotContent::Stack(Stack::new(existing, window)),
-            SlotContent::Stack(mut stack) => {
-                stack.push(window);
-                SlotContent::Stack(stack)
-            }
-        };
+        target.push_window(window);
 
         println!(
             "[Workspace] Moved window {} in workspace {} from slot {} to slot {}",

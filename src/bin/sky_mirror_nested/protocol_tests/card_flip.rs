@@ -137,3 +137,180 @@ fn interrupted_flip_keeps_only_pairs_owned_by_the_current_stack() {
         // 每轮的窗口角色、匿名缓冲和私有连接随作用域释放。
     }
 }
+
+#[test]
+fn targeted_launch_preserves_the_active_card_in_other_full_slots() {
+    // 四格全满，第一格 [A, E] 刚从 E 翻回 A。每个窗口使用独立的真实协议连接。
+    let (mut display, mut state) = server();
+    state.config.animation.enabled = true;
+    alt(&mut state, XKB_KEY_G);
+    let mut clients: Vec<_> = (0..6)
+        .map(|_| {
+            let client = TestClient::connect(&mut display, &mut state);
+            client
+                .events
+                .seat
+                .as_ref()
+                .unwrap()
+                .get_keyboard(&client.queue.handle(), ());
+            client
+        })
+        .collect();
+    let mut roles = Vec::new();
+    let mut ids = Vec::new();
+    for client in &mut clients[..5] {
+        roles.push(client.open_window(&mut display, &mut state));
+        ids.push(state.core.compositor.focus.window.unwrap());
+    }
+    let (a, b, e) = (ids[0], ids[1], ids[4]);
+    alt(&mut state, XKB_KEY_J);
+    state.anim.tick(0.05);
+    alt(&mut state, XKB_KEY_2);
+    let check_first = |state: &NestedCompositor| {
+        let ws = state.core.compositor.current_workspace().unwrap();
+        assert_eq!(ws.slot_window(0), Some(a));
+        // 落盘用相同转换，非末卡的 active 也要保留。这里只查内存，不写会话文件。
+        let restored = workspace_from_session(&workspace_to_session(ws));
+        let SlotContent::Stack(first) = &restored.slots[0].content else {
+            panic!("第一格应保留两张卡")
+        };
+        assert_eq!(first.windows, [a, e]);
+        assert_eq!(first.active, 0);
+        let layers = state.anim.frame_cards(0, a, AnimRect::default(), true);
+        let cards: Vec<_> = layers
+            .as_slice()
+            .iter()
+            .map(|card| card.window_id)
+            .collect();
+        assert_eq!(cards, [e, a]);
+    };
+    check_first(&state);
+    assert_key_target(&mut display, &mut state, &mut clients, Some(1));
+
+    // 以测试进程 PID 模拟终端启动回执，不派生子进程。图像接受由夹具模拟。
+    apply_spawn_attempt(
+        &mut state.pending_spawn,
+        Some(1),
+        Some((std::process::id(), None)),
+        Instant::now(),
+    );
+    let f_role = clients[5].open_window(&mut display, &mut state);
+    assert!(state.pending_spawn.is_none());
+    let f = state.core.compositor.focus.window.unwrap();
+    let ws = state.core.compositor.current_workspace().unwrap();
+    assert_eq!(ws.slot_window(1), Some(f));
+    assert_eq!(ws.window_ids(), [a, e, b, f, ids[2], ids[3]]);
+    assert_key_target(&mut display, &mut state, &mut clients, Some(5));
+    // 旧实现把 F 先压到第一格再移走，此时 A 被未经请求的末卡 E 替换。
+    check_first(&state);
+
+    f_role.destroy();
+    clients[5].pump(&mut display, &mut state);
+    assert_key_target(&mut display, &mut state, &mut clients, Some(1));
+    check_first(&state);
+    // 其余角色与私有连接随作用域释放。
+}
+
+#[test]
+fn hidden_launch_keeps_visible_keys_and_consumes_the_target_only_once() {
+    use wayland_client::protocol::wl_keyboard::KeyState::{Pressed, Released};
+
+    fn check_x(
+        display: &mut Display<NestedCompositor>,
+        state: &mut NestedCompositor,
+        clients: &mut [TestClient],
+        target: usize,
+    ) {
+        // 复用焦点、激活与按下检查，并在每个连接上逐次核对完整按放，防止只漏出松键。
+        assert_key_target(display, state, clients, Some(target));
+        for (index, client) in clients.iter_mut().enumerate() {
+            let expected: &[_] = if index == target {
+                &[(45, Pressed), (45, Released)]
+            } else {
+                &[]
+            };
+            assert_eq!(client.events.key_edges, expected, "客户端 {index}");
+            client.events.key_edges.clear();
+        }
+    }
+
+    let (mut display, mut state) = server();
+    alt(&mut state, XKB_KEY_G);
+    let mut clients: Vec<_> = (0..5)
+        .map(|_| {
+            let client = TestClient::connect(&mut display, &mut state);
+            client
+                .events
+                .seat
+                .as_ref()
+                .unwrap()
+                .get_keyboard(&client.queue.handle(), ());
+            client
+        })
+        .collect();
+    let mut roles = Vec::new();
+    for client in &mut clients[..4] {
+        roles.push(client.open_window(&mut display, &mut state));
+    }
+    let visible = |state: &NestedCompositor| {
+        state
+            .current_placements()
+            .into_iter()
+            .map(|(_, id, _)| id)
+            .collect::<Vec<_>>()
+    };
+    let [a, b, c, d]: [WindowId; 4] = visible(&state).try_into().unwrap();
+
+    // 模拟第四格的启动回执。真实角色已创建，先不给图，让用户有机会切回第二格和分屏。
+    assert_eq!(state.core.compositor.focus.slot, 3);
+    apply_spawn_attempt(
+        &mut state.pending_spawn,
+        Some(3),
+        Some((std::process::id(), None)),
+        Instant::now(),
+    );
+    let (surface, xdg) = clients[4].xdg_surface();
+    let role = xdg.get_toplevel(&clients[4].queue.handle(), ());
+    surface.commit();
+    clients[4].pump(&mut display, &mut state);
+    assert!(state.pending_spawn.is_none());
+    alt(&mut state, XKB_KEY_2);
+    alt(&mut state, XKB_KEY_S);
+    check_x(&mut display, &mut state, &mut clients, 1);
+
+    // 首图接受由夹具模拟。第四格被隐藏，之前可见的 B 保持收键，F 不得收到任一边沿。
+    clients[4].attach_buffer(&surface);
+    clients[4].pump_accepted_image(&mut display, &mut state);
+    assert_eq!(visible(&state), [a, b]);
+    check_x(&mut display, &mut state, &mut clients, 1);
+    alt(&mut state, XKB_KEY_G);
+    let f = state
+        .core
+        .compositor
+        .current_workspace()
+        .unwrap()
+        .slot_window(3)
+        .unwrap();
+    assert_ne!(f, d);
+    assert_eq!(visible(&state), [a, b, c, f]);
+    check_x(&mut display, &mut state, &mut clients, 1);
+    alt(&mut state, XKB_KEY_4);
+    check_x(&mut display, &mut state, &mut clients, 4);
+
+    // 空附着后仍用同一角色重新握手。四格全满时应默认压入首格，不能再次使用启动格。
+    surface.attach(None, 0, 0);
+    surface.commit();
+    clients[4].pump(&mut display, &mut state);
+    assert_eq!(visible(&state), [a, b, c, d]);
+    surface.commit();
+    clients[4].pump(&mut display, &mut state);
+    clients[4].attach_buffer(&surface);
+    clients[4].pump_accepted_image(&mut display, &mut state);
+    assert_eq!(visible(&state), [f, b, c, d]);
+    check_x(&mut display, &mut state, &mut clients, 4);
+    role.destroy();
+    clients[4].pump(&mut display, &mut state);
+    assert_eq!(visible(&state), [a, b, c, d]);
+    check_x(&mut display, &mut state, &mut clients, 0);
+    // 其余角色、匿名缓冲和连接由本例作用域释放。
+}
