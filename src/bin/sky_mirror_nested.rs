@@ -1679,7 +1679,7 @@ mod linux_nested {
                     // 当前边沿不属于暂存序列，先按旧状态交付更早的文本。
                     // 空队列上的旧按键释放不终止下一次交接。
                     if self.ime.has_held_keys() {
-                        self.finish_activation(true);
+                        self.finish_activation();
                     }
                 }
                 let serial = SERIAL_COUNTER.next_serial();
@@ -1744,6 +1744,9 @@ mod linux_nested {
                         } else if let Some(slot) = self.slot_at(self.pointer_location)
                             && self.core.compositor.focus.slot != slot
                         {
+                            // 只有明确点击另一可见格时，才在旧焦点仍有权收键时结算。
+                            // 宿主失焦、席位暂停、菜单和销毁仍沿用原撤权路径。
+                            self.finish_keys_before_slot_click();
                             self.core.dispatch_action(Action::FocusSlot(slot));
                             self.sync_layout_and_configure();
                         }

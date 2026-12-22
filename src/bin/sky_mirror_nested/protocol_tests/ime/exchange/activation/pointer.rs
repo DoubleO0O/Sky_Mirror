@@ -251,3 +251,6 @@ fn switching_slots_before_pointer_delivery_cannot_transfer_a_held_key() {
     assert_eq!(x.panel_events().grab, [(86, 45, 1), (87, 45, 0)]);
     assert!(first.app.events.key_edges.is_empty());
 }
+
+#[cfg(feature = "smithay-session")]
+mod cross_slot;

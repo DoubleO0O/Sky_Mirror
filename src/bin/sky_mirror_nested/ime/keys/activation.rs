@@ -7,6 +7,15 @@ use super::*;
 const RESPONSE_LIMIT: Duration = Duration::from_millis(250);
 const MAX_EDGES: usize = 64;
 
+/// 只有输入法已就绪时才允许尝试抓取。点击换格与原窗内回退的区别在于
+/// 新焦点不能通过 enter 继承尚未分发的按下。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    TryGrab,
+    OriginalFocus,
+    BeforeSlotChange,
+}
+
 struct Edge {
     code: Keycode,
     state: KeyState,
@@ -145,7 +154,7 @@ impl NestedCompositor {
             .as_ref()
             .is_some_and(|wait| now >= wait.deadline)
         {
-            self.finish_activation(true);
+            self.finish_activation();
         }
     }
 
@@ -172,17 +181,29 @@ impl NestedCompositor {
             .is_some_and(|w| !w.needs_preedit)
             && self.ime.keys.active_grab().is_some()
         {
-            self.finish_activation(true);
+            self.finish_activation();
         }
     }
 
     pub(in crate::linux_nested) fn forward_unclaimed_keys(&mut self) {
-        self.finish_activation(false);
+        self.settle_activation(Delivery::OriginalFocus);
+    }
+
+    /// 点击另一可见格时，先在原编辑器仍有权收键的时点结算完整按放。
+    pub(in crate::linux_nested) fn finish_keys_before_slot_click(&mut self) {
+        if self.ime.has_held_keys() {
+            self.settle_activation(Delivery::BeforeSlotChange);
+        }
+    }
+
+    /// 输入法交接结束。优先尝试当前有效抓取，未被接收的键交给原焦点。
+    pub(in crate::linux_nested) fn finish_activation(&mut self) {
+        self.settle_activation(Delivery::TryGrab);
     }
 
     /// 只在原焦点结算一次。抓取丢失时仅回退未交付的按下，已由服务取走的
     /// 按下不能在应用产生孤立释放。按交付顺序分配 serial，保留实际输入时间。
-    pub(in crate::linux_nested) fn finish_activation(&mut self, allow_grab: bool) {
+    fn settle_activation(&mut self, delivery: Delivery) {
         if !self.ime.has_held_keys() {
             self.ime.keys.activation = None;
             return;
@@ -204,9 +225,21 @@ impl NestedCompositor {
         let Some(wait) = self.ime.keys.activation.take() else {
             return;
         };
-        for e in wait.edges {
+        let mut edges = wait.edges.into_iter();
+        while let Some(e) = edges.next() {
+            // 权限检查必须先看完整序列。若先摘走末尾的同键按下，再取消较早
+            // 的一对，旧释放会抹掉尚欠的新释放。暂存内同码按放交替且至多 MAX_EDGES。
+            if delivery == Delivery::BeforeSlotChange
+                && e.state == KeyState::Pressed
+                && !edges.as_slice().iter().any(|later| later.code == e.code)
+            {
+                self.ime.keys.revoked.insert(e.code.raw() - 8);
+                continue;
+            }
             let serial = SERIAL_COUNTER.next_serial();
-            if allow_grab && self.ime.route_key(e.code, e.state, e.time, serial, &e.mods) {
+            if delivery == Delivery::TryGrab
+                && self.ime.route_key(e.code, e.state, e.time, serial, &e.mods)
+            {
                 continue;
             }
             if e.state == KeyState::Released && self.ime.keys.pressed.remove(&(e.code.raw() - 8)) {

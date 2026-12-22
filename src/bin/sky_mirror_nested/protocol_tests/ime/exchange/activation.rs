@@ -3,6 +3,8 @@ use super::*;
 mod generation;
 mod initial;
 mod pointer;
+#[cfg(feature = "smithay-session")]
+mod slot_click_revoke;
 
 /// 与 IBus、Fcitx5 一样先绑定回送接口，等编辑器启用后才请求抓取。
 /// 此时尚无设备、键图或抓取，仅绑定管理器不得让服务收到任何按键。
