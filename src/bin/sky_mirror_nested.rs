@@ -41,9 +41,12 @@ mod linux_nested {
     mod cursor_shape;
     #[cfg(feature = "smithay-session")]
     mod desktop;
+    mod ime;
+    mod ime_launcher;
     mod popups;
     #[cfg(feature = "smithay-session")]
     mod session;
+    mod subsurfaces;
     mod view;
     use std::{
         collections::{HashMap, HashSet, VecDeque},
@@ -121,7 +124,8 @@ mod linux_nested {
         action::{Action, StackCycleDirection},
         backend_event::{BackendEvent, BackendEventTranslator},
         card_animation::{
-            AnimRect, CardAnimationEngine, CardFlipDirection, CardFlipStyle, compute_stack_dots,
+            AnimRect, CardAnimationEngine, CardFlipDirection, CardFlipStyle, CardLayerTransform,
+            compute_stack_dots,
         },
         command::CommandResult,
         config::{ConfigFileState, ConfigFileWatcher, RgbaColor, SkyMirrorConfig, ThemeConfig},
@@ -181,6 +185,14 @@ mod linux_nested {
     const MAX_RESTORED_NEXT_WINDOW_ID: WindowId = WindowId::MAX / 2;
     /// `Alt+Shift+Enter` 期望新窗口进入指定槽位的最长等待窗口期。
     const PENDING_SPAWN_TTL: Duration = Duration::from_secs(5);
+
+    /// 只有用户主动切格、改布局或翻卡时，才可能在换焦前结算原窗口的输入。
+    /// 常规同步还用于撤权、销毁和恢复，不能借机补发按键。
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LayoutChange {
+        Reconcile,
+        Navigation,
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct WindowConfigureDecision {
@@ -482,11 +494,21 @@ mod linux_nested {
     #[derive(Default)]
     struct NestedClientData {
         compositor_state: CompositorClientState,
+        /// 普通客户端始终为 None。断连回调只能撤权，不能授予权限。
+        input_method_closed: Option<Arc<std::sync::atomic::AtomicBool>>,
+        #[cfg(test)]
+        disconnected_reason: std::sync::OnceLock<DisconnectReason>,
     }
 
     impl ClientData for NestedClientData {
         fn initialized(&self, _client_id: WlClientId) {}
-        fn disconnected(&self, _client_id: WlClientId, _reason: DisconnectReason) {}
+        fn disconnected(&self, _client_id: WlClientId, _reason: DisconnectReason) {
+            #[cfg(test)]
+            let _ = self.disconnected_reason.set(_reason);
+            if let Some(closed) = &self.input_method_closed {
+                closed.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
 
     /// 单个已接入客户端窗口在合成器侧的运行时资源。
@@ -511,10 +533,14 @@ mod linux_nested {
     /// 一次或多次等待重新提交的帧回调。仅在显示后端确认成功后交付。
     /// 回调持有 Wayland 资源身份，晚来的 commit 不会改变已捕获的批次。
     #[derive(Default)]
-    struct FrameBatch(Vec<(Option<WindowId>, WlCallback)>);
+    struct FrameBatch(
+        Vec<(Option<WindowId>, WlCallback)>,
+        subsurfaces::ChildFrames,
+    );
 
     impl FrameBatch {
         fn presented(&mut self, time: Duration) {
+            self.1.presented(time);
             for (window, callback) in self.0.drain(..) {
                 if !callback.is_alive() {
                     continue;
@@ -538,6 +564,8 @@ mod linux_nested {
         seat_state: SeatState<Self>,
         data_device_state: DataDeviceState,
         popups: popups::Popups,
+        subsurfaces: subsurfaces::Subsurfaces,
+        ime: ime::InputMethod,
         _output_manager_state: OutputManagerState,
         seat: Seat<Self>,
         output: Output,
@@ -669,6 +697,8 @@ mod linux_nested {
                 seat_state,
                 data_device_state,
                 popups: popups::Popups::default(),
+                subsurfaces: subsurfaces::Subsurfaces::default(),
+                ime: ime::InputMethod::default(),
                 _output_manager_state: output_manager_state,
                 seat,
                 output,
@@ -796,6 +826,11 @@ mod linux_nested {
 
         /// 根据最新布局向所有受管窗口同步尺寸与 `Activated` 状态，并更新动画目标矩形。
         fn sync_layout_and_configure(&mut self) {
+            self.sync_layout_for(LayoutChange::Reconcile);
+        }
+
+        /// 以 Core 校准后的可见窗口为准，避免对仍留在原窗口的快捷键提前结束输入法交接。
+        fn sync_layout_for(&mut self, change: LayoutChange) {
             let size = self.core.compositor.current_output_size();
             // 只在输出尺寸变化时强制通知所有窗口。隐藏窗口先取输出内容区，
             // 重新可见时再由 placement 给出槽位的精确尺寸。
@@ -817,6 +852,15 @@ mod linux_nested {
                 .compositor
                 .layout_with_visible_focus(area, previous);
             let focused_win = self.core.compositor.focus.window;
+            // 此时 Core 已选定新目标，Seat 还没有向原窗口发送 leave。
+            // 弹窗及其抓取仍走原有撤权路径，不能按父窗口身份为弹窗结算。
+            if change == LayoutChange::Navigation
+                && previous.is_some()
+                && previous != focused_win
+                && self.popup_owner().is_none()
+            {
+                self.finish_keys_before_focus_change();
+            }
             let mut placed_sizes: Vec<(WindowId, (i32, i32))> =
                 Vec::with_capacity(placements.len());
 
@@ -876,6 +920,7 @@ mod linux_nested {
             }
             self.reconcile_popups();
             self.sync_keyboard_focus();
+            self.position_candidate();
             // 布局会在静止指针下移动或隐藏窗口，下一次点击不会自带 motion。
             self.sync_pointer_focus();
             self.needs_redraw = true;
@@ -905,6 +950,7 @@ mod linux_nested {
                 if keyboard.current_focus().is_none() {
                     self.alt.revoke();
                     set_data_device_focus(&self.display_handle, &self.seat, None);
+                    self.sync_text_focus(None);
                 }
             }
         }
@@ -1014,7 +1060,7 @@ mod linux_nested {
                     );
                 }
             }
-            self.sync_layout_and_configure();
+            self.sync_layout_for(LayoutChange::Navigation);
         }
 
         /// 应用合法热重载后的配置，并同步翻页风格、Split 比例及布局重绘。
@@ -1298,6 +1344,9 @@ mod linux_nested {
                 }
                 _ => {}
             }
+            if previous != current {
+                self.position_candidate();
+            }
         }
 
         /// 丢弃已经收到 destroy callback 的待导入 buffer。
@@ -1349,6 +1398,7 @@ mod linux_nested {
                     return true;
                 }
                 self.help_visible = !self.help_visible;
+                self.refresh_text_focus();
                 self.needs_redraw = true;
                 self.consumed_shortcuts.insert(keycode);
                 return true;
@@ -1408,7 +1458,7 @@ mod linux_nested {
                     } else {
                         self.core.dispatch_action(Action::FocusSlot(0));
                     }
-                    self.sync_layout_and_configure();
+                    self.sync_layout_for(LayoutChange::Navigation);
                     true
                 }
                 XKB_KEY_2 => {
@@ -1417,7 +1467,7 @@ mod linux_nested {
                     } else {
                         self.core.dispatch_action(Action::FocusSlot(1));
                     }
-                    self.sync_layout_and_configure();
+                    self.sync_layout_for(LayoutChange::Navigation);
                     true
                 }
                 XKB_KEY_3 => {
@@ -1426,7 +1476,7 @@ mod linux_nested {
                     } else {
                         self.core.dispatch_action(Action::FocusSlot(2));
                     }
-                    self.sync_layout_and_configure();
+                    self.sync_layout_for(LayoutChange::Navigation);
                     true
                 }
                 XKB_KEY_4 => {
@@ -1435,7 +1485,7 @@ mod linux_nested {
                     } else {
                         self.core.dispatch_action(Action::FocusSlot(3));
                     }
-                    self.sync_layout_and_configure();
+                    self.sync_layout_for(LayoutChange::Navigation);
                     true
                 }
                 XKB_KEY_SPACE | XKB_KEY_L => {
@@ -1443,25 +1493,25 @@ mod linux_nested {
                     if let Some(ws) = self.core.compositor.current_workspace() {
                         println!("[Sky Mirror] 布局已切换为: {:?}", ws.layout);
                     }
-                    self.sync_layout_and_configure();
+                    self.sync_layout_for(LayoutChange::Navigation);
                     true
                 }
                 XKB_KEY_F => {
                     self.core.dispatch_action(Action::SetLayoutFullscreen);
                     println!("[Sky Mirror] 布局已切换为: Fullscreen");
-                    self.sync_layout_and_configure();
+                    self.sync_layout_for(LayoutChange::Navigation);
                     true
                 }
                 XKB_KEY_S => {
                     self.core.dispatch_action(Action::SetLayoutSplit);
                     println!("[Sky Mirror] 布局已切换为: Split");
-                    self.sync_layout_and_configure();
+                    self.sync_layout_for(LayoutChange::Navigation);
                     true
                 }
                 XKB_KEY_G => {
                     self.core.dispatch_action(Action::SetLayoutGrid);
                     println!("[Sky Mirror] 布局已切换为: Grid");
-                    self.sync_layout_and_configure();
+                    self.sync_layout_for(LayoutChange::Navigation);
                     true
                 }
                 XKB_KEY_V => {
@@ -1590,11 +1640,17 @@ mod linux_nested {
         }
 
         /// 只接收未被面板或分隔条消费的按钮。释放必须与送入 seat 的按下配对。
-        fn forward_pointer_button(&mut self, event: ButtonEvent) {
+        fn forward_pointer_button(&mut self, mut event: ButtonEvent) {
             let Some(pointer) = self.seat.get_pointer() else {
                 return;
             };
             if event.state == ButtonState::Pressed {
+                // 同一表面的点击也可能切换编辑框。先给原键盘焦点结算未交付的键，
+                // 再分配实际按钮序号，避免补发键覆盖菜单抓取凭据。跨窗时已经撤权。
+                if self.ime.has_held_keys() {
+                    self.forward_unclaimed_keys();
+                    event.serial = SERIAL_COUNTER.next_serial();
+                }
                 self.forwarded_buttons.insert(event.button);
                 self.remember_press(event.serial, pointer.current_focus());
             } else if !self.forwarded_buttons.remove(&event.button) {
@@ -1618,7 +1674,7 @@ mod linux_nested {
             }
         }
 
-        /// 只向 Seat 交付已经确定属于客户端的边沿，沿用输入源的时间戳。
+        /// 快捷键先于输入法。普通键和修饰键都由实际的 Seat 维护按放状态。
         fn dispatch_key(
             &mut self,
             keycode: smithay::input::keyboard::Keycode,
@@ -1626,13 +1682,38 @@ mod linux_nested {
             time: u32,
         ) {
             if let Some(keyboard) = self.seat.get_keyboard() {
+                // Smithay 的分段接口只更新一次物理键态。仅显式交接时解析文本键，
+                // 不在 Seat 回调中重入键盘或重放 XKB 输入。
+                let ((mods, text), changed) =
+                    keyboard.input_intercept(self, keycode, state, |this, mods, sym| {
+                        (
+                            *mods,
+                            this.ime.awaiting_keyboard().then(|| sym.modified_sym()),
+                        )
+                    });
+                if let Some(sym) = text {
+                    if !changed
+                        && !keyboard.is_grabbed()
+                        && self.ime.hold_first_key(keycode, state, time, mods, sym)
+                    {
+                        return;
+                    }
+                    // 当前边沿不属于暂存序列，先按旧状态交付更早的文本。
+                    // 空队列上的旧按键释放不终止下一次交接。
+                    if self.ime.has_held_keys() {
+                        self.finish_activation();
+                    }
+                }
                 let serial = SERIAL_COUNTER.next_serial();
+                if self.finish_revoked_key(keycode, state, serial, &mods, changed)
+                    || self.ime.route_key(keycode, state, time, serial, &mods)
+                {
+                    return;
+                }
                 if state == KeyState::Pressed {
                     self.remember_press(serial, keyboard.current_focus());
                 }
-                keyboard.input::<(), _>(self, keycode, state, serial, time, |_, _, _| {
-                    FilterResult::Forward
-                });
+                keyboard.input_forward(self, keycode, state, serial, time, changed);
             }
         }
 
@@ -1685,6 +1766,9 @@ mod linux_nested {
                         } else if let Some(slot) = self.slot_at(self.pointer_location)
                             && self.core.compositor.focus.slot != slot
                         {
+                            // 只有明确点击另一可见格时，才在旧焦点仍有权收键时结算。
+                            // 宿主失焦、席位暂停、菜单和销毁仍沿用原撤权路径。
+                            self.finish_keys_before_focus_change();
                             self.core.dispatch_action(Action::FocusSlot(slot));
                             self.sync_layout_and_configure();
                         }
@@ -1921,6 +2005,7 @@ mod linux_nested {
         /// 封存。只有显示后端确认成功才能交付，不能在翻页完成时摘取新请求。
         fn collect_frame_callbacks(&mut self, batch: &mut FrameBatch) {
             self.collect_popup_frames(batch);
+            self.subsurfaces.collect(batch);
             for managed in self.windows.values_mut().filter(|window| window.mapped) {
                 let id = managed.window_id;
                 batch
@@ -2078,6 +2163,33 @@ mod linux_nested {
             batch.presented(self.start_time.elapsed());
         }
 
+        /// 布局过渡与翻卡可以同时发生。候选框和纹理必须从同一动画时钟取样。
+        fn sampled_cards(&self, slot: u8, active: WindowId, rect: Rect) -> Vec<CardLayerTransform> {
+            let target = rect_to_anim(rect);
+            if self.config.animation.enabled {
+                let current = self.anim.sample_window_rect(active, target);
+                return self.anim.sample_slot_cards(slot, active, current);
+            }
+            vec![CardLayerTransform {
+                window_id: active,
+                rect: target,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                scale: 1.0,
+                opacity: 1.0,
+                z_order: 1,
+            }]
+        }
+
+        /// 保留纹理原点的小数部分。目标尺寸取整后也用于客户区和光标换算。
+        fn card_geometry(card: &CardLayerTransform) -> (f32, f32, Size<i32, Logical>) {
+            let w = (card.rect.width * card.scale).max(1.0);
+            let h = (card.rect.height * card.scale).max(1.0);
+            let x = card.rect.x + (card.rect.width - w) * 0.5 + card.offset_x;
+            let y = card.rect.y + (card.rect.height - h) * 0.5 + card.offset_y;
+            (x, y, Size::from((w.round() as i32, h.round() as i32)))
+        }
+
         /// 软件离屏测试只读取绘制结果，提交与翻页由各自的显示后端负责。
         #[cfg(all(test, feature = "smithay-session"))]
         fn paint_scene(
@@ -2108,6 +2220,7 @@ mod linux_nested {
             let summaries = self.core.slot_stack_summaries();
 
             {
+                let mut sampled = self.refresh_candidate_frame(&placements);
                 let menus = self.popup_elements(renderer);
                 #[cfg(feature = "smithay-session")]
                 let status = self.status_bar(&placements, &summaries);
@@ -2128,45 +2241,19 @@ mod linux_nested {
 
                 poll_devices(self)?;
                 // 按 z_order 收集需要绘制的卡片纹理元素。
+                self.subsurfaces.begin();
                 let mut draw_cards = Vec::new();
                 for (slot, active_win, raw_rect) in &placements {
-                    let target_rect = if self.config.animation.enabled {
-                        self.anim
-                            .sample_window_rect(*active_win, rect_to_anim(*raw_rect))
-                    } else {
-                        rect_to_anim(*raw_rect)
+                    let cards = match sampled.take_if(|(sampled_slot, _)| sampled_slot == slot) {
+                        Some((_, cards)) => cards,
+                        None => self.sampled_cards(*slot, *active_win, *raw_rect),
                     };
-
-                    let cards = if self.config.animation.enabled {
-                        self.anim.sample_slot_cards(*slot, *active_win, target_rect)
-                    } else {
-                        vec![crate::core::card_animation::CardLayerTransform {
-                            window_id: *active_win,
-                            rect: target_rect,
-                            offset_x: 0.0,
-                            offset_y: 0.0,
-                            scale: 1.0,
-                            opacity: 1.0,
-                            z_order: 1,
-                        }]
-                    };
-
                     for card in cards {
                         if let Some(managed) = self.windows.get(&card.window_id) {
                             if let (Some(tex), Some(view)) =
                                 (managed.texture.clone(), managed.views.current)
                             {
-                                let scaled_w = (card.rect.width * card.scale).max(1.0);
-                                let scaled_h = (card.rect.height * card.scale).max(1.0);
-                                let draw_x = card.rect.x
-                                    + (card.rect.width - scaled_w) * 0.5
-                                    + card.offset_x;
-                                let draw_y = card.rect.y
-                                    + (card.rect.height - scaled_h) * 0.5
-                                    + card.offset_y;
-
-                                let dst =
-                                    Size::from((scaled_w.round() as i32, scaled_h.round() as i32));
+                                let (draw_x, draw_y, dst) = Self::card_geometry(&card);
                                 let elem = TextureRenderElement::from_static_texture(
                                     Id::new(),
                                     renderer.context_id(),
@@ -2180,14 +2267,21 @@ mod linux_nested {
                                     None,
                                     Kind::Unspecified,
                                 );
-                                draw_cards.push((card.z_order, elem));
+                                self.subsurfaces.append(
+                                    &mut draw_cards,
+                                    renderer,
+                                    managed.toplevel.wl_surface(),
+                                    view,
+                                    card.z_order,
+                                    elem,
+                                );
                             }
                         }
                     }
                 }
                 // Smithay 按从前到后的列表计算遮挡，再反序绘制可见元素。
                 draw_cards.sort_by(|a, b| b.0.cmp(&a.0));
-                let elements: Vec<TextureRenderElement<GlesTexture>> =
+                let elements: Vec<subsurfaces::CardElement> =
                     draw_cards.into_iter().map(|(_, e)| e).collect();
 
                 let bg = rgba_to_color32f(self.config.theme.background);
@@ -2264,6 +2358,7 @@ mod linux_nested {
                         &elements,
                         &[output_damage],
                     )?;
+                    self.subsurfaces.mark_visible(&elements, output_damage);
                 }
 
                 if nested && self.help_visible {
@@ -2427,9 +2522,12 @@ mod linux_nested {
         }
 
         fn commit(&mut self, surface: &WlSurface) {
+            self.ime.finish_choice();
             let sid = surface.id();
             let Some(&win_id) = self.surface_to_window.get(&sid) else {
-                self.commit_popup(surface);
+                if !self.commit_content_child(surface) && !self.commit_candidate(surface) {
+                    self.commit_popup(surface);
+                }
                 return;
             };
             let Some(managed) = self.windows.get_mut(&win_id) else {
@@ -2473,6 +2571,7 @@ mod linux_nested {
                 changed
             });
 
+            self.needs_redraw |= subsurfaces::commit_children(surface);
             let previous = managed.views.current;
             managed.update_view();
             if was_mapped && !managed.mapped {
@@ -2557,6 +2656,16 @@ mod linux_nested {
         }
 
         fn new_toplevel(&mut self, surface: ToplevelSurface) {
+            // 受信服务的 UI 只使用 input-popup。即使它误建普通窗口，也不能抢占
+            // 编辑器、消耗待启动应用的槽位或得到普通客户端的键盘焦点。
+            if surface
+                .wl_surface()
+                .client()
+                .is_some_and(|c| self.ime.trusted(&c))
+            {
+                surface.send_close();
+                return;
+            }
             let CommandResult::ApplicationReserved(Some(win_id)) = self.core.handle_command(
                 BackendEventTranslator::translate(BackendEvent::ApplicationCreated),
             ) else {
@@ -2681,6 +2790,7 @@ mod linux_nested {
         fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
             // 回调已持有键盘锁。只撤销旧目标未获交付的前缀，不能回查 Seat。
             self.alt.revoke();
+            self.sync_text_focus(focused);
             // 跟随实际键盘焦点，把 selection offer 交给该 surface 所属客户端。
             set_data_device_focus(
                 &self.display_handle,
@@ -3011,7 +3121,7 @@ mod linux_nested {
                     return Duration::ZERO;
                 }
             }
-            timeout
+            state.ime.limit_activation_wait(timeout)
         }
 
         /// 只有显示后端接受帧后才清除重绘请求。导入新图可能在 prepare 之后开始动画，
@@ -3029,6 +3139,8 @@ mod linux_nested {
             state: &mut NestedCompositor,
             can_render: bool,
         ) -> Result<bool, Box<dyn std::error::Error>> {
+            state.check_input_method();
+            state.needs_redraw |= state.subsurfaces.detached();
             state.prune_disconnected_windows();
             let now = Instant::now();
             if now.saturating_duration_since(self.last_config_poll) >= CONFIG_POLL_INTERVAL {
@@ -3148,6 +3260,8 @@ mod linux_nested {
         let (listening_socket, socket_name) = bind_wayland_socket()?;
         let mut state =
             NestedCompositor::new(display_handle, config, socket_name.clone(), initial_size)?;
+        // Nested 不继承独立登录的预设，避免在同一用户下启动第二个输入法。
+        state.start_input_method(None);
         let restored = state.load_session_from_path(&session_path);
 
         // 把 Winit 和客户端的可读事件交给同一个 poll，不再让新输入等下一次固定休眠。
@@ -3173,7 +3287,7 @@ mod linux_nested {
                 Generic::new(display, Interest::READ, PollMode::Level),
                 |_, display, state| {
                     // SAFETY: 仅分发协议请求，不移动、替换或释放已向 calloop 注册的 Display。
-                    unsafe { display.get_mut() }.dispatch_clients(state)?;
+                    state.dispatch_clients(unsafe { display.get_mut() })?;
                     Ok(PostAction::Continue)
                 },
             )
@@ -3209,9 +3323,11 @@ mod linux_nested {
         };
 
         // 先解除 poll 注册并停止接受连接，再落盘和回收启动中的子进程。
+        state.stop_input_method();
+        let flush = state.flush_client_events();
         drop(handle);
         drop(events);
-        state.finish_session(&session_path, outcome.and(restored))?;
+        state.finish_session(&session_path, outcome.and(flush).and(restored))?;
         println!("[Sky Mirror] 已优雅退出。");
         Ok(())
     }
@@ -3255,9 +3371,12 @@ mod linux_nested {
             shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
             #[cfg(feature = "smithay-session")]
             shape_registry: Option<(wl_registry::WlRegistry, u32)>,
+            ime_registry: ime::Registry,
+            ime_events: ime::Events,
             pressed: Vec<u32>,
             // 记录客户端实收顺序，不能由一次按下推断释放也已到达。
             key_edges: Vec<(u32, wl_keyboard::KeyState)>,
+            last_press_serial: Option<u32>,
             keyboard_mods: Vec<(u32, u32, u32, u32)>,
             // 合并序号可还原原始顺序，不能从两张独立列表推断按键与修饰键的先后。
             keyboard_timeline: Vec<(usize, usize)>,
@@ -3355,6 +3474,7 @@ mod linux_nested {
                     version,
                 } = event
                 {
+                    state.ime_registry.observe(registry, name, &interface);
                     match interface.as_str() {
                         // wl_surface 的 transform、scale、damage_buffer 分别从 v2、v3、v4 起可用。
                         "wl_compositor" => {
@@ -3522,6 +3642,7 @@ mod linux_nested {
                             .push((state.key_edges.len(), state.keyboard_mods.len()));
                     }
                     wl_keyboard::Event::Key {
+                        serial,
                         key,
                         state: wayland_client::WEnum::Value(edge),
                         ..
@@ -3531,6 +3652,7 @@ mod linux_nested {
                             .keyboard_timeline
                             .push((state.key_edges.len(), state.keyboard_mods.len()));
                         if edge == wl_keyboard::KeyState::Pressed {
+                            state.last_press_serial = Some(serial);
                             state.pressed.push(key);
                         }
                     }
@@ -3612,7 +3734,7 @@ mod linux_nested {
                 state: &mut NestedCompositor,
             ) {
                 self.conn.flush().unwrap();
-                display.dispatch_clients(state).unwrap();
+                state.dispatch_clients(display).unwrap();
                 // 逐客户端 flush 才能保留底层 socket 的写入错误。
                 display
                     .backend()
@@ -3980,9 +4102,13 @@ mod linux_nested {
 
         #[cfg(feature = "smithay-session")]
         mod first_image;
+        mod ime;
 
         mod alt_shortcuts;
         mod click_grab;
+
+        #[cfg(feature = "smithay-session")]
+        mod subsurfaces;
 
         #[cfg(feature = "smithay-session")]
         mod desktop_bar;
@@ -4379,7 +4505,7 @@ mod linux_nested {
                 .unwrap()
                 .shutdown(std::net::Shutdown::Both)
                 .unwrap();
-            display.dispatch_clients(&mut state).unwrap();
+            state.dispatch_clients(&mut display).unwrap();
             assert!(!batch.0[0].1.is_alive());
             batch.presented(state.start_time.elapsed());
             assert!(batch.0.is_empty());
@@ -4949,7 +5075,7 @@ mod linux_nested {
                         let mut cmd = [0];
                         (&**fd).read_exact(&mut cmd)?;
                         assert_eq!(cmd, [b'x']);
-                        display.dispatch_clients(state)?;
+                        state.dispatch_clients(&mut display)?;
                         send_test_x(state);
                         Ok(PostAction::Remove)
                     },

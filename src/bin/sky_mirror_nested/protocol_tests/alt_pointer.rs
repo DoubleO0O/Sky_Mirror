@@ -664,3 +664,33 @@ fn a_still_held_desktop_alt_can_modify_x_after_a_separate_shift_tap() {
     assert_eq!(events.keyboard_mods[n - 1].0, 8);
     assert_eq!(events.keyboard_mods.last().unwrap().0, 0);
 }
+
+// 只给同一协议测试树复用这里已有的 Mouse、Sample 和真实 wl_pointer 回调。
+#[cfg(feature = "smithay-session")]
+impl TestClient {
+    pub(in crate::linux_nested::protocol_tests) fn bar_pointer_count(
+        &self,
+    ) -> Box<dyn Fn() -> usize> {
+        let trace = Trace::default();
+        let qh = self.queue.handle();
+        self.events
+            .seat
+            .as_ref()
+            .unwrap()
+            .get_pointer(&qh, trace.clone());
+        Box::new(move || trace.0.lock().unwrap().len())
+    }
+}
+
+#[cfg(feature = "smithay-session")]
+impl NestedCompositor {
+    pub(in crate::linux_nested::protocol_tests) fn bar_pointer_button(
+        &mut self,
+        time: u32,
+        edge: ButtonState,
+    ) {
+        self.handle_input::<Mouse>(SmithayInputEvent::PointerButton {
+            event: Sample(time, edge),
+        });
+    }
+}

@@ -271,6 +271,7 @@ impl NestedCompositor {
         if let Some(desktop) = &mut self.desktop {
             desktop.cancel_press();
             self.help_visible = visible;
+            self.refresh_text_focus();
             // 面板切换截断之前的点击授权，不能在收起后凭旧序号弹出菜单。
             self.forget_popup_press();
             self.needs_redraw = true;
@@ -402,7 +403,7 @@ impl NestedCompositor {
                     LayoutMode::Split => Action::SetLayoutSplit,
                     LayoutMode::Fullscreen => Action::SetLayoutFullscreen,
                 });
-                self.sync_layout_and_configure();
+                self.sync_layout_for(LayoutChange::Navigation);
             }
             Some(Target::Bar(Control::Background) | Target::Backdrop) | None => {}
         }

@@ -332,10 +332,12 @@ impl NestedCompositor {
         if self.desktop.is_some() && self.help_visible {
             return Vec::new();
         }
+        // 候选框在前景，命中后不点穿到另一槽。复用原有绘制与回调批次，
+        // 不进入 PopupManager 的 XDG 父子树或抓取链。
+        let mut visible: Vec<_> = self.candidate_surface().into_iter().collect();
         if self.xdg_shell_state.popup_surfaces().is_empty() {
-            return Vec::new();
+            return visible;
         }
-        let mut visible = Vec::new();
         let mut placements = self.current_placements();
         placements.sort_by_key(|(_, id, _)| Some(*id) != self.core.compositor.focus.window);
         for (_, id, rect) in placements {
