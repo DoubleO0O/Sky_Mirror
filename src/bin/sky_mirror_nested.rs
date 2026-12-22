@@ -1714,7 +1714,11 @@ mod linux_nested {
                 SmithayInputEvent::PointerButton { event } => {
                     #[cfg(feature = "smithay-session")]
                     if self.launcher_button(event.button_code(), event.state()) {
-                        self.consume_alt();
+                        // 按下时决定桌面使用的前缀，释放只结束抓取。
+                        // 再次消费会吞掉点击期间后来按下的 Shift。
+                        if event.state() == ButtonState::Pressed {
+                            self.consume_alt();
+                        }
                         return;
                     }
                     // 点击另一个窗口时按正常点击顺序转移键盘焦点，布局同步会先撤销

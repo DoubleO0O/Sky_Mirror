@@ -18,13 +18,19 @@ pub(super) fn is_modifier(code: u32) -> bool {
     )
 }
 
+/// 桌面动作可分别用到左右 Alt，中间按下的 Shift 未必参与。按键逐个
+/// 记录是否取消单独点按，仍按物理顺序保留后续应用组合所需的全部修饰键。
+struct PendingModifier {
+    code: Keycode,
+    time: u32,
+    consumed: bool,
+}
+
 /// 物理按下由 ModifierState 持有，已交付状态由 Seat 持有。这里只保存
 /// 尚未交付的前缀，以及失焦后即使迟到也不能再投给新目标的释放责任。
 #[derive(Default)]
 pub(super) struct ShortcutPrefix {
-    held: Vec<(Keycode, u32)>,
-    // 桌面动作只消费发生时已经按住的前缀。后来新按的 Shift 等仍属待判定键。
-    used_len: usize,
+    held: Vec<PendingModifier>,
     retired: HashSet<u32>,
 }
 
@@ -32,8 +38,7 @@ impl ShortcutPrefix {
     /// 失焦回调可在键盘锁内运行，只移动本地记录，不调用 Seat。
     pub(super) fn revoke(&mut self) {
         self.retired
-            .extend(self.held.drain(..).map(|(key, _)| key.raw()));
-        self.used_len = 0;
+            .extend(self.held.drain(..).map(|key| key.code.raw()));
     }
 
     pub(super) fn retire(&mut self, consumed: &HashSet<u32>) {
@@ -44,7 +49,9 @@ impl ShortcutPrefix {
 impl NestedCompositor {
     /// 按住同一 Alt 可以继续组成应用快捷键，因此这里只取消单独点按。
     pub(super) fn consume_alt(&mut self) {
-        self.alt.used_len = self.alt.held.len();
+        for key in &mut self.alt.held {
+            key.consumed = true;
+        }
     }
 
     /// 指针与键盘的焦点可以分开。空白格和别的客户接收的滚动不能让
@@ -67,14 +74,26 @@ impl NestedCompositor {
 
     /// 按原顺序交付再处理应用的键、按钮或滚动。普通文本从不入队。
     pub(super) fn forward_alt(&mut self) {
+        self.forward_modifiers(None);
+    }
+
+    /// 只有实际应用组合才恢复仍按住的桌面修饰键。单独松开一个未消费的
+    /// 修饰键时，保留桌面已用的键，且它们未来生效的时间不得早于本次松键。
+    fn forward_modifiers(&mut self, tap_time: Option<u32>) {
         if self.alt.held.is_empty() {
             return;
         }
         let mut held = std::mem::take(&mut self.alt.held);
-        self.alt.used_len = 0;
-        for (code, time) in held.drain(..) {
-            self.dispatch_key(code, KeyState::Pressed, time);
-        }
+        held.retain_mut(|key| {
+            if let Some(time) = tap_time
+                && key.consumed
+            {
+                key.time = time;
+                return true;
+            }
+            self.dispatch_key(key.code, KeyState::Pressed, key.time);
+            false
+        });
         self.alt.held = held;
     }
 
@@ -125,25 +144,35 @@ impl NestedCompositor {
                 || (self.modifiers.alt() && !self.alt.held.is_empty() && is_modifier(raw)))
                 && self.forwarded_buttons.is_empty()
             {
-                if !self.alt.held.iter().any(|(key, _)| *key == code) {
-                    self.alt.held.push((code, time));
+                if !self.alt.held.iter().any(|key| key.code == code) {
+                    // 顶栏或帮助面板仍持有按钮时，新按的 Alt 不应单独唤起底窗菜单。
+                    // 入队时就标记，避免先松 Shift 把它提前交付。真实应用组合仍会补发。
+                    #[cfg(feature = "smithay-session")]
+                    let consumed = alt_down.is_some()
+                        && self.desktop.as_ref().is_some_and(|d| !d.pointer_idle());
+                    #[cfg(not(feature = "smithay-session"))]
+                    let consumed = false;
+                    self.alt.held.push(PendingModifier {
+                        code,
+                        time,
+                        consumed,
+                    });
                 }
                 return;
             }
             self.forward_alt();
         } else if !self.alt.held.is_empty() {
-            if let Some(i) = self.alt.held.iter().position(|(key, _)| *key == code) {
-                if i < self.alt.used_len {
+            if let Some(i) = self.alt.held.iter().position(|key| key.code == code) {
+                if self.alt.held[i].consumed {
                     self.alt.held.remove(i);
-                    self.alt.used_len -= 1;
                     return;
                 }
-                self.forward_alt();
+                self.forward_modifiers(Some(time));
             } else {
                 // 更早按下的应用键现在松开，立即送出它的释放。尚未确定归属的
                 // 修饰键若随后归应用，逻辑生效时间不早于这条已交付的边沿。
-                for (_, effective) in &mut self.alt.held {
-                    *effective = time;
+                for key in &mut self.alt.held {
+                    key.time = time;
                 }
             }
         }

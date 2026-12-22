@@ -515,3 +515,152 @@ fn desktop_help_axis_stop_alone_does_not_consume_a_new_alt_tap() {
         [(56, Pressed), (56, Released)]
     );
 }
+
+/// 每个场景使用独立的真实协议客户端和 Seat。按钮来自测试设备，随场景释放。
+/// 选择没有启动动作的顶栏背景或帮助遮罩，不依赖应用进程和渲染时序。
+#[cfg(feature = "smithay-session")]
+fn press_desktop_background(help: bool, alt_first: bool) -> (Scene, Trace) {
+    let mut scene = Scene::new(1);
+    scene.state.desktop = Some(desktop::Desktop::default());
+    scene.state.sync_layout_and_configure();
+    scene.state.set_direct_help(help);
+    let trace = scene.mouse(0, (10., if help { 100. } else { 10. }));
+    let expected = if help {
+        desktop::Target::Backdrop
+    } else {
+        desktop::Target::Bar(crate::direct::Control::Background)
+    };
+    assert_eq!(scene.state.desktop_target(), Some(expected));
+    if alt_first {
+        scene.send(&[(XKB_KEY_ALT_L, Down)]);
+    }
+    scene.button(ButtonState::Pressed);
+    assert!(!scene.state.desktop.as_ref().unwrap().pointer_idle());
+    (scene, trace)
+}
+
+#[cfg(feature = "smithay-session")]
+#[test]
+fn desktop_click_keeps_a_later_shift_without_replaying_either_alt() {
+    const LEFT: u32 = XKB_KEY_ALT_L;
+    const RIGHT: u32 = XKB_KEY_ALT_R;
+    const SHIFT: u32 = XKB_KEY_SHIFT_L;
+    // 左 Alt 用于桌面点击，Shift 在按钮按下后加入。若又按右 Alt，
+    // 两个已消费的按键不再连续。把按钮释放插入每种松键次序的所有间隙。
+    for releases in [
+        &[LEFT, SHIFT][..],
+        &[SHIFT, LEFT],
+        &[SHIFT, RIGHT, LEFT],
+        &[SHIFT, LEFT, RIGHT],
+        &[LEFT, SHIFT, RIGHT],
+        &[LEFT, RIGHT, SHIFT],
+        &[RIGHT, LEFT, SHIFT],
+        &[RIGHT, SHIFT, LEFT],
+    ] {
+        for help in [false, true] {
+            for split in 0..=releases.len() {
+                let (mut scene, trace) = press_desktop_background(help, true);
+                scene.send(&[(SHIFT, Down)]);
+                if releases.contains(&RIGHT) {
+                    scene.send(&[(RIGHT, Down)]);
+                }
+                let (before, after) = releases.split_at(split);
+                for &code in before {
+                    scene.send(&[(code, Up)]);
+                }
+                scene.button(ButtonState::Released);
+                for &code in after {
+                    scene.send(&[(code, Up)]);
+                }
+                scene.send(&[(X, Down), (X, Up)]);
+
+                // 桌面持有完整点击，客户端只收 Shift 和无修饰的 x，Seat 没有残留。
+                assert!(!scene.state.help_visible);
+                assert!(scene.state.desktop.as_ref().unwrap().pointer_idle());
+                assert!(trace.0.lock().unwrap().is_empty());
+                let events = &scene.clients[0].events;
+                assert_eq!(
+                    events.key_edges,
+                    [(42, Pressed), (42, Released), (45, Pressed), (45, Released)],
+                    "帮助遮罩={help}，按钮松开前={before:?}，之后={after:?}"
+                );
+                assert_eq!(events.keyboard_mods.last().unwrap().0, 0);
+                assert!(
+                    scene
+                        .state
+                        .seat
+                        .get_keyboard()
+                        .unwrap()
+                        .pressed_keys()
+                        .is_empty()
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "smithay-session")]
+#[test]
+fn desktop_button_alone_neither_delays_shift_nor_leaks_a_late_alt_tap() {
+    for alt_first in [false, true] {
+        let (mut scene, trace) = press_desktop_background(false, false);
+        // 没有 Alt 前缀，Shift 必须在鼠标松开以前到达。
+        scene.send(&[(XKB_KEY_SHIFT_L, Down)]);
+        assert_eq!(scene.clients[0].events.key_edges, [(42, Pressed)]);
+        scene.button(ButtonState::Released);
+        scene.send(&[(XKB_KEY_SHIFT_L, Up)]);
+
+        // 顶栏接管按钮后才按的右 Alt，不能因任一释放顺序唤起底窗菜单。
+        scene.button(ButtonState::Pressed);
+        scene.send(&[(XKB_KEY_ALT_R, Down)]);
+        if alt_first {
+            scene.send(&[(XKB_KEY_ALT_R, Up)]);
+        }
+        scene.button(ButtonState::Released);
+        if !alt_first {
+            scene.send(&[(XKB_KEY_ALT_R, Up)]);
+        }
+        assert!(trace.0.lock().unwrap().is_empty());
+        assert_eq!(
+            scene.clients[0].events.key_edges,
+            [(42, Pressed), (42, Released)]
+        );
+        assert_eq!(scene.clients[0].events.keyboard_mods.last().unwrap().0, 0);
+    }
+}
+
+#[cfg(feature = "smithay-session")]
+#[test]
+fn a_still_held_desktop_alt_can_modify_x_after_a_separate_shift_tap() {
+    let (mut scene, trace) = press_desktop_background(false, true);
+    scene.send(&[(XKB_KEY_SHIFT_L, Down)]);
+    scene.button(ButtonState::Released);
+    scene.send(&[(XKB_KEY_SHIFT_L, Up)]);
+    assert_eq!(
+        scene.clients[0].events.key_edges,
+        [(42, Pressed), (42, Released)]
+    );
+
+    // 单独的 Shift 不能提前重放 Alt，也不能吞掉随后真实的 Alt+x。
+    scene.send(&[(X, Down), (X, Up), (XKB_KEY_ALT_L, Up)]);
+    assert!(trace.0.lock().unwrap().is_empty());
+    let events = &scene.clients[0].events;
+    assert_eq!(
+        events.key_edges,
+        [
+            (42, Pressed),
+            (42, Released),
+            (56, Pressed),
+            (45, Pressed),
+            (45, Released),
+            (56, Released),
+        ]
+    );
+    let &(_, n) = events
+        .keyboard_timeline
+        .iter()
+        .find(|&&(edge, _)| edge == 4)
+        .unwrap();
+    assert_eq!(events.keyboard_mods[n - 1].0, 8);
+    assert_eq!(events.keyboard_mods.last().unwrap().0, 0);
+}
