@@ -8,6 +8,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::workspace::{SlotContent, Workspace};
+
 const DEFAULT_FLIP_DURATION_MS: u64 = 240;
 const MIN_FLIP_DURATION_MS: u64 = 60;
 const MAX_FLIP_DURATION_MS: u64 = 800;
@@ -621,6 +623,26 @@ impl CardAnimationEngine {
         );
     }
 
+    /// 只按真实栈关系清退翻卡。全屏遮挡不会改变槽身份或活动卡。
+    pub(crate) fn retain_workspace_flips(&mut self, workspace: Option<&Workspace>) {
+        self.slot_animations.retain(|slot, flip| {
+            let Some(SlotContent::Stack(stack)) = workspace
+                .and_then(|ws| ws.slots.iter().find(|s| s.id == *slot))
+                .map(|s| &s.content)
+            else {
+                return false;
+            };
+            stack.active_window() == Some(flip.to_window)
+                && stack.windows.contains(&flip.from_window)
+        });
+    }
+
+    /// 显式解除映射不会改变业务栈，但该窗口不能再参与当前过渡。
+    pub(crate) fn cancel_flips_for_window(&mut self, window: u64) {
+        self.slot_animations
+            .retain(|_, flip| flip.from_window != window && flip.to_window != window);
+    }
+
     /// 为窗口设置新的布局矩形，并以约 `200ms` 平滑过渡到该矩形。
     ///
     /// 首次设置某个窗口时，当前矩形就是该次传入的矩形；后续设置会从上次
@@ -923,6 +945,43 @@ mod tests {
         width: 360.0,
         height: 640.0,
     };
+
+    #[test]
+    fn prune_flips_by_slot_identity_without_resetting_layout() {
+        use crate::core::workspace::{SlotContent, Stack, Workspace};
+
+        let mut ws = Workspace::new(1);
+        ws.slots[0].content = SlotContent::Stack(Stack::new(10, 20));
+        ws.slots[1].content = SlotContent::Stack(Stack::new(31, 40));
+        ws.slots[2].content = SlotContent::Stack(Stack::new(60, 50));
+        ws.slots.swap(0, 3);
+        let mut engine = CardAnimationEngine::new();
+        let goal = AnimRect {
+            x: 420.0,
+            ..TARGET_RECT
+        };
+        engine.set_layout_target(20, TARGET_RECT);
+        engine.set_layout_target(20, goal);
+        // 有效、来源离栈、目标不再活动、缺槽。
+        for (slot, from, to) in [(0, 10, 20), (1, 30, 40), (2, 50, 60), (9, 10, 20)] {
+            engine.trigger_card_flip(slot, from, to, CardFlipDirection::Next, goal);
+        }
+        engine.tick(0.05);
+        let before = engine.sample_slot_cards(0, 20, goal);
+        assert_eq!(before.len(), 2);
+        for _ in 0..2 {
+            engine.retain_workspace_flips(Some(&ws));
+            assert_eq!(engine.slot_animations.len(), 1);
+            assert_eq!(engine.sample_slot_cards(0, 20, goal), before);
+        }
+        let current = engine.sample_window_rect(20, goal);
+        engine.retain_workspace_flips(None);
+        engine.retain_workspace_flips(Some(&ws));
+        assert!(engine.slot_animations.is_empty());
+        assert_rect_close(engine.sample_window_rect(20, goal), current);
+        engine.tick(0.05);
+        assert!(engine.sample_window_rect(20, goal).x > current.x);
+    }
 
     fn assert_close(actual: f32, expected: f32) {
         assert!(
