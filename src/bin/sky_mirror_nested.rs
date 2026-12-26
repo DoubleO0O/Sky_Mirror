@@ -3121,6 +3121,111 @@ mod linux_nested {
         }
 
         #[test]
+        fn spawned_terminal_reaches_its_wayland_server() {
+            use std::env;
+            const TEST: &str =
+                "linux_nested::protocol_tests::spawned_terminal_reaches_its_wayland_server";
+            const CASE: &str = "SM_TEST_TERMINAL_ROUTE";
+
+            // 同一测试程序扮演隔离驱动和终端。终端只能从生产代码传入的环境选路。
+            if env::args_os().next().as_deref() == Some(OsStr::new("/proc/self/exe")) {
+                let fallback = env::var(CASE).unwrap() == "fallback";
+                assert!(env::var_os("WAYLAND_SOCKET").is_none());
+                let name = PathBuf::from(env::var_os("WAYLAND_DISPLAY").unwrap());
+                let dir = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").unwrap());
+                assert_eq!(name.is_absolute(), fallback);
+                if fallback {
+                    assert!(name.parent() == Some(dir.as_path()));
+                }
+                Connection::connect_to_env().unwrap().roundtrip().unwrap();
+                return;
+            }
+
+            if env::var_os(CASE).is_none() {
+                let root = RuntimeDir::private(Path::new("/tmp")).unwrap();
+                let host_path = root.path.join("host");
+                let host = ListeningSocket::bind_absolute(host_path.clone()).unwrap();
+                for case in ["relative", "fallback"] {
+                    let mut driver = Command::new("timeout");
+                    driver
+                        .env_clear()
+                        .arg("15s")
+                        .arg(env::current_exe().unwrap())
+                        .args(["--exact", TEST])
+                        .env(CASE, case)
+                        .env("WAYLAND_DISPLAY", &host_path)
+                        .env("WAYLAND_SOCKET", "stale");
+                    if case == "relative" {
+                        driver.env("XDG_RUNTIME_DIR", &root.path);
+                    }
+                    let output = driver.output().unwrap();
+                    assert!(
+                        host.accept().unwrap().is_none(),
+                        "{case}: connected to host"
+                    );
+                    assert!(
+                        output.status.success()
+                            && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                        "{case}: driver failed or did not run"
+                    );
+                }
+                return;
+            }
+
+            // 只允许上面的合成驱动进入绑定路径，不借用测试运行者的桌面。
+            assert!(env::var_os("WAYLAND_SOCKET").as_deref() == Some(OsStr::new("stale")));
+            let host = PathBuf::from(env::var_os("WAYLAND_DISPLAY").unwrap());
+            let root = host.parent().unwrap();
+            assert!(root.parent() == Some(Path::new("/tmp")) && host.ends_with("host"));
+            let xdg = env::var_os("XDG_RUNTIME_DIR");
+            match env::var(CASE).unwrap().as_str() {
+                "relative" => assert!(xdg.as_deref() == Some(root.as_os_str())),
+                "fallback" => assert!(xdg.is_none()),
+                _ => panic!("unexpected terminal test case"),
+            }
+
+            struct Reap(std::process::Child);
+            impl Drop for Reap {
+                fn drop(&mut self) {
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+            }
+
+            let bind = || bind_wayland_socket(Runtime::from_env().unwrap(), false).unwrap();
+            let (a, b) = (bind(), bind());
+            for (target, other) in [(&a, &b), (&b, &a)] {
+                let (mut display, mut state) = server();
+                state.socket_name = target.name.clone();
+                state.config.terminal_command = format!("/proc/self/exe --exact {TEST}");
+                let (pid, child) = state.spawn_terminal().unwrap();
+                let mut child = Reap(child);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut connected = false;
+                loop {
+                    assert!(Instant::now() < deadline, "terminal roundtrip timed out");
+                    if let Some(stream) = target.listener.accept().unwrap() {
+                        let mut handle = display.handle();
+                        let client = handle
+                            .insert_client(stream, Arc::new(NestedClientData::default()))
+                            .unwrap();
+                        assert_eq!(client.get_credentials(&handle).unwrap().pid as u32, pid);
+                        assert!(!connected, "unexpected second connection");
+                        connected = true;
+                    }
+                    display.dispatch_clients(&mut state).unwrap();
+                    display.flush_clients().unwrap();
+                    if let Some(status) = child.0.try_wait().unwrap() {
+                        assert!(status.success() && connected);
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert!(other.listener.accept().unwrap().is_none());
+            }
+        }
+
+        #[test]
         fn runtime_directory_permissions() {
             use std::fs;
             use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
