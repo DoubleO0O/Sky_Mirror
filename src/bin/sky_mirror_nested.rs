@@ -839,33 +839,36 @@ mod linux_nested {
         }
 
         /// 从磁盘加载历史会话；在恢复前过滤掉不存在对应真实 Wayland surface 的历史 WindowId。
-        fn load_session_from_path(&mut self, path: &Path) {
+        fn load_session_from_path(
+            &mut self,
+            path: &Path,
+        ) -> Result<(), Box<dyn std::error::Error>> {
             let session = match SessionState::load_from_path(path) {
                 Ok(session) => session,
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    println!(
-                        "[Session] 未找到历史会话 {}，保留空布局与默认焦点",
-                        path.display()
-                    );
-                    return;
-                }
                 Err(err) => {
-                    eprintln!(
-                        "[Session] 读取历史会话 {} 失败: {err}；保留空布局与默认焦点",
-                        path.display()
-                    );
-                    return;
+                    // 悬空链接也会读到 NotFound，只有目录项本身缺失才按首次启动处理。
+                    if err.kind() == ErrorKind::NotFound
+                        && matches!(path.symlink_metadata(), Err(e) if e.kind() == ErrorKind::NotFound)
+                    {
+                        println!(
+                            "[Session] 未找到历史会话 {}，保留空布局与默认焦点",
+                            path.display()
+                        );
+                        return Ok(());
+                    }
+                    let message =
+                        format!("读取历史会话 {} 失败: {err}，停止保存会话", path.display());
+                    eprintln!("[Session] {message}，保留空布局与默认焦点");
+                    return Err(message.into());
                 }
             };
 
             let Some(sanitized) =
                 sanitize_session_for_live_windows(&session, |id| self.windows.contains_key(&id))
             else {
-                eprintln!(
-                    "[Session] 历史会话 {} 不包含有效工作区，保留空布局与默认焦点",
-                    path.display()
-                );
-                return;
+                let message = format!("历史会话 {} 不包含有效工作区，停止保存会话", path.display());
+                eprintln!("[Session] {message}，保留空布局与默认焦点");
+                return Err(message.into());
             };
 
             self.core.compositor.replace_session_state(
@@ -897,6 +900,7 @@ mod linux_nested {
             }
 
             self.sync_layout_and_configure();
+            Ok(())
         }
 
         /// 将当前纯数据工作区、布局与焦点状态保存到会话文件。
@@ -920,25 +924,18 @@ mod linux_nested {
             session.save_to_path(path)
         }
 
-        /// 即使外层事件循环失败也要回收启动中的子进程，并尝试保存工作区。
-        /// 双重失败时保留原始运行错误，额外报告保存失败，避免清理掩盖主因。
+        /// 总是回收启动中的子进程，仅在恢复与运行都没有出错时保存。
         fn finish_session(
             &mut self,
             path: &Path,
             outcome: Result<(), Box<dyn std::error::Error>>,
         ) -> Result<(), Box<dyn std::error::Error>> {
             self.cleanup_pending_spawn();
-            let saved = self.save_session_to_path(path);
-            if let Err(error) = saved {
-                let context = format!("保存会话 {} 失败: {error}", path.display());
-                if outcome.is_ok() {
-                    return Err(context.into());
-                }
-                eprintln!("[Session] {context}");
-            } else {
-                println!("[Session] 已保存会话到 {}", path.display());
-            }
-            outcome
+            outcome?;
+            self.save_session_to_path(path)
+                .map_err(|error| format!("保存会话 {} 失败: {error}", path.display()))?;
+            println!("[Session] 已保存会话到 {}", path.display());
+            Ok(())
         }
 
         /// 一键启动配置中的终端程序并连接到当前 Sky Mirror Wayland socket。
@@ -2253,7 +2250,8 @@ mod linux_nested {
         let (listening_socket, socket_name) = bind_wayland_socket()?;
         let mut state =
             NestedCompositor::new(display_handle, config, socket_name.clone(), initial_size)?;
-        state.load_session_from_path(&session_path);
+        // 恢复失败仍可继续使用默认布局，但退出时不能覆盖原文件。
+        let restored = state.load_session_from_path(&session_path);
 
         // 把 Winit 和客户端的可读事件交给同一个 poll，不再让新输入等下一次固定休眠。
         let mut events = EventLoop::<NestedCompositor>::try_new()?;
@@ -2358,10 +2356,10 @@ mod linux_nested {
             }
         };
 
-        // 先解除 poll 注册并停止接受连接，再落盘和回收启动中的子进程。
+        // 先解除 poll 注册并停止接受连接，再清理子进程并按结果决定是否保存。
         drop(handle);
         drop(events);
-        state.finish_session(&session_path, outcome)?;
+        state.finish_session(&session_path, outcome.and(restored))?;
         println!("[Sky Mirror] 已优雅退出。");
         Ok(())
     }
@@ -2893,6 +2891,89 @@ mod linux_nested {
         }
 
         #[test]
+        fn failed_run_leaves_the_saved_layout_untouched() {
+            let (_display, mut state) = server();
+            let file = tests::TempFileGuard::new("runtime");
+            state.core.dispatch_action(Action::SetLayoutGrid);
+            state.save_session_to_path(&file.0).unwrap();
+            let before = std::fs::read(&file.0).unwrap();
+            state.core.dispatch_action(Action::SetLayoutSplit);
+
+            let error = state
+                .finish_session(&file.0, Err("帧渲染失败".into()))
+                .unwrap_err();
+            assert_eq!(error.to_string(), "帧渲染失败");
+            let after = std::fs::read(&file.0).unwrap();
+            assert!(after == before, "运行失败时覆盖了已保存的布局");
+        }
+
+        #[test]
+        fn failed_restore_preserves_history_and_reaps_pending_child() {
+            let (_display, mut state) = server();
+            let file = tests::TempFileGuard::new("restore");
+            state.save_session_to_path(&file.0).unwrap();
+            let mut invalid = SessionState::load_from_path(&file.0).unwrap();
+            invalid.workspaces.clear();
+            for bytes in [
+                b"{".to_vec(),
+                vec![0xff],
+                serde_json::to_vec(&invalid).unwrap(),
+            ] {
+                std::fs::write(&file.0, &bytes).unwrap();
+                let restored = state.load_session_from_path(&file.0);
+                assert!(restored.is_err());
+                let child = Command::new("sleep").arg("30").spawn().unwrap();
+                let pid = child.id();
+                state.pending_spawn = Some(PendingSpawn {
+                    slot: Some(0),
+                    pid,
+                    child: Some(child),
+                    created_at: Instant::now(),
+                });
+                let error = state.finish_session(&file.0, restored).unwrap_err();
+                assert!(state.pending_spawn.is_none());
+                assert!(!Path::new(&format!("/proc/{pid}")).try_exists().unwrap());
+                assert!(error.to_string().contains("停止保存会话"));
+                assert_eq!(std::fs::read(&file.0).unwrap(), bytes);
+            }
+        }
+
+        #[test]
+        fn dangling_session_link_is_not_a_first_start() {
+            let (_display, mut state) = server();
+            let file = tests::TempFileGuard::new("link");
+            let target = file.0.with_extension("missing");
+            std::os::unix::fs::symlink(&target, &file.0).unwrap();
+            let restored = state.load_session_from_path(&file.0);
+            assert!(state.finish_session(&file.0, restored).is_err());
+            assert_eq!(std::fs::read_link(&file.0).unwrap(), target);
+            assert!(!target.try_exists().unwrap());
+        }
+
+        #[test]
+        fn first_start_and_successful_restore_save_the_new_layout() {
+            let (_display, mut state) = server();
+            let file = tests::TempFileGuard::new("normal");
+            state.load_session_from_path(&file.0).unwrap();
+            state.core.dispatch_action(Action::SetLayoutGrid);
+            state.finish_session(&file.0, Ok(())).unwrap();
+
+            let (_display, mut restored) = server();
+            restored.load_session_from_path(&file.0).unwrap();
+            assert_eq!(
+                restored.core.compositor.current_workspace().unwrap().layout,
+                LayoutMode::Grid
+            );
+            restored.core.dispatch_action(Action::SetLayoutSplit);
+            restored.finish_session(&file.0, Ok(())).unwrap();
+            let saved = SessionState::load_from_path(&file.0).unwrap();
+            assert_eq!(
+                workspace_from_session(&saved.workspaces[0]).layout,
+                LayoutMode::Split
+            );
+        }
+
+        #[test]
         fn shutdown_preserves_dispatch_error_and_rejects_failed_save() {
             // 可执行文件是普通文件，不可能在其下创建会话目录，无需修改真实用户配置。
             let (_display, mut state) = server();
@@ -2900,7 +2981,7 @@ mod linux_nested {
             let saved = state.finish_session(&invalid, Ok(())).unwrap_err();
             assert!(saved.to_string().contains("保存会话"));
 
-            // 渲染或协议出错后，随后的保存错误不能吞掉首个故障。资源由作用域回收。
+            // 运行失败时不尝试保存，即使目标不可写也要保留原始错误。
             let failed = state.finish_session(&invalid, Err("帧渲染失败".into()));
             assert_eq!(failed.unwrap_err().to_string(), "帧渲染失败");
         }
@@ -3223,10 +3304,10 @@ mod linux_nested {
 
         use smithay::backend::input::AxisSource;
 
-        struct TempFileGuard(PathBuf);
+        pub(super) struct TempFileGuard(pub(super) PathBuf);
 
         impl TempFileGuard {
-            fn new(label: &str) -> Self {
+            pub(super) fn new(label: &str) -> Self {
                 static SEQ: AtomicU64 = AtomicU64::new(0);
                 let nanos = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
