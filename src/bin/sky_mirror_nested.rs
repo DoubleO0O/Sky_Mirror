@@ -521,6 +521,20 @@ mod linux_nested {
     }
 
     impl NestedCompositor {
+        fn should_quit_after_dispatch(&mut self) -> Result<bool, Box<dyn std::error::Error>> {
+            if self.should_quit {
+                // 同批输入可能先于关闭排队。退出会跳过常规帧前发送，不等待客户端处理。
+                self.flush_client_events()?;
+            }
+            Ok(self.should_quit)
+        }
+
+        fn flush_client_events(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+            self.display_handle
+                .flush_clients()
+                .map_err(|error| format!("发送 Wayland 事件失败: {error}").into())
+        }
+
         fn new(
             display_handle: DisplayHandle,
             config: SkyMirrorConfig,
@@ -2555,8 +2569,10 @@ mod linux_nested {
             if let Err(error) = events.dispatch(timeout, &mut state) {
                 break Err(format!("分发宿主或 Wayland 事件失败: {error}").into());
             }
-            if state.should_quit {
-                break Ok(());
+            match state.should_quit_after_dispatch() {
+                Ok(true) => break Ok(()),
+                Ok(false) => {}
+                Err(error) => break Err(error),
             }
             state.prune_disconnected_windows();
             let now = Instant::now();
@@ -2569,8 +2585,8 @@ mod linux_nested {
                 }
             }
             // 先把输入与 configure 发给客户端，避免它们等软件渲染或交换缓冲区。
-            if let Err(error) = state.display_handle.flush_clients() {
-                break Err(format!("发送 Wayland 事件失败: {error}").into());
+            if let Err(error) = state.flush_client_events() {
+                break Err(error);
             }
             if state.anim.is_animating() {
                 if let Some(previous) = last_frame {
@@ -2632,6 +2648,7 @@ mod linux_nested {
             selection: Option<wl_data_offer::WlDataOffer>,
             enter_serial: Option<u32>,
             pressed: Vec<u32>,
+            key_edges: Vec<(u32, wl_keyboard::KeyState)>,
             pointer_presses: usize,
             activated: bool,
             sizes: Vec<(i32, i32)>,
@@ -2800,9 +2817,14 @@ mod linux_nested {
                     wl_keyboard::Event::Leave { .. } => state.enter_serial = None,
                     wl_keyboard::Event::Key {
                         key,
-                        state: wayland_client::WEnum::Value(wl_keyboard::KeyState::Pressed),
+                        state: wayland_client::WEnum::Value(edge),
                         ..
-                    } => state.pressed.push(key),
+                    } => {
+                        state.key_edges.push((key, edge));
+                        if edge == wl_keyboard::KeyState::Pressed {
+                            state.pressed.push(key);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -2887,6 +2909,10 @@ mod linux_nested {
                     .backend()
                     .flush(Some(self.server_id.clone()))
                     .unwrap();
+                self.receive_pending();
+            }
+
+            fn receive_pending(&mut self) {
                 if let Some(guard) = self.queue.prepare_read() {
                     match guard.read() {
                         Ok(_) => {}
@@ -3502,6 +3528,62 @@ mod linux_nested {
             state.handle_compositor_shortcut(XKB_KEY_ALT_L, KeyState::Released);
         }
 
+        fn send_test_x_edge(state: &mut NestedCompositor, edge: KeyState) {
+            let keyboard = state.seat.get_keyboard().unwrap();
+            keyboard.input::<(), _>(
+                state,
+                (45_u32 + 8).into(),
+                edge,
+                SERIAL_COUNTER.next_serial(),
+                0,
+                |_, _, _| FilterResult::Forward,
+            );
+        }
+
+        #[test]
+        fn nested_close_flushes_the_last_key_release() {
+            let (mut display, mut state) = server();
+            let mut clients = Vec::new();
+            let mut windows = Vec::new();
+            for _ in 0..2 {
+                let mut client = TestClient::connect(&mut display, &mut state);
+                let qh = client.queue.handle();
+                client.events.seat.as_ref().unwrap().get_keyboard(&qh, ());
+                windows.push(client.open_window());
+                client.pump(&mut display, &mut state);
+                clients.push(client);
+            }
+            alt(&mut state, XKB_KEY_1);
+            send_test_x_edge(&mut state, KeyState::Pressed);
+            for client in &mut clients {
+                client.pump(&mut display, &mut state);
+            }
+            let press = (45, wl_keyboard::KeyState::Pressed);
+            assert_eq!(clients[0].events.key_edges, [press]);
+            assert!(clients[1].events.key_edges.is_empty());
+
+            let mut events = EventLoop::<NestedCompositor>::try_new().unwrap();
+            state.needs_redraw = true;
+            events.handle().insert_idle(|state| {
+                send_test_x_edge(state, KeyState::Released);
+                state.should_quit = true;
+            });
+            events.dispatch(Duration::ZERO, &mut state).unwrap();
+            assert!(state.should_quit_after_dispatch().unwrap());
+
+            // pump 会替服务端发送。这里只读客户端，再读一次检查没有重复边沿。
+            for _ in 0..2 {
+                for client in &mut clients {
+                    client.receive_pending();
+                }
+                assert_eq!(
+                    clients[0].events.key_edges,
+                    [press, (45, wl_keyboard::KeyState::Released)]
+                );
+                assert!(clients[1].events.key_edges.is_empty());
+            }
+        }
+
         /// 逐条独立连接收取真实 wl_keyboard、xdg_toplevel 事件。按键从 Seat 送入，
         /// 只证明协议分发，宿主的物理输入和实际高亮另做图形验收。
         fn assert_key_target(
@@ -3510,17 +3592,8 @@ mod linux_nested {
             clients: &mut [TestClient],
             expected: Option<usize>,
         ) {
-            let keyboard = state.seat.get_keyboard().unwrap();
-            for key_state in [KeyState::Pressed, KeyState::Released] {
-                keyboard.input::<(), _>(
-                    state,
-                    (45_u32 + 8).into(),
-                    key_state,
-                    SERIAL_COUNTER.next_serial(),
-                    0,
-                    |_, _, _| FilterResult::Forward,
-                );
-            }
+            send_test_x_edge(state, KeyState::Pressed);
+            send_test_x_edge(state, KeyState::Released);
             let mut recipients = Vec::new();
             for (index, client) in clients.iter_mut().enumerate() {
                 client.pump(display, state);
