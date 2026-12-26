@@ -472,6 +472,8 @@ mod linux_nested {
         toplevel: ToplevelSurface,
         surface_id: ObjectId,
         pending_buffer: Option<WlBuffer>,
+        // 仅表示此前显式提交了空挂载，不能从纹理或待导入缓冲是否为空推断。
+        explicitly_unmapped: bool,
         texture: Option<GlesTexture>,
         last_buffer_error: Option<String>,
         pending_callbacks: Vec<WlCallback>,
@@ -673,6 +675,10 @@ mod linux_nested {
 
         /// 根据最新布局向所有受管窗口同步尺寸与 `Activated` 状态，并更新动画目标矩形。
         fn sync_layout_and_configure(&mut self) {
+            if self.anim.is_animating() {
+                self.anim
+                    .retain_workspace_flips(self.core.compositor.current_workspace());
+            }
             let size = self.core.compositor.current_output_size();
             // 只在输出尺寸变化时强制通知所有窗口。隐藏窗口先取输出内容区，
             // 重新可见时再由 placement 给出槽位的精确尺寸。
@@ -813,7 +819,13 @@ mod linux_nested {
             let Some(outcome) = self.core.cycle_focused_stack(direction) else {
                 return;
             };
-            if self.config.animation.enabled {
+            if self.config.animation.enabled
+                && [outcome.from_window, outcome.to_window].iter().all(|id| {
+                    self.windows
+                        .get(id)
+                        .is_some_and(|window| !window.explicitly_unmapped)
+                })
+            {
                 if let Some((_, _, rect)) = self
                     .current_placements()
                     .into_iter()
@@ -1808,11 +1820,14 @@ mod linux_nested {
                 if let Some(assignment) = current.buffer.take() {
                     match assignment {
                         BufferAssignment::NewBuffer(buf) => {
+                            managed.explicitly_unmapped = false;
                             if let Some(old) = managed.pending_buffer.replace(buf) {
                                 release_buffer(managed.window_id, old);
                             }
                         }
                         BufferAssignment::Removed => {
+                            managed.explicitly_unmapped = true;
+                            self.anim.cancel_flips_for_window(win_id);
                             if let Some(old) = managed.pending_buffer.take() {
                                 release_buffer(managed.window_id, old);
                             }
@@ -1888,6 +1903,7 @@ mod linux_nested {
                     toplevel: surface,
                     surface_id,
                     pending_buffer: None,
+                    explicitly_unmapped: false,
                     texture: None,
                     last_buffer_error: None,
                     pending_callbacks: Vec::new(),
@@ -2639,8 +2655,23 @@ mod linux_nested {
         const MIME: &str = "text/plain;charset=utf-8";
         const TEXT: &[u8] = "Sky Mirror 剪贴板".as_bytes();
 
+        // 像素夹具只需提交缓冲，不消费格式或释放通知。
+        struct TestPixel;
+        impl<I: wayland_client::Proxy> Dispatch<I, TestPixel> for ClientEvents {
+            fn event(
+                _: &mut Self,
+                _: &I,
+                _: I::Event,
+                _: &TestPixel,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+
         #[derive(Default)]
         struct ClientEvents {
+            shm: Option<wayland_client::protocol::wl_shm::WlShm>,
             compositor: Option<wl_compositor::WlCompositor>,
             shell: Option<xdg_wm_base::XdgWmBase>,
             seat: Option<wl_seat::WlSeat>,
@@ -2696,6 +2727,7 @@ mod linux_nested {
                 } = event
                 {
                     match interface.as_str() {
+                        "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, TestPixel)),
                         "wl_compositor" => state.compositor = Some(registry.bind(name, 1, qh, ())),
                         "xdg_wm_base" => {
                             state.shell = Some(registry.bind(name, version.min(3), qh, ()))
@@ -3538,6 +3570,71 @@ mod linux_nested {
                 0,
                 |_, _, _| FilterResult::Forward,
             );
+        }
+
+        #[test]
+        fn unmapped_flip_endpoint_stays_out_until_new_buffer() {
+            use smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
+            use wayland_client::protocol::wl_shm::Format;
+
+            let (mut display, mut state) = server();
+            state.config.animation.enabled = true;
+            alt(&mut state, XKB_KEY_G);
+            let mut client = TestClient::connect(&mut display, &mut state);
+            let qh = client.queue.handle();
+            let (surface, xdg) = client.xdg_surface();
+            let _first = xdg.get_toplevel(&qh, ());
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert!(client.events.configures > 0);
+            let first = state.core.compositor.focus.window.unwrap();
+            let fd = memfd_create(c"sky-mirror-pixel", MemfdFlags::CLOEXEC).unwrap();
+            let file = std::fs::File::from(fd);
+            file.set_len(4).unwrap();
+            let shm = client.events.shm.as_ref().unwrap();
+            let pool = shm.create_pool(file.as_fd(), 4, &qh, TestPixel);
+            let pixel = pool.create_buffer(0, 1, 1, 4, Format::Xrgb8888, &qh, TestPixel);
+            pool.destroy();
+            surface.attach(Some(&pixel), 0, 0);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert!(state.windows[&first].pending_buffer.is_some());
+
+            let _second = client.open_window();
+            client.pump(&mut display, &mut state);
+            let second = state.core.compositor.focus.window.unwrap();
+            assert_ne!(first, second);
+            assert!(state.core.move_focused_window_to_slot(0));
+            state.sync_layout_and_configure();
+            let check = |s: &NestedCompositor, active, count| {
+                assert_eq!(s.core.compositor.focus.window, Some(active));
+                let cards = s.anim.sample_slot_cards(0, active, AnimRect::default());
+                assert_eq!(cards.len(), count);
+                assert!(cards.iter().any(|card| card.window_id == active));
+            };
+            alt(&mut state, XKB_KEY_J);
+            check(&state, first, 2);
+            surface.attach(None, 0, 0);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert!(state.windows[&first].pending_buffer.is_none());
+            check(&state, first, 1);
+
+            // 空提交不代表重挂。翻出、翻回都应正常选卡，但不生成失效过渡。
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            alt(&mut state, XKB_KEY_K);
+            check(&state, second, 1);
+            alt(&mut state, XKB_KEY_J);
+            check(&state, first, 1);
+            client.pump(&mut display, &mut state);
+            surface.attach(Some(&pixel), 0, 0);
+            surface.commit();
+            client.pump(&mut display, &mut state);
+            assert!(state.windows[&first].pending_buffer.is_some());
+            check(&state, first, 1);
+            alt(&mut state, XKB_KEY_J);
+            check(&state, second, 2);
         }
 
         #[test]
