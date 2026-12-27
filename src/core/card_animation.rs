@@ -651,12 +651,20 @@ impl CardAnimationEngine {
 
     /// 为窗口设置新的布局矩形，并以约 `200ms` 平滑过渡到该矩形。
     ///
-    /// 首次设置某个窗口时，当前矩形就是该次传入的矩形；后续设置会从上次
-    /// 已知矩形或当前正在进行的插值位置开始。这样 Fullscreen、Split、Grid
-    /// 和比例调整可以共用同一条无跳变的布局动画路径。
+    /// 首次设置直接落到目标。重报相同终点时保留原进度，改向时从当前插值
+    /// 位置或上次稳定布局开始，避免布局同步反复推迟动画结束。
     pub fn set_layout_target(&mut self, window_id: u64, target: AnimRect) {
         let target = sanitize_rect(target);
-        let start = self.current_window_rect(window_id, target);
+        // 只有当前位置的收敛判断允许容差，比较两个终点时不能吞掉微小改向。
+        let start = match self.layout_animations.get(&window_id) {
+            Some(animation) if animation.target == target => return,
+            Some(animation) => animation.sample(),
+            None => self
+                .settled_layouts
+                .get(&window_id)
+                .copied()
+                .unwrap_or(target),
+        };
 
         if rects_close(start, target) {
             self.layout_animations.remove(&window_id);
@@ -762,15 +770,6 @@ impl CardAnimationEngine {
             .map(LayoutAnimation::sample)
             .or_else(|| self.settled_layouts.get(&window_id).copied())
             .unwrap_or(target_rect)
-    }
-
-    fn current_window_rect(&self, window_id: u64, fallback: AnimRect) -> AnimRect {
-        self.layout_animations
-            .get(&window_id)
-            .copied()
-            .map(LayoutAnimation::sample)
-            .or_else(|| self.settled_layouts.get(&window_id).copied())
-            .unwrap_or(fallback)
     }
 }
 
@@ -1300,6 +1299,66 @@ mod tests {
             assert_close(old.scale, new.scale);
             assert_close(old.opacity, new.opacity);
         }
+    }
+
+    #[test]
+    fn layout_retarget_same_goal_keeps_the_original_deadline() {
+        let mut engine = CardAnimationEngine::new();
+        let start = AnimRect {
+            x: 0.0,
+            y: 0.0,
+            ..TARGET_RECT
+        };
+        let goal = AnimRect { x: 128.0, ..start };
+        for id in [1, 2] {
+            engine.set_layout_target(id, start);
+            engine.set_layout_target(id, goal);
+        }
+
+        // 窗口 1 不重报。窗口 2 每 50 ms 重报，包含清洗后才相等的矩形。
+        for y in [0.0, f32::NAN, f32::INFINITY, 0.0] {
+            engine.tick(0.05);
+            engine.set_layout_target(2, AnimRect { y, ..goal });
+            assert_eq!(
+                engine.sample_window_rect(2, start),
+                engine.sample_window_rect(1, start)
+            );
+        }
+        assert_eq!(engine.sample_window_rect(2, start), goal);
+        assert!(!engine.is_animating());
+    }
+
+    #[test]
+    fn layout_retarget_small_change_and_return_use_the_current_sample() {
+        let mut engine = CardAnimationEngine::new();
+        let start = TARGET_RECT;
+        let goal = AnimRect { x: 128.0, ..start };
+        engine.set_layout_target(7, start);
+        engine.set_layout_target(7, goal);
+        engine.tick(0.1);
+
+        // 与旧终点只差一个浮点步长，仍是新目标。改回原目标也不能沿用旧时轴。
+        let nearby = AnimRect {
+            x: goal.x.next_up(),
+            ..goal
+        };
+        for target in [nearby, goal] {
+            let current = engine.sample_window_rect(7, start);
+            engine.set_layout_target(7, target);
+            let animation = engine.layout_animations[&7];
+            assert_eq!(animation.start, current);
+            assert_eq!(animation.target, target);
+            assert_eq!(animation.elapsed_secs, 0.0);
+            engine.tick(0.1);
+        }
+        engine.tick(0.1);
+        assert_eq!(engine.sample_window_rect(7, start), goal);
+        assert!(!engine.is_animating());
+
+        // 已经到达目标时仍按原收敛规则落到新值，不应丢掉微小的位置变化。
+        engine.set_layout_target(7, nearby);
+        assert_eq!(engine.sample_window_rect(7, start), nearby);
+        assert!(!engine.is_animating());
     }
 
     #[test]
