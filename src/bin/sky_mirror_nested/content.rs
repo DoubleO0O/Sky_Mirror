@@ -83,7 +83,9 @@ impl Root {
     }
     pub(super) fn uploaded(&mut self, solid: bool) {
         self.solid = solid;
-        self.accepted = self.next.take().unwrap_or_default();
+        if let Some(props) = self.next.take() {
+            self.accepted = props;
+        }
     }
 }
 
@@ -863,12 +865,15 @@ impl NestedCompositor {
             self.content_changed(&[]);
         }
     }
-    pub(super) fn content_changed(&mut self, invalid: &[WlSurface]) {
+    pub(super) fn revoke_invalid_content(&mut self, invalid: &[WlSurface]) {
         for s in invalid {
             self.before_drag_destroy(s.id());
             self.revoke_content_press(&s.id());
         }
         self.revoke_stale_click(None);
+    }
+    pub(super) fn content_changed(&mut self, invalid: &[WlSurface]) {
+        self.revoke_invalid_content(invalid);
         if !self.host_focused || self.dragging_divider || self.click_start().is_some() {
             return;
         }

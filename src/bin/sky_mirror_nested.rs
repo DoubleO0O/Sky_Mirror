@@ -474,6 +474,7 @@ mod linux_nested {
         content_serial: u64,
         subsurface_roles: usize,
         retarget_after_dispatch: bool,
+        refresh_after_submit: bool,
         _output_manager_state: OutputManagerState,
         seat: Seat<Self>,
         output: Output,
@@ -583,6 +584,7 @@ mod linux_nested {
                 content_serial: 0,
                 subsurface_roles: 0,
                 retarget_after_dispatch: false,
+                refresh_after_submit: false,
                 _output_manager_state: output_manager_state,
                 seat,
                 output,
@@ -1699,12 +1701,18 @@ mod linux_nested {
             recipients: impl Into<FrameBatch>,
             submitted: Result<(), smithay::backend::SwapBuffersError>,
         ) -> Result<(), smithay::backend::SwapBuffersError> {
+            let batch = recipients.into();
+            // 导入失败已经使旧图失效。即便宿主拒收该帧，也要撤销旧授权。
+            // 新焦点和 frame.done 只在成功后发，受控重试可能不再有新导入。
+            self.refresh_after_submit |= batch.changes.refresh;
+            if !batch.changes.invalid.is_empty() {
+                self.revoke_invalid_content(&batch.changes.invalid);
+            }
             submitted?;
             self.send_popup_frames();
             let elapsed_ms = self.start_time.elapsed().as_millis() as u32;
-            let batch = recipients.into();
-            if batch.changes.refresh {
-                self.content_changed(&batch.changes.invalid);
+            if std::mem::take(&mut self.refresh_after_submit) {
+                self.content_changed(&[]);
             }
             batch.complete_children(elapsed_ms);
             for id in batch.roots {
@@ -3532,6 +3540,7 @@ mod linux_nested {
                         connected = true;
                     }
                     display.dispatch_clients(&mut state).unwrap();
+                    state.flush_content_pointer();
                     display.flush_clients().unwrap();
                     if let Some(status) = child.0.try_wait().unwrap() {
                         assert!(status.success() && connected);
@@ -4089,6 +4098,7 @@ mod linux_nested {
             drop((w, c));
             for _ in 0..8 {
                 d.dispatch_clients(&mut s).unwrap();
+                s.flush_content_pointer();
                 s.prune_disconnected_windows();
                 if s.windows.is_empty() {
                     break;
@@ -4263,6 +4273,7 @@ mod linux_nested {
             drop((pixel, w, c));
             for _ in 0..8 {
                 d.dispatch_clients(&mut s).unwrap();
+                s.flush_content_pointer();
                 s.prune_disconnected_windows();
                 if !s.windows.contains_key(&id) {
                     break;
@@ -5268,6 +5279,7 @@ mod linux_nested {
                 device.start_drag(Some(&source), &icon, Some(&icon), t.serial);
                 other.conn.flush().unwrap();
                 t.d.dispatch_clients(&mut t.s).unwrap();
+                t.s.flush_content_pointer();
                 let _ = other.conn.prepare_read().unwrap().read();
                 let err = other.conn.protocol_error().expect("role error");
                 assert_eq!(err.code, wl_data_device::Error::Role as u32);
@@ -5325,6 +5337,37 @@ mod linux_nested {
                 t.dest.0.destroy();
                 t.sync();
                 assert!(t.s.pointer_drag.as_ref().unwrap().target.is_none());
+                t.release();
+                assert_eq!(t.a.events.drag_events, ["copy", "cancelled"]);
+                assert_eq!(t.b.events.drag_events, ["enter", "leave"]);
+            }
+
+            // 模拟本帧导入失效和 submit 同时失败。输入撤权不能等下一次边沿。
+            #[test]
+            fn failed_submission_still_withdraws_invalid_offer() {
+                let mut t = Trial::accepted();
+                let target =
+                    t.s.pointer_drag
+                        .as_ref()
+                        .unwrap()
+                        .target
+                        .as_ref()
+                        .unwrap()
+                        .0
+                        .clone();
+                let mut batch = FrameBatch::from(FrameRecipients::new());
+                batch.changes.refresh = true;
+                batch.changes.invalid.push(target);
+                assert!(
+                    t.s.complete_frame(
+                        batch,
+                        Err(smithay::backend::SwapBuffersError::AlreadySwapped)
+                    )
+                    .is_err()
+                );
+                t.sync();
+                assert!(t.s.pointer_drag.as_ref().unwrap().target.is_none());
+                assert_eq!(t.b.events.drag_events, ["enter", "leave"]);
                 t.release();
                 assert_eq!(t.a.events.drag_events, ["copy", "cancelled"]);
                 assert_eq!(t.b.events.drag_events, ["enter", "leave"]);
