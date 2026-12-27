@@ -851,6 +851,7 @@ mod linux_nested {
 
         fn remove_managed_window(&mut self, win_id: WindowId) {
             if let Some(managed) = self.windows.remove(&win_id) {
+                self.anim.forget_window_layout(win_id);
                 self.surface_to_window.remove(&managed.surface_id);
                 self.toplevel_to_window
                     .remove(&managed.toplevel.xdg_toplevel().id());
@@ -3116,6 +3117,117 @@ mod linux_nested {
             let layers = check(&mut s, 7, &[104, 105, 106, 107, 207]);
             assert_eq!(layers.len(), 2);
             assert!(layers.iter().all(|(_, alpha)| *alpha > 0.0));
+        }
+
+        // 与所有测试布局均不同。已移除 ID 的采样只能使用调用者提供的回退矩形。
+        const NO_LAYOUT: AnimRect = AnimRect {
+            x: 1.0,
+            y: 2.0,
+            width: 3.0,
+            height: 4.0,
+        };
+
+        #[test]
+        fn removed_window_layout_is_not_retained_across_repeated_destroy() {
+            let (mut d, mut s) = server();
+            s.config.animation.enabled = true;
+            let mut c = TestClient::connect(&mut d, &mut s);
+            // 同一连接反复建立和销毁角色，协议对象编号可以复用，窗口身份不能串用。
+            let mut removed = Vec::new();
+            for _ in 0..128 {
+                let (surface, xdg, top) = c.frame_window(&mut d, &mut s);
+                let id = s.core.compositor.focus.window.unwrap();
+                let before = s.anim.sample_window_rect(id, NO_LAYOUT);
+                assert_ne!(before, NO_LAYOUT);
+                assert!(!s.anim.is_animating());
+                top.destroy();
+                xdg.destroy();
+                surface.destroy();
+                assert!(c.sync_frames(&mut d, &mut s).is_empty());
+                assert!(s.windows.is_empty() && !s.core.registry.is_alive(id));
+                assert!(s.surface_to_window.is_empty() && s.toplevel_to_window.is_empty());
+                assert_eq!(s.anim.sample_window_rect(id, NO_LAYOUT), NO_LAYOUT, "{id}");
+                removed.push(id);
+            }
+            let _replacement = c.frame_window(&mut d, &mut s);
+            for id in removed {
+                assert_eq!(s.anim.sample_window_rect(id, NO_LAYOUT), NO_LAYOUT, "{id}");
+            }
+        }
+
+        #[test]
+        fn removed_window_layout_stops_on_disconnect_during_resize() {
+            let (mut d, mut s) = server();
+            s.config.animation.enabled = true;
+            let mut c = TestClient::connect(&mut d, &mut s);
+            let w = c.frame_window(&mut d, &mut s);
+            let id = s.core.compositor.focus.window.unwrap();
+            s.resize_host((1024, 768).into());
+            s.anim.tick(0.05);
+            assert!(s.anim.is_animating());
+            assert_ne!(s.anim.sample_window_rect(id, NO_LAYOUT), NO_LAYOUT);
+            // 关闭动画后断连仍须回收已经开始的插值，不能在下一次 tick 写回旧目标。
+            s.config.animation.enabled = false;
+            drop((w, c));
+            for _ in 0..8 {
+                d.dispatch_clients(&mut s).unwrap();
+                s.prune_disconnected_windows();
+                if s.windows.is_empty() {
+                    break;
+                }
+            }
+            assert!(s.windows.is_empty() && !s.core.registry.is_alive(id));
+            let running = s.anim.is_animating();
+            let immediate = s.anim.sample_window_rect(id, NO_LAYOUT);
+            for _ in 0..3 {
+                s.anim.tick(0.1);
+            }
+            let settled = s.anim.sample_window_rect(id, NO_LAYOUT);
+            assert_eq!(
+                (running, immediate, settled),
+                (false, NO_LAYOUT, NO_LAYOUT),
+                "{id}"
+            );
+        }
+
+        #[test]
+        fn removed_window_layout_preserves_hidden_unmapped_survivor() {
+            let (mut d, mut s) = server();
+            s.config.animation.enabled = true;
+            alt(&mut s, XKB_KEY_G);
+            let mut c = TestClient::connect(&mut d, &mut s);
+            let a = c.frame_window(&mut d, &mut s);
+            let keep = s.core.compositor.focus.window.unwrap();
+            let pixel = c.test_pixel();
+            a.0.attach(Some(&pixel), 0, 0);
+            a.0.commit();
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            let (surface, xdg, top) = c.frame_window(&mut d, &mut s);
+            let gone = s.core.compositor.focus.window.unwrap();
+            s.resize_host((1024, 768).into());
+            s.anim.tick(0.05);
+            let before = s.anim.sample_window_rect(keep, NO_LAYOUT);
+            assert_ne!(before, NO_LAYOUT);
+            assert!(s.core.move_focused_window_to_slot(0));
+            s.sync_layout_and_configure();
+            assert!(s.current_placements().iter().all(|p| p.1 != keep));
+            a.0.attach(None, 0, 0);
+            a.0.commit();
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            assert!(s.windows[&keep].explicitly_unmapped);
+            assert_eq!(s.anim.sample_window_rect(keep, NO_LAYOUT), before);
+
+            // 不让布局同步重建记录，以便发现整表清空或误删存活窗口的回归。
+            s.config.animation.enabled = false;
+            top.destroy();
+            xdg.destroy();
+            surface.destroy();
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            assert!(s.windows.contains_key(&keep) && !s.windows.contains_key(&gone));
+            assert_eq!(s.anim.sample_window_rect(keep, NO_LAYOUT), before);
+            s.anim.tick(0.05);
+            assert!(s.anim.sample_window_rect(keep, NO_LAYOUT).width > before.width);
+            assert_eq!(s.anim.sample_window_rect(gone, NO_LAYOUT), NO_LAYOUT);
         }
 
         #[test]
