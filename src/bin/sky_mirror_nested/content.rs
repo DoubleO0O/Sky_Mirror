@@ -2,7 +2,10 @@
 //! 每个面只保存自己的提交、挂图和相对层次，不维护另一棵窗口树。
 use super::*;
 use smithay::{
-    backend::renderer::{buffer_has_alpha, utils::Buffer},
+    backend::renderer::{
+        buffer_dimensions, buffer_has_alpha,
+        utils::{RendererSurfaceState, on_commit_buffer_handler, with_renderer_surface_state},
+    },
     reexports::wayland_server::protocol::wl_surface,
     wayland::compositor::{
         RegionAttributes, SubsurfaceCachedState, TraversalAction, get_children, get_parent,
@@ -14,12 +17,24 @@ use std::{
     rc::{Rc, Weak},
 };
 
-/// 根和内容子面的同一个忙缓冲共用 Smithay 的析构释放，最后一份结束才排队。
-pub(super) struct Lease(Rc<Buffer>);
+/// 共享的 SHM 可能仍由普通树读取。菜单临时退图时保存原持有者，
+/// 同一对象再次使用时交还给渲染器，避免每次换图创建独立的释放责任。
+struct Busy {
+    buffer: WlBuffer,
+    renderers: RefCell<Vec<RendererSurfaceState>>,
+}
+impl Drop for Busy {
+    fn drop(&mut self) {
+        if self.renderers.get_mut().is_empty() {
+            self.buffer.release();
+        }
+    }
+}
+pub(super) struct Lease(Rc<Busy>);
 impl std::ops::Deref for Lease {
     type Target = WlBuffer;
     fn deref(&self) -> &WlBuffer {
-        &self.0
+        &self.0.buffer
     }
 }
 impl Lease {
@@ -28,14 +43,17 @@ impl Lease {
     }
 }
 #[derive(Default)]
-pub(super) struct Buffers(HashMap<ObjectId, Weak<Buffer>>);
+pub(super) struct Buffers(HashMap<ObjectId, Weak<Busy>>);
 impl Buffers {
     pub(super) fn acquire(&mut self, b: WlBuffer) -> Lease {
         let weak = self.0.entry(b.id()).or_default();
         Lease(weak.upgrade().unwrap_or_else(|| {
-            let held = Rc::new(Buffer::with_implicit(b));
-            *weak = Rc::downgrade(&held);
-            held
+            let busy = Rc::new(Busy {
+                buffer: b,
+                renderers: RefCell::new(Vec::new()),
+            });
+            *weak = Rc::downgrade(&busy);
+            busy
         }))
     }
     pub(super) fn forget(&mut self, b: &WlBuffer) {
@@ -117,6 +135,7 @@ struct Node {
     cached: std::collections::VecDeque<Update>,
     current: Properties,
     image: Option<Lease>,
+    popup_dirty: bool,
     texture: Option<GlesTexture>,
     uploading: Option<Properties>,
     solid: bool,
@@ -246,7 +265,10 @@ impl NestedCompositor {
         self.surface_to_window.contains_key(&root.id())
             || matches!(
                 smithay::wayland::compositor::get_role(root),
-                None | Some(smithay::wayland::compositor::SUBSURFACE_ROLE)
+                None | Some(
+                    smithay::wayland::compositor::SUBSURFACE_ROLE
+                        | smithay::wayland::shell::xdg::XDG_POPUP_ROLE
+                )
             )
     }
 
@@ -314,7 +336,10 @@ impl NestedCompositor {
     pub(super) fn content_commit(&mut self, s: &WlSurface) {
         let root = root_of(s);
         let managed = self.surface_to_window.contains_key(&root.id());
-        if !managed && (!self.owns_content(&root) || (s == &root && get_children(s).is_empty())) {
+        if !managed && !self.owns_content(&root) {
+            return;
+        }
+        if !managed && s == &root && get_children(s).is_empty() {
             return;
         }
         self.content_serial += 1;
@@ -400,6 +425,13 @@ impl NestedCompositor {
                 let mut u = n.cached.pop_front().unwrap();
                 n.ready.append(&mut u.frames);
                 // 上传前保留上一张完整图和配套属性，绝不组合旧尺寸和新输入区。
+                if let Some(next) = &u.attach {
+                    // 弹窗转回普通根时可继续持有同一图的视图，换图后不可留旧视图。
+                    if !matches!((&n.image,next), (Some(a),Some(b)) if a.id()==b.id()) {
+                        retire_view(s, n.image.as_ref());
+                    }
+                    n.popup_dirty = true;
+                }
                 match u.attach {
                     Some(Some(b)) => {
                         n.image = Some(b);
@@ -460,12 +492,129 @@ impl NestedCompositor {
     }
 }
 
-// 销毁角色时父链可能已经断开。只清已有的普通内容状态，不为菜单新建节点。
+/// 菜单仍由 Smithay 渲染。只交出直接父已采纳的内容和已就绪回调，
+/// 不破坏子树的下一次提交。根自身的 current 仍由原处理器消费。
+impl NestedCompositor {
+    pub(super) fn popup_buffers(&mut self, s: &WlSurface) {
+        if is_sync_subsurface(s) {
+            return;
+        }
+        let prime = self.stage_popup(s);
+        on_commit_buffer_handler::<Self>(s);
+        if prime {
+            // 新子面尚无状态槽，先让 Smithay 自行注册销毁钩子，再交回闲置状态。
+            self.stage_popup(s);
+            on_commit_buffer_handler::<Self>(s);
+        }
+    }
+
+    fn stage_popup(&mut self, s: &WlSurface) -> bool {
+        let root = get_parent(s).is_none();
+        let local = node(s);
+        let mut n = local.borrow_mut();
+        let mut attachment = if root {
+            with_states(s, |st| {
+                st.cached_state
+                    .get::<SurfaceAttributes>()
+                    .current()
+                    .buffer
+                    .take()
+            })
+        } else if std::mem::take(&mut n.popup_dirty) {
+            Some(match &n.image {
+                Some(image) => BufferAssignment::NewBuffer(image.0.buffer.clone()),
+                None => BufferAssignment::Removed,
+            })
+        } else {
+            None
+        };
+        if root && let Some(assignment) = attachment.as_ref() {
+            let next = match assignment {
+                BufferAssignment::NewBuffer(b) => Some(self.buffers.acquire(b.clone())),
+                BufferAssignment::Removed => None,
+            };
+            if !matches!((&n.image,&next),(Some(a),Some(b)) if a.id()==b.id()) {
+                retire_view(s, n.image.as_ref());
+            }
+            n.image = next;
+        }
+        let mut prime = false;
+        if let (Some(BufferAssignment::NewBuffer(buf)), Some(image)) = (&attachment, &n.image)
+            && !image.0.renderers.borrow().is_empty()
+            && let Some(size) = buffer_dimensions(buf)
+        {
+            let restored = with_renderer_surface_state(s, |st| {
+                if st.buffer().is_some() {
+                    return false;
+                }
+                *st = image.0.renderers.borrow_mut().pop().unwrap();
+                true
+            });
+            if restored == Some(true) {
+                // 同一对象也可能换面或缩放。NewBuffer 使旧纹理失效，并强制整图损伤。
+                with_states(s, |st| {
+                    st.cached_state
+                        .get::<SurfaceAttributes>()
+                        .current()
+                        .damage
+                        .push(smithay::wayland::compositor::Damage::Buffer(
+                            Rectangle::from_size(size),
+                        ))
+                });
+            } else if restored.is_none() && !root {
+                n.popup_dirty = true;
+                attachment = None;
+                prime = true;
+            }
+        }
+        with_states(s, |st| {
+            let mut attrs = st.cached_state.get::<SurfaceAttributes>();
+            let a = attrs.current();
+            a.buffer = attachment;
+            a.frame_callbacks.append(&mut n.ready);
+        });
+        drop(n);
+        for child in get_children(s) {
+            prime |= self.stage_popup(&child);
+        }
+        prime
+    }
+}
+
+// 保留 Smithay 已安装的销毁钩子，待释放全部面锁后再析构旧缓冲和纹理。
+fn retire_view(s: &WlSurface, image: Option<&Lease>) {
+    if let Some(old) = with_renderer_surface_state(s, std::mem::take)
+        && let Some(image) = image
+        && old.buffer().is_some_and(|b| b.id() == image.id())
+    {
+        image.0.renderers.borrow_mut().push(old);
+    }
+}
+
+// 仅将未送出的菜单回调移回仍活的同一子面。后代的图和角色保持原状。
+fn reclaim_frames(s: &WlSurface) {
+    if let Some(local) = with_states(s, |st| st.data_map.get::<Local>().cloned()) {
+        let mut n = local.borrow_mut();
+        with_states(s, |st| {
+            let mut attrs = st.cached_state.get::<SurfaceAttributes>();
+            let frames = &mut attrs.current().frame_callbacks;
+            if !frames.is_empty() {
+                frames.append(&mut n.ready);
+                std::mem::swap(frames, &mut n.ready);
+            }
+        });
+    }
+    for child in get_children(s) {
+        reclaim_frames(&child);
+    }
+}
 fn unmap_role(s: &WlSurface) {
+    reclaim_frames(s);
     let Some(local) = with_states(s, |st| st.data_map.get::<Local>().cloned()) else {
         return;
     };
     let mut n = local.borrow_mut();
+    retire_view(s, n.image.as_ref());
     // 同父重建不能沿用旧图或抓取。已请求的回调归仍存活的 wl_surface。
     let mut ready = std::mem::take(&mut n.ready);
     for mut u in n.cached.drain(..) {
@@ -487,7 +636,9 @@ pub(super) fn forget_surface(s: &WlSurface) {
         unmap_role(&child);
     }
     if let Some(local) = with_states(s, |st| st.data_map.get::<Local>().cloned()) {
-        *local.borrow_mut() = Node::default();
+        let mut n = local.borrow_mut();
+        retire_view(s, n.image.as_ref());
+        *n = Node::default();
     }
 }
 
@@ -587,11 +738,20 @@ fn upload(root: &WlSurface, renderer: &mut GlesRenderer, changes: &mut InputChan
         let mut n = local.borrow_mut();
         if let Some(props) = n.uploading.take() {
             changes.refresh = true;
-            let texture = n.image.as_ref().filter(|b| b.is_alive()).and_then(|b| {
-                renderer
-                    .import_shm_buffer(b, None, &[])
-                    .map_err(|e| eprintln!("[Sky Mirror] 子面 SHM 导入失败 {e}"))
-                    .ok()
+            // Q → R 保留已导入的同一图，即使客户端已销毁协议缓冲对象。
+            let from_popup = if n.popup_dirty {
+                None
+            } else {
+                with_renderer_surface_state(&child, |st| st.texture(renderer.context_id()).cloned())
+                    .flatten()
+            };
+            let texture = from_popup.or_else(|| {
+                n.image.as_ref().filter(|b| b.is_alive()).and_then(|b| {
+                    renderer
+                        .import_shm_buffer(b, None, &[])
+                        .map_err(|e| eprintln!("[Sky Mirror] 子面 SHM 导入失败 {e}"))
+                        .ok()
+                })
             });
             n.texture = texture;
             if n.texture.is_some() {
@@ -601,6 +761,7 @@ fn upload(root: &WlSurface, renderer: &mut GlesRenderer, changes: &mut InputChan
                     .as_ref()
                     .is_some_and(|b| buffer_has_alpha(b) == Some(false));
             } else {
+                retire_view(&child, n.image.as_ref());
                 n.image = None;
                 changes.invalid.push(child.clone());
             }
@@ -1003,6 +1164,19 @@ impl Mapping {
     pub(super) fn displacement(self, delta: Pt) -> Pt {
         self.local(delta) - self.local(Pt::default())
     }
+}
+
+#[cfg(test)]
+pub(super) fn retained_views(s: &WlSurface) -> usize {
+    node(s)
+        .borrow()
+        .image
+        .as_ref()
+        .unwrap()
+        .0
+        .renderers
+        .borrow()
+        .len()
 }
 
 #[cfg(test)]

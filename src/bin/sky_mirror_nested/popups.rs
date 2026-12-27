@@ -7,7 +7,6 @@ use smithay::{
             Element,
             surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
         },
-        utils::on_commit_buffer_handler,
     },
     desktop::{
         PopupGrab, PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab,
@@ -296,11 +295,11 @@ impl NestedCompositor {
                 .iter()
                 .any(|p| p.wl_surface() == &parent)
             {
-                on_commit_buffer_handler::<Self>(surface);
+                self.popup_buffers(surface);
             }
             return;
         };
-        on_commit_buffer_handler::<Self>(surface);
+        self.popup_buffers(surface);
         if surface == &parent
             && !popup.is_initial_configure_sent()
             && let Err(error) = popup.send_configure()

@@ -14,7 +14,7 @@ use wayland_client::protocol::{
 struct BindSub(Arc<OnceLock<WlSubcompositor>>);
 impl Dispatch<wl_registry::WlRegistry, BindSub> for ClientEvents {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         registry: &wl_registry::WlRegistry,
         event: wl_registry::Event,
         bind: &BindSub,
@@ -22,11 +22,16 @@ impl Dispatch<wl_registry::WlRegistry, BindSub> for ClientEvents {
         q: &QueueHandle<Self>,
     ) {
         if let wl_registry::Event::Global {
-            name, interface, ..
+            name,
+            interface,
+            version,
         } = event
-            && interface == "wl_subcompositor"
         {
-            bind.0.set(registry.bind(name, 1, q, TestPixel)).unwrap();
+            if interface == "wl_subcompositor" {
+                bind.0.set(registry.bind(name, 1, q, TestPixel)).unwrap();
+            } else if interface == "wl_compositor" {
+                state.compositor = Some(registry.bind(name, version.min(4), q, ()));
+            }
         }
     }
 }
@@ -52,6 +57,7 @@ struct Tree {
     s: NestedCompositor,
     c: TestClient,
     root: wl_surface::WlSurface,
+    parent: xdg_surface::XdgSurface,
     sub: WlSubcompositor,
     x: wl_surface::WlSurface,
     role: WlSubsurface,
@@ -64,7 +70,7 @@ impl Tree {
         let bind = BindSub::default();
         let q = c.queue.handle();
         let _reg = c.conn.display().get_registry(&q, bind.clone());
-        let (root, _xdg, _top) = c.frame_window(&mut d, &mut s);
+        let (root, parent, _top) = c.frame_window(&mut d, &mut s);
         let sub = bind.0.get().unwrap().clone();
         let x = c.events.compositor.as_ref().unwrap().create_surface(&q, ());
         let role = sub.get_subsurface(&x, &root, &q, TestPixel);
@@ -76,6 +82,7 @@ impl Tree {
             s,
             c,
             root,
+            parent,
             sub,
             x,
             role,
@@ -278,6 +285,206 @@ fn detached_leaf_keeps_real_commits_and_ignores_pending_images() {
         gr.destroy();
         t.sync();
     }
+}
+
+// 同一子面换父，先前的请求仍归本面。菜单父抢交不可带出未交图。
+// 若裸父后来变成菜单，已交子图应交接给菜单且不得提前释放。
+#[test]
+fn popup_adoption_transfers_only_committed_child_content() {
+    use smithay::backend::renderer::test::DummyRenderer;
+    for bare in [false, true] {
+        let mut t = Tree::new();
+        let q = t.c.queue.handle();
+        let menu = t.bare();
+        let (image, released) = t.pixels(4, 4, 1);
+        let shell = t.c.events.shell.clone().unwrap();
+        let pos = shell.create_positioner(&q, ());
+        pos.set_size(8, 8);
+        pos.set_anchor_rect(0, 0, 1, 1);
+        let popup = || {
+            let xdg = shell.get_xdg_surface(&menu, &q, ());
+            xdg.get_popup(Some(&t.parent), &pos, &q, ())
+        };
+        let mut role = None;
+        if !bare {
+            role = Some(popup());
+        }
+        if bare {
+            t.role.destroy();
+        }
+        t.x.attach(Some(&image), 0, 0);
+        t.x.frame(&q, CallbackTag::Frame(92));
+        if !bare {
+            t.role.destroy();
+        }
+        let xr = t.bind(&t.x, &menu);
+        if bare {
+            t.x.commit();
+            role = Some(popup());
+        }
+        menu.commit();
+        assert!(t.sync().is_empty());
+        menu.attach(Some(&t.c.shm_buffer(8, 8)), 0, 0);
+        menu.commit();
+        assert!(t.sync().is_empty());
+        let draw = |t: &mut Tree| {
+            let placements = t.s.current_placements();
+            let n = t.s.popup_elements(&mut DummyRenderer, &placements).len();
+            t.s.complete_frame(FrameRecipients::new(), Ok(())).unwrap();
+            (n, t.sync())
+        };
+        if !bare {
+            assert_eq!(draw(&mut t), (1, vec![]));
+            t.x.commit();
+            menu.commit();
+            assert!(t.sync().is_empty());
+        }
+        assert_eq!(draw(&mut t), (2, vec![92]));
+        assert_eq!(released.0.load(Ordering::Relaxed), 0);
+        xr.destroy();
+        let _root = t.bind(&t.x, &t.root);
+        t.root.commit();
+        assert!(t.sync().is_empty());
+        assert_eq!(released.0.load(Ordering::Relaxed), 1);
+        assert!(content::ready_frames(&server_child(t.server_root())).is_empty());
+        role.unwrap().destroy();
+        t.sync();
+    }
+}
+
+// Q 不能穿过已交的中间面直接取 L 的新提交。Q → R → Q 保持 L 活图，
+// 即使客户端没有再次 attach，也只能在最后一个读者结束后归还。
+#[test]
+fn popup_adoption_respects_parent_cut_and_live_descendants() {
+    use smithay::backend::renderer::test::DummyRenderer;
+    let mut t = Tree::new();
+    let q = t.c.queue.handle();
+    let menu = t.bare();
+    let leaf = t.bare();
+    t.role.destroy();
+    let mid = t.bind(&t.x, &menu);
+    let lr = t.bind(&leaf, &t.x);
+    let (a, r) = t.pixels(4, 4, 1);
+    let (m, _) = t.pixels(8, 8, 2);
+    t.x.attach(Some(&m), 0, 0);
+    t.x.commit();
+    leaf.attach(Some(&a), 0, 0);
+    t.c.request_frames(&leaf, &[93]);
+    let shell = t.c.events.shell.clone().unwrap();
+    let pos = shell.create_positioner(&q, ());
+    pos.set_size(8, 8);
+    pos.set_anchor_rect(0, 0, 1, 1);
+    let xdg = shell.get_xdg_surface(&menu, &q, ());
+    let popup = xdg.get_popup(Some(&t.parent), &pos, &q, ());
+    menu.commit();
+    assert!(t.sync().is_empty());
+    menu.attach(Some(&t.c.shm_buffer(8, 8)), 0, 0);
+    let draw = |t: &mut Tree| {
+        menu.commit();
+        assert!(t.sync().is_empty());
+        let placements = t.s.current_placements();
+        let n = t.s.popup_elements(&mut DummyRenderer, &placements).len();
+        t.s.complete_frame(FrameRecipients::new(), Ok(())).unwrap();
+        (n, t.sync())
+    };
+    assert_eq!(draw(&mut t), (2, vec![]));
+    t.x.commit();
+    assert_eq!(draw(&mut t), (3, vec![93]));
+    mid.destroy();
+    let root = t.bind(&t.x, &t.root);
+    t.x.attach(Some(&t.c.test_pixel()), 0, 0);
+    t.x.commit();
+    t.root.commit();
+    assert!(t.sync().is_empty());
+    assert_eq!(r.0.load(Ordering::Relaxed), 0);
+    root.destroy();
+    let again = t.bind(&t.x, &menu);
+    t.x.attach(Some(&t.c.test_pixel()), 0, 0);
+    t.x.commit();
+    assert_eq!(draw(&mut t), (3, vec![]));
+    assert_eq!(r.0.load(Ordering::Relaxed), 0);
+    lr.destroy();
+    again.destroy();
+    popup.destroy();
+    t.sync();
+    assert_eq!(r.0.load(Ordering::Relaxed), 1);
+}
+
+// 普通面仍持有同一对象时，菜单反复挂图和清空不得累积已闲置的视图。
+// 跨面 release 交付没有协议计数保证，这里只检查项目的忙期保护。
+#[test]
+fn popup_reuses_a_busy_buffer_without_retaining_each_replacement() {
+    let mut t = Tree::new();
+    let q = t.c.queue.handle();
+    let (menu, shell) = t.c.xdg_surface();
+    let pos = t.c.events.shell.as_ref().unwrap().create_positioner(&q, ());
+    pos.set_size(4, 4);
+    pos.set_anchor_rect(0, 0, 1, 1);
+    let popup = shell.get_popup(Some(&t.parent), &pos, &q, ());
+    menu.commit();
+    t.sync();
+    let (a, r) = t.pixels(4, 4, 1);
+    t.x.attach(Some(&a), 0, 0);
+    t.x.commit();
+    t.root.commit();
+    t.sync();
+    let child = server_child(t.server_root());
+    menu.attach(Some(&t.c.shm_buffer(4, 4)), 0, 0);
+    menu.commit();
+    let previous = t.bare();
+    let old = t.bind(&previous, &menu);
+    for _ in 0..64 {
+        previous.attach(Some(&a), 0, 0);
+        previous.commit();
+        menu.commit();
+        previous.attach(None, 0, 0);
+        previous.commit();
+        menu.commit();
+        t.sync();
+        assert_eq!(r.0.load(Ordering::Relaxed), 0);
+    }
+    old.destroy();
+    let views = content::retained_views(&child);
+    assert!(views <= 1, "{views} idle renderer states");
+    // 同一对象改挂另一张面，无 damage，倍率与输入区取自新面。
+    let leaf = t.bare();
+    let role = t.bind(&leaf, &menu);
+    let empty =
+        t.c.events
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_region(&q, TestPixel);
+    leaf.set_input_region(Some(&empty));
+    leaf.set_buffer_scale(2);
+    leaf.attach(Some(&a), 0, 0);
+    leaf.commit();
+    menu.commit();
+    t.sync();
+    let surface = server_child(t.s.xdg_shell_state.popup_surfaces()[0].wl_surface());
+    let size = smithay::backend::renderer::utils::with_renderer_surface_state(&surface, |st| {
+        st.surface_size()
+    })
+    .flatten()
+    .unwrap();
+    assert_eq!((size.w, size.h), (2, 2));
+    assert!(with_states(&surface, |st| !st
+        .cached_state
+        .get::<SurfaceAttributes>()
+        .current()
+        .input_region
+        .as_ref()
+        .unwrap()
+        .contains((0, 0))));
+    role.destroy();
+    empty.destroy();
+    t.sync();
+    assert_eq!(r.0.load(Ordering::Relaxed), 0);
+    assert_eq!(content::retained_views(&child), 1);
+    t.role.destroy();
+    popup.destroy();
+    t.sync();
+    assert!(r.0.load(Ordering::Relaxed) > 0);
 }
 
 #[test]
