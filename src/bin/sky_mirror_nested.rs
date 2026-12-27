@@ -64,7 +64,9 @@ mod linux_nested {
         input::{
             Seat, SeatHandler, SeatState,
             keyboard::{FilterResult, XkbConfig},
-            pointer::{AxisFrame, ButtonEvent, ClickGrab, MotionEvent},
+            pointer::{
+                AxisFrame, ButtonEvent, ClickGrab, Focus, GrabStartData, MotionEvent, PointerHandle,
+            },
         },
         output::{Mode, Output, PhysicalProperties, Subpixel},
         reexports::{
@@ -96,8 +98,8 @@ mod linux_nested {
             selection::{
                 SelectionHandler,
                 data_device::{
-                    ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
-                    set_data_device_focus,
+                    ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, DnDGrab,
+                    ServerDndGrabHandler, set_data_device_focus,
                 },
             },
             shell::xdg::{
@@ -410,6 +412,53 @@ mod linux_nested {
         _client_id: Option<WlClientId>,
     }
 
+    // 仅在 cancel_pointer_buttons 的同步调用栈中隔离 Seat 配平事件。
+    // Focus::Clear 先送 leave。公开 unset_grab 会恢复旧 pending_focus，故在
+    // 最后一次 frame 内用内部句柄退出，不转发按钮、空帧或中间焦点。
+    mod cancel_grab {
+        use super::NestedCompositor as State;
+        use smithay::input::pointer::*;
+        use smithay::utils::Serial;
+
+        pub(super) struct Cancel(pub GrabStartData<State>, pub Serial, pub u32);
+
+        macro_rules! ignore {
+            ($($name:ident($($arg:ty),*)),*) => {
+                $(fn $name(&mut self, _: &mut State, _: &mut PointerInnerHandle<'_, State>, $(_: $arg),*) {})*
+            };
+        }
+
+        impl PointerGrab<State> for Cancel {
+            fn start_data(&self) -> &GrabStartData<State> {
+                &self.0
+            }
+
+            fn frame(&mut self, data: &mut State, handle: &mut PointerInnerHandle<'_, State>) {
+                let (serial, time) = (self.1, self.2);
+                handle.unset_grab(self, data, serial, time, false);
+            }
+
+            fn unset(&mut self, _: &mut State) {}
+
+            ignore!(
+                button(&ButtonEvent),
+                motion(Option<super::PointerTarget>, &MotionEvent),
+                relative_motion(Option<super::PointerTarget>, &RelativeMotionEvent),
+                axis(AxisFrame),
+                gesture_swipe_begin(&GestureSwipeBeginEvent),
+                gesture_swipe_update(&GestureSwipeUpdateEvent),
+                gesture_swipe_end(&GestureSwipeEndEvent),
+                gesture_pinch_begin(&GesturePinchBeginEvent),
+                gesture_pinch_update(&GesturePinchUpdateEvent),
+                gesture_pinch_end(&GesturePinchEndEvent),
+                gesture_hold_begin(&GestureHoldBeginEvent),
+                gesture_hold_end(&GestureHoldEndEvent)
+            );
+        }
+    }
+
+    type PointerTarget = (WlSurface, Point<f64, Logical>);
+
     /// Sky Mirror Nested 合成器运行时状态。
     struct NestedCompositor {
         compositor_state: CompositorState,
@@ -432,6 +481,8 @@ mod linux_nested {
         host_focused: bool,
         dragging_divider: bool,
         divider_drag_button: Option<u32>,
+        // 仅记录交给此 Seat、尚待配平的按键。焦点及抓取仍以 Smithay 为准。
+        seat_buttons: SmallVec<[u32; 4]>,
         pending_spawn: Option<PendingSpawn>,
 
         windows: HashMap<WindowId, ManagedWindow>,
@@ -527,6 +578,7 @@ mod linux_nested {
                 host_focused: true,
                 dragging_divider: false,
                 divider_drag_button: None,
+                seat_buttons: SmallVec::new(),
                 pending_spawn: None,
                 config,
                 anim: CardAnimationEngine::new(),
@@ -603,6 +655,10 @@ mod linux_nested {
 
         /// 根据最新布局向所有受管窗口同步尺寸与 `Activated` 状态，并更新动画目标矩形。
         fn sync_layout_and_configure(&mut self) {
+            self.sync_layout_after_change(None);
+        }
+
+        fn sync_layout_after_change(&mut self, pressed_on: Option<PointerTarget>) {
             if self.anim.is_animating() {
                 self.anim
                     .retain_workspace_flips(self.core.compositor.current_workspace());
@@ -690,7 +746,8 @@ mod linux_nested {
             self.reconcile_popups();
             self.sync_keyboard_focus();
             // 布局会在静止指针下移动或隐藏窗口，下一次点击不会自带 motion。
-            self.sync_pointer_focus();
+            self.revoke_stale_click(Some(&placed_sizes));
+            self.retarget_pointer(pressed_on);
             self.needs_redraw = true;
         }
 
@@ -722,11 +779,19 @@ mod linux_nested {
         }
 
         fn sync_pointer_focus(&mut self) {
+            self.revoke_stale_click(None);
+            self.retarget_pointer(None);
+        }
+
+        fn retarget_pointer(&mut self, pressed_on: Option<PointerTarget>) {
             let under = self
                 .host_focused
                 .then(|| self.surface_under(self.pointer_location))
                 .flatten();
-            self.send_pointer_motion(under, 0);
+            // 仅点击切换键盘焦点且目标和原点未变时，避免多余的 motion 和 frame。
+            if pressed_on.is_none() || pressed_on != under {
+                self.send_pointer_motion(under, 0);
+            }
         }
 
         fn send_pointer_motion(
@@ -1103,7 +1168,18 @@ mod linux_nested {
         fn clear_host_focus(&mut self) {
             self.clear_input_state();
             self.host_focused = false;
+            let drag = self.seat.get_pointer().and_then(|p| {
+                let serial = p.with_grab(|s, g| g.is::<DnDGrab<Self>>().then_some(s))??;
+                Some((p, serial))
+            });
+            // DnDGrab::unset 会按当前 offer 决定是否投放。必须先通过失焦同步
+            // 给原拖放发送 motion(None)，使目标 leave 并撤销已协商的 offer。
             self.sync_layout_and_configure();
+            if let Some((p, serial)) = drag
+                && p.with_grab(|s, g| s == serial && g.is::<DnDGrab<Self>>()) == Some(true)
+            {
+                self.cancel_pointer_buttons(&p);
+            }
         }
 
         /// 宿主窗口恢复焦点时恢复 Activated、keyboard focus 和 pointer focus。
@@ -1150,6 +1226,12 @@ mod linux_nested {
                     );
                 }
                 SmithayInputEvent::PointerAxis { event } => {
+                    if self.revoke_stale_click(None) {
+                        self.retarget_pointer(None);
+                    }
+                    if !self.host_focused {
+                        return;
+                    }
                     let vertical = event
                         .amount_v120(Axis::Vertical)
                         .filter(|delta| *delta != 0.0)
@@ -1192,58 +1274,130 @@ mod linux_nested {
         /// Winit 已将宿主坐标变换到输出坐标。拖动分隔条时由布局同步处理指针。
         fn handle_pointer_motion(&mut self, pos: Point<f64, Logical>, time: u32) {
             self.pointer_location = pos;
+            self.revoke_stale_click(None);
+            if !self.host_focused {
+                return;
+            }
             if self.dragging_divider {
                 self.update_divider_drag();
                 return;
             }
             self.send_pointer_motion(self.surface_under(pos), time);
         }
+        /// 只复制 Smithay 的隐式抓取快照，空起点也要保留到末放。锁内不可重入。
+        fn click_start(&self) -> Option<GrabStartData<Self>> {
+            self.seat.get_pointer()?.with_grab(|_, grab| {
+                grab.is::<ClickGrab<Self>>()
+                    .then(|| grab.start_data().clone())
+            })?
+        }
 
-        /// 只读取隐式抓取的起点。with_grab 持锁，焦点查询必须在返回后进行。
-        fn click_start(&self) -> Option<(WlSurface, Point<f64, Logical>)> {
-            let pointer = self.seat.get_pointer()?;
-            if !self.host_focused
-                || pointer.with_grab(|_, grab| grab.is::<ClickGrab<Self>>()) != Some(true)
-            {
-                return None;
+        /// 只由失效的 ClickGrab、无主的残键或核准序号的菜单和拖放收尾调用。
+        fn cancel_pointer_buttons(&mut self, pointer: &PointerHandle<Self>) {
+            let serial = SERIAL_COUNTER.next_serial();
+            let time = self.start_time.elapsed().as_millis() as u32;
+            let start = GrabStartData {
+                focus: None,
+                button: self.seat_buttons.first().copied().unwrap_or_default(),
+                location: self.pointer_location,
+            };
+            self.forget_press();
+            pointer.set_grab(
+                self,
+                cancel_grab::Cancel(start, serial, time),
+                serial,
+                Focus::Clear,
+            );
+            // 必须经外层 button 才会更新 Smithay 的 pressed_buttons。
+            for button in std::mem::take(&mut self.seat_buttons) {
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        button,
+                        state: ButtonState::Released,
+                        serial: SERIAL_COUNTER.next_serial(),
+                        time,
+                    },
+                );
             }
-            let focus = pointer.grab_start_data()?.focus?;
-            (pointer.current_focus().as_ref() == Some(&focus.0)).then_some(focus)
+            pointer.frame(self);
+        }
+
+        /// 失焦时立即撤销。表面仍活不代表顶层角色、弹窗或可见布局仍有效。
+        fn revoke_stale_click(&mut self, placed: Option<&[(WindowId, (i32, i32))]>) -> bool {
+            if self.seat_buttons.is_empty() {
+                return false;
+            }
+            let Some(pointer) = self.seat.get_pointer() else {
+                return false;
+            };
+            if let Some(start) = self.click_start() {
+                if self.host_focused
+                    && pointer.current_focus().as_ref() == start.focus.as_ref().map(|v| &v.0)
+                    && start.focus.is_none_or(|(surface, _)| {
+                        self.click_owner(&surface).is_some_and(|id| {
+                            // 可见性变化在布局同步时处理。高频物理输入只核对表面身份。
+                            placed.is_none_or(|sizes| sizes.iter().any(|(win, _)| *win == id))
+                        })
+                    })
+                {
+                    return false;
+                }
+            } else if pointer.is_grabbed() {
+                // 菜单和拖放有各自的交接协议，不能仅凭当前焦点为空判失效。
+                return false;
+            }
+            // Smithay 也可能已因起点死亡撤抓，但仍有旧按键留在 Seat。
+            self.cancel_pointer_buttons(&pointer);
+            true
         }
 
         fn handle_pointer_button(&mut self, button: u32, state: ButtonState, time: u32) {
-            let serial = SERIAL_COUNTER.next_serial();
+            if self.revoke_stale_click(None) {
+                self.retarget_pointer(None);
+            }
+            let Some(pointer) = self.seat.get_pointer() else {
+                return;
+            };
             let click = self.click_start();
             if state == ButtonState::Pressed {
-                // 菜单可以跨槽。有效抓取下追加按键仍送起点，不能抢走分隔条或键盘。
-                let held = click
-                    .as_ref()
-                    .and_then(|(surface, _)| self.click_owner(surface))
-                    .is_some_and(|id| {
-                        self.current_placements()
-                            .iter()
-                            .any(|(_, win, _)| *win == id)
-                    });
-                if !held && self.popup_under(self.pointer_location).is_none() {
+                if !self.host_focused
+                    || self.seat_buttons.contains(&button)
+                    || self.divider_drag_button == Some(button)
+                {
+                    return;
+                }
+                // 隐式抓取（含空起点）与拖放都不能让追加键启动桌面交互。
+                if (!pointer.is_grabbed() || self.owns_popup_pointer(&pointer))
+                    && self.popup_under(self.pointer_location).is_none()
+                {
                     if self.popup_owner().is_none() && self.begin_divider_drag(button) {
                         return;
                     }
-                    if let Some(slot) = self.slot_at(self.pointer_location)
+                    if let Some((slot, target)) = self.toplevel_under(self.pointer_location)
                         && self.core.compositor.focus.slot != slot
                     {
+                        let pressed_on = (!pointer.is_grabbed()
+                            && pointer.current_focus().as_ref() == Some(&target.0))
+                        .then_some(target);
                         self.core.dispatch_action(Action::FocusSlot(slot));
-                        self.sync_layout_and_configure();
+                        self.sync_layout_after_change(pressed_on);
                     }
                 }
+                // 先由旧菜单配平，再登记新目标。分隔条消费的按下不进入此表。
+                self.seat_buttons.push(button);
             } else if divider_release_owned(self.divider_drag_button, button) {
                 self.dragging_divider = false;
                 self.divider_drag_button = None;
                 return;
+            } else if let Some(index) = self.seat_buttons.iter().position(|&code| code == button) {
+                self.seat_buttons.remove(index);
+            } else {
+                // 无主迟放既不投递，也不能结束新抓取或制造空帧。
+                return;
             }
 
-            let Some(pointer) = self.seat.get_pointer() else {
-                return;
-            };
+            let serial = SERIAL_COUNTER.next_serial();
             if state == ButtonState::Pressed {
                 self.remember_press(serial, pointer.current_focus());
             }
@@ -1258,26 +1412,22 @@ mod linux_nested {
             );
             pointer.frame(self);
 
-            // Smithay 最后松开时不恢复 pending_focus。先送完释放，再按现布局命中；
-            // 同一表面在布局变化后局部原点可能不同。普通原地单击无需额外 motion。
+            // 正常末放先投原目标，再更新静止命中。同一点不额外发送 motion。
             if state == ButtonState::Released
-                && let Some((surface, _)) = &click
+                && let Some(start) = click
                 && !pointer.is_grabbed()
-                && let Some(id) = self.click_owner(surface)
             {
-                let placements = self.current_placements();
-                if !placements.iter().any(|(_, win, _)| *win == id) {
-                    return;
-                }
-                let pos = self.pointer_location;
-                let under = self
-                    .popup_under(pos)
-                    .or_else(|| self.toplevel_under(pos, &placements))
-                    .filter(|(surface, _)| self.click_owner(surface).is_some());
-                if under != click {
+                let under = self.surface_under(self.pointer_location);
+                if under != start.focus {
                     self.send_pointer_motion(under, time);
                 }
             }
+        }
+
+        fn pointer_window(&self, id: WindowId) -> Option<&ManagedWindow> {
+            self.windows.get(&id).filter(|w| {
+                !w.explicitly_unmapped && w.toplevel.alive() && w.toplevel.wl_surface().is_alive()
+            })
         }
 
         /// 当前工作区是否处于 Split 布局。
@@ -1326,35 +1476,18 @@ mod linux_nested {
             self.needs_redraw = true;
         }
 
-        fn slot_at(&self, pos: Point<f64, Logical>) -> Option<u8> {
-            self.current_placements()
-                .into_iter()
-                .rev()
-                .find(|(_, _, rect)| pointer_point_in_rect(pos, *rect))
-                .map(|(slot, _, _)| slot)
-        }
-
-        fn surface_under(
-            &self,
-            pos: Point<f64, Logical>,
-        ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        fn surface_under(&self, pos: Point<f64, Logical>) -> Option<PointerTarget> {
             self.popup_under(pos)
-                .or_else(|| self.toplevel_under(pos, &self.current_placements()))
+                .or_else(|| self.toplevel_under(pos).map(|(_, target)| target))
         }
 
-        fn toplevel_under(
-            &self,
-            pos: Point<f64, Logical>,
-            placements: &[(u8, WindowId, Rect)],
-        ) -> Option<(WlSurface, Point<f64, Logical>)> {
-            for (_, win_id, rect) in placements.iter().rev() {
-                if pointer_point_in_rect(pos, *rect) {
-                    if let Some(managed) = self.windows.get(win_id) {
-                        return Some((
-                            managed.toplevel.wl_surface().clone(),
-                            (rect.x as f64, rect.y as f64).into(),
-                        ));
-                    }
+        fn toplevel_under(&self, pos: Point<f64, Logical>) -> Option<(u8, PointerTarget)> {
+            for (slot, win_id, rect) in self.current_placements().into_iter().rev() {
+                if pointer_point_in_rect(pos, rect)
+                    && let Some(managed) = self.pointer_window(win_id)
+                {
+                    let origin = (rect.x as f64, rect.y as f64).into();
+                    return Some((slot, (managed.toplevel.wl_surface().clone(), origin)));
                 }
             }
             None
@@ -1708,6 +1841,7 @@ mod linux_nested {
                 return;
             };
 
+            let was_unmapped = managed.explicitly_unmapped;
             let configure_remap = with_states(surface, |states| {
                 let mut attrs = states.cached_state.get::<SurfaceAttributes>();
                 let current = attrs.current();
@@ -1744,6 +1878,26 @@ mod linux_nested {
             if configure_remap && managed.toplevel.alive() && surface.is_alive() {
                 managed.toplevel.reset_initial_configure_sent();
                 managed.toplevel.send_configure();
+            }
+
+            // 退出 with_states 再访问 Seat。解映时旧角色仍存活，重挂时可能没有新运动。
+            if managed.explicitly_unmapped != was_unmapped {
+                let menu = self.popup_owner();
+                self.reconcile_popups();
+                if menu != self.popup_owner() {
+                    self.sync_keyboard_focus();
+                }
+                self.revoke_stale_click(None);
+                if self.host_focused
+                    && let Some(p) = self.seat.get_pointer()
+                    && self.click_start().is_none()
+                {
+                    let under = self.surface_under(self.pointer_location);
+                    if p.is_grabbed() || p.current_focus().as_ref() != under.as_ref().map(|v| &v.0)
+                    {
+                        self.send_pointer_motion(under, 0);
+                    }
+                }
             }
 
             self.needs_redraw = true;
@@ -3740,18 +3894,30 @@ mod linux_nested {
         }
 
         // 两条独立连接。只给这组测试绑定 v5，逐连接检查真实的 wl_pointer.frame。
-        fn split_pointer_pair() -> (Display<NestedCompositor>, NestedCompositor, [TestClient; 2]) {
+        type PointerWindow = (
+            wl_surface::WlSurface,
+            xdg_surface::XdgSurface,
+            xdg_toplevel::XdgToplevel,
+        );
+        fn split_pointer_pair() -> (
+            Display<NestedCompositor>,
+            NestedCompositor,
+            [TestClient; 2],
+            PointerWindow,
+        ) {
             let (mut d, mut s) = server();
             s.config.animation.enabled = false;
             alt(&mut s, XKB_KEY_G);
+            let mut first = None;
             let mut clients = std::array::from_fn(|_| {
                 let mut c = TestClient::connect_with_frames(&mut d, &mut s, true);
                 let seat = c.events.seat.as_ref().unwrap();
                 seat.get_pointer(&c.queue.handle(), ());
                 seat.get_keyboard(&c.queue.handle(), ());
-                let (surface, _, _) = c.frame_window(&mut d, &mut s);
+                let (surface, shell, top) = c.frame_window(&mut d, &mut s);
                 surface.attach(Some(&c.test_pixel()), 0, 0);
                 surface.commit();
+                first.get_or_insert((surface, shell, top));
                 c.sync_frames(&mut d, &mut s);
                 c
             });
@@ -3762,7 +3928,320 @@ mod linux_nested {
                 c.sync_frames(&mut d, &mut s);
                 c.events.pointer_events.clear();
             }
-            (d, s, clients)
+            (d, s, clients, first.unwrap())
+        }
+
+        #[test]
+        fn pointer_cancel_loss_drains_all_buttons_before_refocus() {
+            use ButtonState::{Pressed, Released};
+            use wl_pointer::Event::{Button, Enter, Frame, Leave};
+            let (mut d, mut s, [mut a, mut b], _) = split_pointer_pair();
+            let p = s.seat.get_pointer().unwrap();
+            s.handle_pointer_button(BTN_LEFT, Pressed, 2);
+            s.handle_pointer_button(273, Pressed, 3);
+            s.handle_pointer_motion((600., 120.).into(), 4);
+            a.sync_frames(&mut d, &mut s);
+            a.events.pointer_events.clear();
+            s.clear_host_focus();
+            assert!(!p.is_grabbed() && p.current_focus().is_none());
+            s.handle_pointer_motion((600., 120.).into(), 5);
+            s.handle_pointer_button(274, Pressed, 6);
+            assert!(!p.is_grabbed() && s.core.compositor.focus.slot == 0);
+            a.sync_frames(&mut d, &mut s);
+            b.sync_frames(&mut d, &mut s);
+            assert!(matches!(
+                a.events.pointer_events.as_slice(),
+                [Leave { .. }, Frame]
+            ));
+            assert!(b.events.pointer_events.is_empty());
+            s.restore_host_focus();
+            b.sync_frames(&mut d, &mut s);
+            assert!(matches!(
+                b.events.pointer_events.as_slice(),
+                [Enter { .. }, Frame]
+            ));
+            s.handle_pointer_button(274, Pressed, 7);
+            b.sync_frames(&mut d, &mut s);
+            assert!(matches!(
+                b.events.pointer_events.as_slice(),
+                [
+                    Enter { .. },
+                    Frame,
+                    Button {
+                        button: 274,
+                        time: 7,
+                        ..
+                    },
+                    Frame
+                ]
+            ));
+            b.events.pointer_events.clear();
+            s.handle_pointer_button(274, Pressed, 8);
+            s.handle_pointer_button(BTN_LEFT, Released, 9);
+            assert!(p.is_grabbed());
+            // 旧右键永不回来，中键依然必须独立结束抓取。
+            s.handle_pointer_button(274, Released, 10);
+            assert!(!p.is_grabbed());
+            b.sync_frames(&mut d, &mut s);
+            assert!(matches!(
+                b.events.pointer_events.as_slice(),
+                [
+                    Button {
+                        button: 274,
+                        time: 10,
+                        ..
+                    },
+                    Frame
+                ]
+            ));
+        }
+
+        #[test]
+        fn pointer_cancel_unmap_or_role_loss_precedes_the_next_input() {
+            use ButtonState::{Pressed, Released};
+            use wl_pointer::Event::{Enter, Frame, Leave};
+            for unmap in [true, false] {
+                let (mut d, mut s, [mut a, mut b], (root, _, top)) = split_pointer_pair();
+                let p = s.seat.get_pointer().unwrap();
+                let id = s.core.compositor.focus.window.unwrap();
+                s.handle_pointer_button(BTN_LEFT, Pressed, 2);
+                if !unmap {
+                    s.handle_pointer_motion((600., 120.).into(), 3);
+                }
+                a.sync_frames(&mut d, &mut s);
+                a.events.pointer_events.clear();
+                if unmap {
+                    root.attach(None, 0, 0);
+                    root.commit();
+                } else {
+                    top.destroy();
+                }
+                a.sync_frames(&mut d, &mut s);
+                b.sync_frames(&mut d, &mut s);
+                assert!(!p.is_grabbed());
+                assert!(matches!(
+                    a.events.pointer_events.as_slice(),
+                    [Leave { .. }, Frame]
+                ));
+                if unmap {
+                    assert!(s.windows[&id].explicitly_unmapped);
+                    assert!(
+                        p.current_focus().is_none()
+                            && s.surface_under(s.pointer_location).is_none()
+                    );
+                    root.commit();
+                    a.sync_frames(&mut d, &mut s);
+                    root.attach(Some(&a.test_pixel()), 0, 0);
+                    root.commit();
+                    a.sync_frames(&mut d, &mut s);
+                    assert_eq!(
+                        p.current_focus().as_ref(),
+                        Some(s.windows[&id].toplevel.wl_surface())
+                    );
+                    a.events.pointer_events.clear();
+                } else {
+                    assert!(!s.windows.contains_key(&id));
+                    assert!(matches!(
+                        b.events.pointer_events.as_slice(),
+                        [Enter { .. }, Frame]
+                    ));
+                    b.events.pointer_events.clear();
+                }
+                s.handle_pointer_button(BTN_LEFT, Released, 4);
+                a.sync_frames(&mut d, &mut s);
+                b.sync_frames(&mut d, &mut s);
+                assert!(b.events.pointer_events.is_empty());
+                assert!(
+                    !a.events
+                        .pointer_events
+                        .iter()
+                        .any(|e| matches!(e, wl_pointer::Event::Button { .. }))
+                );
+            }
+        }
+
+        #[test]
+        fn pointer_cancel_hidden_or_disconnected_owner_needs_no_late_release() {
+            use ButtonState::{Pressed, Released};
+            use wl_pointer::Event::{Button, Frame};
+            for disconnect in [true, false] {
+                let (mut d, mut s, [a, mut b], window) = split_pointer_pair();
+                let p = s.seat.get_pointer().unwrap();
+                s.handle_pointer_button(BTN_LEFT, Pressed, 2);
+                s.handle_pointer_motion((600., 120.).into(), 3);
+                if disconnect {
+                    drop((window, a));
+                    b.sync_frames(&mut d, &mut s);
+                    s.prune_disconnected_windows();
+                    assert_eq!(s.windows.len(), 1);
+                } else {
+                    alt(&mut s, XKB_KEY_2);
+                    assert!(p.is_grabbed());
+                    alt(&mut s, XKB_KEY_F);
+                    assert_eq!(s.windows.len(), 2);
+                }
+                assert!(!p.is_grabbed());
+                assert_eq!(
+                    p.current_focus().unwrap().client().unwrap().id(),
+                    b.server_id
+                );
+                b.sync_frames(&mut d, &mut s);
+                b.events.pointer_events.clear();
+                s.handle_pointer_button(273, Pressed, 4);
+                s.handle_pointer_button(273, Released, 5);
+                assert!(!p.is_grabbed());
+                s.handle_pointer_button(BTN_LEFT, Released, 6);
+                b.sync_frames(&mut d, &mut s);
+                assert!(matches!(
+                    b.events.pointer_events.as_slice(),
+                    [
+                        Button {
+                            button: 273,
+                            time: 4,
+                            ..
+                        },
+                        Frame,
+                        Button {
+                            button: 273,
+                            time: 5,
+                            ..
+                        },
+                        Frame
+                    ]
+                ));
+            }
+        }
+
+        #[test]
+        fn pointer_cancel_empty_start_and_divider_never_lend_releases() {
+            use ButtonState::{Pressed, Released};
+            use wl_pointer::Event::{Enter, Frame};
+            let (mut d, mut s, [_a, mut b], _) = split_pointer_pair();
+            s.handle_pointer_motion((1., 120.).into(), 2);
+            s.handle_pointer_button(273, Pressed, 3);
+            s.handle_pointer_motion((600., 120.).into(), 4);
+            s.handle_pointer_button(BTN_LEFT, Pressed, 5);
+            s.handle_pointer_button(273, Released, 6);
+            s.handle_pointer_button(BTN_LEFT, Released, 7);
+            assert_eq!(s.core.compositor.focus.slot, 0);
+            b.sync_frames(&mut d, &mut s);
+            assert!(matches!(
+                b.events.pointer_events.as_slice(),
+                [Enter { .. }, Frame]
+            ));
+            s.handle_pointer_motion((400., 120.).into(), 8);
+            s.handle_pointer_button(BTN_LEFT, Pressed, 9);
+            assert!(s.dragging_divider);
+            s.clear_host_focus();
+            s.restore_host_focus();
+            s.handle_pointer_motion((600., 120.).into(), 10);
+            b.sync_frames(&mut d, &mut s);
+            b.events.pointer_events.clear();
+            s.handle_pointer_button(BTN_LEFT, Released, 11);
+            b.sync_frames(&mut d, &mut s);
+            assert!(b.events.pointer_events.is_empty());
+        }
+
+        #[test]
+        fn pointer_cancel_menu_switch_balances_only_the_previous_owner() {
+            use ButtonState::{Pressed, Released};
+            use wl_pointer::Event::{Button, Enter, Frame};
+            let (mut d, mut s, [mut a, mut b], (_, parent, _)) = split_pointer_pair();
+            let p = s.seat.get_pointer().unwrap();
+            s.handle_pointer_button(273, Pressed, 2);
+            a.sync_frames(&mut d, &mut s);
+            let [
+                Button {
+                    serial,
+                    button: 273,
+                    ..
+                },
+                Frame,
+            ] = a.events.pointer_events[..]
+            else {
+                panic!("missing press")
+            };
+            let q = a.queue.handle();
+            let pos = a.events.shell.as_ref().unwrap().create_positioner(&q, ());
+            pos.set_size(64, 24);
+            pos.set_anchor_rect(4, 4, 20, 12);
+            let (surface, shell) = a.xdg_surface();
+            let popup = shell.get_popup(Some(&parent), &pos, &q, ());
+            popup.grab(a.events.seat.as_ref().unwrap(), serial);
+            surface.commit();
+            a.sync_frames(&mut d, &mut s);
+            assert!(s.popup_owner().is_some() && p.has_grab(serial.into()));
+            s.handle_pointer_motion((600., 120.).into(), 3);
+            s.handle_pointer_button(BTN_LEFT, Pressed, 4);
+            s.handle_pointer_button(BTN_LEFT, Released, 5);
+            assert!(!p.is_grabbed() && s.popup_owner().is_none());
+            s.handle_pointer_button(273, Released, 6);
+            a.sync_frames(&mut d, &mut s);
+            b.sync_frames(&mut d, &mut s);
+            assert_eq!(a.events.popup_done, 1);
+            assert_eq!(s.core.compositor.focus.slot, 1);
+            let events = &b.events.pointer_events;
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [
+                        Enter { .. },
+                        Frame,
+                        Button {
+                            button: BTN_LEFT,
+                            time: 4,
+                            ..
+                        },
+                        Frame,
+                        Button {
+                            button: BTN_LEFT,
+                            time: 5,
+                            ..
+                        },
+                        Frame
+                    ]
+                ),
+                "{events:?}"
+            );
+        }
+
+        #[test]
+        fn pointer_cancel_does_not_take_over_an_active_drag() {
+            use wl_pointer::Event::{Button, Frame};
+            let (mut d, mut s, [mut a, _b], (root, _, _)) = split_pointer_pair();
+            let p = s.seat.get_pointer().unwrap();
+            let device = a.bind_data_device();
+            s.handle_pointer_button(BTN_LEFT, ButtonState::Pressed, 2);
+            a.sync_frames(&mut d, &mut s);
+            let [Button { serial, .. }, Frame] = a.events.pointer_events[..] else {
+                panic!("missing press")
+            };
+            device.start_drag(None, &root, None, serial);
+            a.sync_frames(&mut d, &mut s);
+            s.handle_pointer_motion((600., 120.).into(), 3);
+            s.handle_pointer_button(273, ButtonState::Released, 4);
+            assert_eq!(
+                p.with_grab(|id, g| id == serial.into() && g.is::<DnDGrab<NestedCompositor>>()),
+                Some(true)
+            );
+            s.handle_pointer_button(BTN_LEFT, ButtonState::Released, 5);
+            assert!(!p.is_grabbed());
+            s.handle_pointer_motion((100., 120.).into(), 6);
+            a.sync_frames(&mut d, &mut s);
+            a.events.pointer_events.clear();
+            s.handle_pointer_button(BTN_LEFT, ButtonState::Pressed, 7);
+            a.sync_frames(&mut d, &mut s);
+            let [Button { serial, .. }, Frame] = a.events.pointer_events[..] else {
+                panic!("missing second press")
+            };
+            device.start_drag(None, &root, None, serial);
+            a.sync_frames(&mut d, &mut s);
+            assert_eq!(
+                p.with_grab(|_, g| g.is::<DnDGrab<NestedCompositor>>()),
+                Some(true)
+            );
+            s.clear_host_focus();
+            assert!(!p.is_grabbed() && p.current_focus().is_none());
         }
 
         #[test]
@@ -3777,7 +4256,7 @@ mod linux_nested {
                 (BTN_LEFT, Some(RIGHT), BTN_LEFT),
                 (BTN_LEFT, Some(RIGHT), RIGHT),
             ] {
-                let (mut d, mut s, mut clients) = split_pointer_pair();
+                let (mut d, mut s, mut clients, _) = split_pointer_pair();
                 let pointer = s.seat.get_pointer().unwrap();
                 s.handle_pointer_button(first, Pressed, 2);
                 assert!(s.click_start().is_some());
@@ -3853,7 +4332,7 @@ mod linux_nested {
         #[test]
         fn click_grab_refreshes_local_coordinates_only_when_origin_changes() {
             use wl_pointer::Event::{Button, Frame, Motion};
-            let (mut d, mut s, [mut a, mut b]) = split_pointer_pair();
+            let (mut d, mut s, [mut a, mut b], _) = split_pointer_pair();
             s.handle_pointer_button(BTN_LEFT, ButtonState::Pressed, 2);
             s.handle_pointer_button(BTN_LEFT, ButtonState::Released, 3);
             a.sync_frames(&mut d, &mut s);
@@ -3939,7 +4418,7 @@ mod linux_nested {
                 s.handle_pointer_motion((x, 120.).into(), time);
                 s.handle_pointer_button(BTN_LEFT, Pressed, time + 1);
                 assert!(!s.dragging_divider);
-                assert_eq!(s.click_start().unwrap().0, original);
+                assert_eq!(s.click_start().unwrap().focus.unwrap().0, original);
                 s.handle_pointer_button(BTN_LEFT, Released, time + 2);
             }
             s.handle_pointer_motion((470.5, 21.5).into(), 9);

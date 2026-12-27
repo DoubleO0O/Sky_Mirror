@@ -65,8 +65,18 @@ impl NestedCompositor {
                 let parent = find_popup_root_surface(&popup).ok()?;
                 self.surface_to_window.get(&parent.id()).copied()
             })?;
-        let window = self.windows.get(&id)?;
-        (!window.explicitly_unmapped && window.toplevel.alive()).then_some(id)
+        self.pointer_window(id).map(|_| id)
+    }
+
+    pub(super) fn forget_press(&mut self) {
+        self.popups.press = None;
+    }
+
+    pub(super) fn owns_popup_pointer(&self, pointer: &PointerHandle<Self>) -> bool {
+        self.popups.active.as_ref().is_some_and(|(_, grab)| {
+            let serial = grab.serial();
+            pointer.with_grab(|s, g| s == serial && g.is::<PopupPointerGrab<Self>>()) == Some(true)
+        })
     }
 
     /// GTK 可在按钮释放后才发出 grab，请求中仍携带按下时的 serial。
@@ -206,11 +216,7 @@ impl NestedCompositor {
         if let Some(p) = self.seat.get_pointer().filter(|p| {
             p.with_grab(|s, g| s == serial && g.is::<PopupPointerGrab<Self>>()) == Some(true)
         }) {
-            p.unset_grab(
-                self,
-                SERIAL_COUNTER.next_serial(),
-                self.start_time.elapsed().as_millis() as u32,
-            );
+            self.cancel_pointer_buttons(&p);
         }
         self.needs_redraw = true;
     }
@@ -222,7 +228,7 @@ impl NestedCompositor {
             .compositor
             .focus
             .window
-            .filter(|_| self.host_focused);
+            .filter(|id| self.host_focused && self.pointer_window(*id).is_some());
         if self.popups.press.is_some_and(|(id, _)| focused != Some(id)) {
             self.popups.press = None;
         }
@@ -326,6 +332,7 @@ impl NestedCompositor {
             .into_iter()
             .find_map(|(surface, origin)| {
                 under_from_surface_tree(&surface, pos, origin, WindowSurfaceType::ALL)
+                    .filter(|(s, _)| self.click_owner(s).is_some())
                     .map(|(s, p)| (s, p.to_f64()))
             })
     }
