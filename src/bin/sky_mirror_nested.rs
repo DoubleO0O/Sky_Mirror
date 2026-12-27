@@ -488,6 +488,8 @@ mod linux_nested {
         // 仅记录交给此 Seat、尚待配平的按键。焦点及抓取仍以 Smithay 为准。
         seat_buttons: SmallVec<[u32; 4]>,
         pointer_drag: Option<drag_lifetime::Drag>,
+        last_under: Option<PointerTarget>,
+        click_map: Option<content::Mapping>,
         // 仅在当前 StartDrag 委托期间有效。外层 None 表示未回调，Some(None) 是合法无源拖放。
         started_source: Option<Option<ObjectId>>,
         pending_spawn: Option<PendingSpawn>,
@@ -589,6 +591,8 @@ mod linux_nested {
                 divider_drag_button: None,
                 seat_buttons: SmallVec::new(),
                 pointer_drag: None,
+                last_under: None,
+                click_map: None,
                 started_source: None,
                 pending_spawn: None,
                 config,
@@ -758,7 +762,10 @@ mod linux_nested {
             self.sync_keyboard_focus();
             // 布局会在静止指针下移动或隐藏窗口，下一次点击不会自带 motion。
             self.revoke_stale_click(Some(&placed_sizes));
-            self.retarget_pointer(pressed_on);
+            self.revoke_hidden_content(&placed_sizes);
+            if self.click_map.is_none() || self.click_start().is_none() {
+                self.retarget_pointer(pressed_on);
+            }
             self.needs_redraw = true;
         }
 
@@ -810,11 +817,20 @@ mod linux_nested {
             under: Option<(WlSurface, Point<f64, Logical>)>,
             time: u32,
         ) {
-            let location = self.pointer_location;
+            let mut location = self.pointer_location;
+            if let Some(start) = self.click_start() {
+                if let Some(map) = self.click_map {
+                    location = start.location + map.displacement(location - start.location);
+                }
+            } else {
+                self.last_under = under.clone();
+            }
             if let Some(pointer) = self.seat.get_pointer() {
                 let serial = SERIAL_COUNTER.next_serial();
                 if self.pointer_drag.is_some() {
-                    let target = under.as_ref().map(|(s, _)| (s.id(), self.click_owner(s)));
+                    let target = under
+                        .as_ref()
+                        .map(|(s, _)| (s.clone(), self.click_owner(s)));
                     if let Some(drag) = self.pointer_drag.as_mut() {
                         drag.target = target;
                     }
@@ -944,6 +960,9 @@ mod linux_nested {
         }
 
         fn remove_managed_window(&mut self, win_id: WindowId) {
+            if let Some(w) = self.windows.get(&win_id) {
+                self.before_drag_destroy(w.surface_id.clone());
+            }
             if let Some(managed) = self.windows.remove(&win_id) {
                 self.anim.forget_window_layout(win_id);
                 self.surface_to_window.remove(&managed.surface_id);
@@ -1371,6 +1390,8 @@ mod linux_nested {
                 location: self.pointer_location,
             };
             self.forget_press();
+            self.click_map = None;
+            self.last_under = None;
             pointer.set_grab(
                 self,
                 cancel_grab::Cancel(start, serial, time),
@@ -1468,6 +1489,9 @@ mod linux_nested {
 
             let serial = SERIAL_COUNTER.next_serial();
             if state == ButtonState::Pressed {
+                if click.is_none() {
+                    self.click_map = pointer.current_focus().and_then(|s| self.press_map(&s));
+                }
                 self.remember_press(serial, pointer.current_focus());
             }
             pointer.button(
@@ -1487,7 +1511,15 @@ mod linux_nested {
                 && !pointer.is_grabbed()
             {
                 let under = self.surface_under(self.pointer_location);
-                if under != start.focus {
+                let mut old = start.focus;
+                if let Some(map) = self.click_map.take()
+                    && let Some((_, origin)) = old.as_mut()
+                {
+                    let delta = self.pointer_location - start.location;
+                    *origin += delta - map.displacement(delta);
+                }
+                self.last_under = old.clone();
+                if under != old {
                     self.send_pointer_motion(under, time);
                 }
             }
@@ -1568,7 +1600,9 @@ mod linux_nested {
                     && let Some(managed) = self.pointer_window(win_id)
                 {
                     let origin = (rect.x as f64, rect.y as f64).into();
-                    return Some((slot, (managed.toplevel.wl_surface().clone(), origin)));
+                    if let Some(target) = self.content_under(managed, pos, origin) {
+                        return Some((slot, target));
+                    }
                 }
             }
             None
@@ -1749,6 +1783,9 @@ mod linux_nested {
                 .map(|(_, e)| e)
                 .collect();
 
+            if track {
+                self.content_changed(&[]);
+            }
             let bg = rgba_to_color32f(self.config.theme.background);
             let focused_border = rgba_to_color32f(self.config.theme.focused_border);
             let unfocused_border = rgba_to_color32f(self.config.theme.unfocused_border);
@@ -1984,6 +2021,9 @@ mod linux_nested {
 
             // 退出 with_states 再访问 Seat。解映时旧角色仍存活，重挂时可能没有新运动。
             let now_unmapped = managed.explicitly_unmapped;
+            if now_unmapped && !was_unmapped {
+                self.before_drag_destroy(surface.id());
+            }
             self.apply_content(surface, false);
             if now_unmapped != was_unmapped {
                 let menu = self.popup_owner();
@@ -2219,7 +2259,7 @@ mod linux_nested {
     impl OutputHandler for NestedCompositor {}
 
     // Smithay 在自己的 destroyed 中先置死 tracker，常规 destroyed 回调已经太迟。
-    // 仅拦截拖放请求和两类资源的销毁，其他接口保留 0.7 的原始委托。
+    // 同时观察普通子面实际提交及角色撤销。所有请求仍向原实现委派一次。
     mod drag_lifetime {
         use super::*;
         use smithay::{
@@ -2244,10 +2284,10 @@ mod linux_nested {
 
         pub(super) struct Drag {
             serial: Serial,
-            origin: ObjectId,
+            origin: WlSurface,
             source: Option<ObjectId>,
             // 只有真正送出 motion 才有目标。表面销毁看完整身份，顶层解映还需覆盖子弹窗。
-            pub(super) target: Option<(ObjectId, Option<WindowId>)>,
+            pub(super) target: Option<(WlSurface, Option<WindowId>)>,
         }
 
         impl Drag {
@@ -2334,7 +2374,7 @@ mod linux_nested {
                         ..
                     } => Some(Drag {
                         serial: (*serial).into(),
-                        origin: origin.id(),
+                        origin: origin.clone(),
                         source: source.as_ref().map(Resource::id),
                         target: None,
                     }),
@@ -2368,7 +2408,26 @@ mod linux_nested {
         }
 
         impl NestedCompositor {
-            fn before_drag_destroy(&mut self, id: ObjectId) {
+            pub(super) fn revoke_hidden_content(&mut self, placed: &[(WindowId, (i32, i32))]) {
+                let Some(drag) = self.pointer_drag.as_ref() else {
+                    return;
+                };
+                let hidden = |id: &WindowId| !placed.iter().any(|(w, _)| w == id);
+                let origin = self.content_root(&drag.origin);
+                let start = self
+                    .seat
+                    .get_pointer()
+                    .and_then(|p| p.grab_start_data())
+                    .and_then(|start| start.focus)
+                    .and_then(|(s, _)| self.content_root(&s));
+                let target = drag.target.as_ref().and_then(|v| v.1);
+                if let Some(id) = [origin, start, target].into_iter().flatten().find(hidden)
+                    && let Some(w) = self.windows.get(&id)
+                {
+                    self.before_drag_destroy(w.surface_id.clone());
+                }
+            }
+            pub(super) fn before_drag_destroy(&mut self, id: ObjectId) {
                 let Some(drag) = self.pointer_drag.as_ref() else {
                     return;
                 };
@@ -2386,15 +2445,21 @@ mod linux_nested {
                     return;
                 };
                 let root = self.surface_to_window.get(&id).copied();
-                let in_destroyed_tree = |s: &WlSurface| {
-                    s.id() == id || root.is_some_and(|owner| self.click_owner(s) == Some(owner))
+                let in_destroyed_tree = |state: &Self, s: &WlSurface| {
+                    content::descends_from(s, &id)
+                        || root.is_some_and(|owner| {
+                            state.content_root(s) == Some(owner)
+                                || state.click_owner(s) == Some(owner)
+                        })
                 };
-                let cancel = id == drag.origin
+                let cancel = in_destroyed_tree(self, &drag.origin)
                     || drag.source.as_ref() == Some(&id)
-                    || start.as_ref().is_some_and(|(s, _)| in_destroyed_tree(s));
+                    || start
+                        .as_ref()
+                        .is_some_and(|(s, _)| in_destroyed_tree(self, s));
                 if !cancel
                     && !drag.target.as_ref().is_some_and(|(target, owner)| {
-                        *target == id || (root.is_some() && root == *owner)
+                        content::descends_from(target, &id) || (root.is_some() && root == *owner)
                     })
                 {
                     return;
@@ -2412,10 +2477,9 @@ mod linux_nested {
                 if p.with_grab(|s, g| s == serial && g.is::<DnDGrab<Self>>()) == Some(true) {
                     self.cancel_pointer_buttons(&p);
                     if self.host_focused {
-                        let under = self.surface_under(self.pointer_location).filter(|(s, _)| {
-                            s.id() != id
-                                && !root.is_some_and(|owner| self.click_owner(s) == Some(owner))
-                        });
+                        let under = self
+                            .surface_under(self.pointer_location)
+                            .filter(|(s, _)| !in_destroyed_tree(self, s));
                         self.send_pointer_motion(under, 0);
                     }
                 }
@@ -2479,7 +2543,12 @@ mod linux_nested {
                 s: &WlSurface,
                 data: &SurfaceUserData,
             ) {
+                let ordinary = smithay::wayland::compositor::get_parent(s).is_some()
+                    && state.content_root(s).is_some();
                 state.before_drag_destroy(s.id());
+                if ordinary {
+                    state.detached_content(s);
+                }
                 content::forget_surface(s);
                 <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client, s, data);
             }

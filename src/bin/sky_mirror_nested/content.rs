@@ -109,6 +109,7 @@ struct Node {
     current: Properties,
     image: Option<Lease>,
     texture: Option<GlesTexture>,
+    dirty: bool,
     solid: bool,
     ready: Vec<WlCallback>,
 }
@@ -272,12 +273,15 @@ impl NestedCompositor {
                         invalid.push(s.clone());
                     }
                     n.image = b;
-                    n.texture = None;
+                    if n.image.is_none() {
+                        n.texture = None;
+                    }
+                    n.dirty = true;
                 }
                 applied = Some(u.serial);
             }
         }
-        let mut changed = applied.is_some();
+        let mut changed = applied.is_some() && get_parent(s).is_some();
         for child in get_children(s) {
             if let Some(cut) = applied {
                 let local = node(&child);
@@ -288,6 +292,7 @@ impl NestedCompositor {
                     .is_some_and(|(seq, _)| *seq <= cut)
                 {
                     n.position = n.queued_position.pop_front().unwrap().1;
+                    changed = true;
                 }
             }
             let sync = is_sync_subsurface(&child);
@@ -318,8 +323,6 @@ impl NestedCompositor {
         self.needs_redraw = true;
         self.content_changed(std::slice::from_ref(s));
     }
-
-    fn content_changed(&mut self, _: &[WlSurface]) {}
 }
 
 pub(super) fn forget_surface(s: &WlSurface) {
@@ -430,6 +433,10 @@ fn upload(root: &WlSurface, renderer: &mut GlesRenderer) {
     for child in get_children(root) {
         let local = node(&child);
         let mut n = local.borrow_mut();
+        if n.dirty {
+            n.texture = None;
+            n.dirty = false;
+        }
         if n.texture.is_none()
             && let Some(b) = n.image.as_ref()
             && b.is_alive()
@@ -693,5 +700,115 @@ impl FrameBatch {
                 cb.done(time);
             }
         }
+    }
+}
+/// 只沿当前的父链判断子支。目的面与源面可同属一个窗口而分属不同分支。
+pub(super) fn descends_from(s: &WlSurface, id: &ObjectId) -> bool {
+    let mut cur = Some(s.clone());
+    while let Some(x) = cur {
+        if x.id() == *id {
+            return true;
+        }
+        cur = get_parent(&x);
+    }
+    false
+}
+
+fn accepts(props: &Properties, local: Pt) -> bool {
+    props
+        .input
+        .as_ref()
+        .is_none_or(|r| r.contains(local.to_i32_floor()))
+}
+
+impl NestedCompositor {
+    pub(super) fn child_owner(&self, s: &WlSurface) -> Option<WindowId> {
+        let mut x = s.clone();
+        while let Some(parent) = get_parent(&x) {
+            if !x.is_alive() || node(&x).borrow().image.is_none() {
+                return None;
+            }
+            x = parent;
+        }
+        let id = *self.surface_to_window.get(&x.id())?;
+        let w = self.pointer_window(id)?;
+        (s == &x || (w.texture.is_some() && w.last_buffer_error.is_none())).then_some(id)
+    }
+
+    pub(super) fn content_under(
+        &self,
+        w: &ManagedWindow,
+        pos: Pt,
+        origin: Pt,
+    ) -> Option<PointerTarget> {
+        let root = w.toplevel.wl_surface();
+        let plain = || Some((root.clone(), origin));
+        if get_children(root).is_empty() {
+            return plain();
+        }
+        let Some(map) = Mapping::new(w, origin) else {
+            return plain();
+        };
+        let in_root = map.local(pos);
+        let mut hit = None;
+        visit(root, Pt::default(), &mut |s, offset| {
+            let local = in_root - offset;
+            if s == root {
+                if !accepts(&w.content.accepted, local) {
+                    return false;
+                }
+            } else {
+                let source = node(s);
+                let n = source.borrow();
+                let Some(size) = n.texture.as_ref().map(Texture::size) else {
+                    return false;
+                };
+                let bounds = size
+                    .to_logical(n.current.scale, n.current.transform)
+                    .to_f64();
+                if !Rectangle::from_size(bounds).contains(local) || !accepts(&n.current, local) {
+                    return false;
+                }
+            }
+            hit = Some((s.clone(), pos - local));
+            true
+        });
+        hit
+    }
+
+    /// ClickGrab 固定按下原点和当时的比例。真实指针始终保存在宿主坐标系。
+    pub(super) fn press_map(&self, s: &WlSurface) -> Option<Mapping> {
+        let win = self.pointer_window(self.content_root(s)?)?;
+        if get_children(win.toplevel.wl_surface()).is_empty() {
+            return None;
+        }
+        Mapping::new(win, Pt::default())
+    }
+
+    pub(super) fn content_changed(&mut self, invalid: &[WlSurface]) {
+        for s in invalid {
+            self.before_drag_destroy(s.id());
+            self.revoke_content_press(&s.id());
+        }
+        self.revoke_stale_click(None);
+        if !self.host_focused || self.dragging_divider || self.click_start().is_some() {
+            return;
+        }
+        if let Some(drag) = &self.pointer_drag {
+            // 不能以静止重判凭空建立首个 offer，或在撤销后自动给下一层投递。
+            if drag.target.is_none() {
+                return;
+            }
+        }
+        let under = self.surface_under(self.pointer_location);
+        if self.last_under != under {
+            self.send_pointer_motion(under, 0);
+        }
+    }
+}
+
+impl Mapping {
+    pub(super) fn displacement(self, delta: Pt) -> Pt {
+        self.local(delta) - self.local(Pt::default())
     }
 }
