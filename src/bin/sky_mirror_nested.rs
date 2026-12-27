@@ -50,8 +50,8 @@ mod linux_nested {
         backend::{
             input::{
                 AbsolutePositionEvent, Axis, ButtonState, Event as _,
-                InputEvent as SmithayInputEvent, KeyState, KeyboardKeyEvent, PointerAxisEvent,
-                PointerButtonEvent,
+                InputEvent as SmithayInputEvent, KeyState, KeyboardKeyEvent, Keycode,
+                PointerAxisEvent, PointerButtonEvent,
             },
             renderer::{
                 Color32F, Frame, ImportMemWl, Renderer,
@@ -1191,6 +1191,30 @@ mod linux_nested {
             {
                 self.cancel_pointer_buttons(&p);
             }
+            self.release_unfocused_keys();
+        }
+
+        /// 宿主可能不回送松键。菜单与拖放撤销后才配平 Seat，避免给客户端补发释放。
+        fn release_unfocused_keys(&mut self) {
+            let Some(keyboard) = self.seat.get_keyboard() else {
+                return;
+            };
+            if keyboard.current_focus().is_some() || keyboard.is_grabbed() {
+                eprintln!("[Sky Mirror] 失焦后键盘仍有目标或抓取，跳过内部松键");
+                return;
+            }
+            // 快照不持有 Seat 锁。沿正常路径同时更新 XKB 和换焦时的按住集合。
+            let time = self.start_time.elapsed().as_millis() as u32;
+            for key in keyboard.pressed_keys() {
+                keyboard.input::<(), _>(
+                    self,
+                    key,
+                    KeyState::Released,
+                    SERIAL_COUNTER.next_serial(),
+                    time,
+                    |_, _, _| FilterResult::Forward,
+                );
+            }
         }
 
         /// 宿主窗口恢复焦点时恢复 Activated、keyboard focus 和 pointer focus。
@@ -1199,25 +1223,49 @@ mod linux_nested {
             self.sync_layout_and_configure();
         }
 
+        fn handle_keyboard_edge(
+            &mut self,
+            keycode: Keycode,
+            state: KeyState,
+            clock: impl FnOnce() -> u32,
+        ) {
+            if !self.host_focused {
+                return;
+            }
+            let Some(keyboard) = self.seat.get_keyboard() else {
+                return;
+            };
+            // 快捷键在 Seat 外消费，其余按键全部 Forward。重复按下不能重新选择归属。
+            let held = keyboard.pressed_keys().contains(&keycode);
+            if state == KeyState::Pressed
+                && (held || self.consumed_shortcuts.contains(&keycode.raw()))
+            {
+                return;
+            }
+            if self.handle_compositor_shortcut(keycode.raw(), state) {
+                return;
+            }
+            // 普通切窗会用 enter.keys 同步持键。仅过滤 Seat 未接纳或已配平的释放。
+            if state == KeyState::Released && !held {
+                return;
+            }
+            let serial = SERIAL_COUNTER.next_serial();
+            let time = clock();
+            if state == KeyState::Pressed {
+                self.remember_press(serial, keyboard.current_focus());
+            }
+            keyboard.input::<(), _>(self, keycode, state, serial, time, |_, _, _| {
+                FilterResult::Forward
+            });
+        }
+
         /// 将 Winit 输入事件分发到快捷键或聚焦的 Wayland 客户端。
         fn handle_winit_input(&mut self, event: SmithayInputEvent<winit::WinitInput>) {
             match event {
                 SmithayInputEvent::Keyboard { event } => {
                     let keycode = event.key_code();
                     let state = event.state();
-                    if self.handle_compositor_shortcut(keycode.raw(), state) {
-                        return;
-                    }
-                    if let Some(keyboard) = self.seat.get_keyboard() {
-                        let serial = SERIAL_COUNTER.next_serial();
-                        let time = event.time_msec();
-                        if state == KeyState::Pressed {
-                            self.remember_press(serial, keyboard.current_focus());
-                        }
-                        keyboard.input::<(), _>(self, keycode, state, serial, time, |_, _, _| {
-                            FilterResult::Forward
-                        });
-                    }
+                    self.handle_keyboard_edge(keycode, state, || event.time_msec());
                 }
                 SmithayInputEvent::PointerMotionAbsolute { event } => {
                     let pos = event.position_transformed(
@@ -2620,6 +2668,7 @@ mod linux_nested {
             seat: Option<wl_seat::WlSeat>,
             manager: Option<wl_data_device_manager::WlDataDeviceManager>,
             selection: Option<wl_data_offer::WlDataOffer>,
+            keyboards: HashMap<wl_keyboard::WlKeyboard, keyboard_balance::Keys>,
             enter_serial: Option<u32>,
             pressed: Vec<u32>,
             key_edges: Vec<(u32, wl_keyboard::KeyState)>,
@@ -2798,12 +2847,15 @@ mod linux_nested {
         impl Dispatch<wl_keyboard::WlKeyboard, ()> for ClientEvents {
             fn event(
                 state: &mut Self,
-                _: &wl_keyboard::WlKeyboard,
+                keyboard: &wl_keyboard::WlKeyboard,
                 event: wl_keyboard::Event,
                 _: &(),
                 _: &Connection,
                 _: &QueueHandle<Self>,
             ) {
+                if let Some(log) = state.keyboards.get_mut(keyboard) {
+                    log.observe(&event);
+                }
                 match event {
                     wl_keyboard::Event::Enter { serial, .. } => state.enter_serial = Some(serial),
                     wl_keyboard::Event::Leave { .. } => state.enter_serial = None,
@@ -4062,6 +4114,287 @@ mod linux_nested {
             }
         }
 
+        // 受控协议回归：仅宿主边沿与时钟为合成输入，焦点和按键取自独立客户端。
+        mod keyboard_balance {
+            use super::*;
+            use KeyState::{Pressed as D, Released as U};
+            use wl_keyboard::KeyState::{Pressed as Down, Released as Up};
+
+            const X: u32 = 53;
+
+            // 每个连接的每份键盘资源单独记账。enter 同步按住集合，不等于重新按下。
+            #[derive(Default)]
+            pub(super) struct Keys {
+                target: Option<wl_surface::WlSurface>,
+                held: HashSet<u32>,
+                pending_mods: bool,
+                mods: [u32; 4],
+                serial: u32,
+            }
+
+            impl Keys {
+                pub(super) fn observe(&mut self, event: &wl_keyboard::Event) {
+                    use wl_keyboard::Event::*;
+                    if self.pending_mods {
+                        assert!(matches!(event, Modifiers { .. }));
+                    }
+                    match event {
+                        Enter { surface, keys, .. } => {
+                            assert!(self.target.replace(surface.clone()).is_none());
+                            assert_eq!(keys.len() % 4, 0);
+                            self.held = keys
+                                .chunks_exact(4)
+                                .map(|b| u32::from_ne_bytes(b.try_into().unwrap()))
+                                .collect();
+                            assert_eq!(self.held.len(), keys.len() / 4);
+                            self.pending_mods = true;
+                        }
+                        Leave { surface, .. } => {
+                            assert_eq!(self.target.take().as_ref(), Some(surface));
+                            self.held.clear();
+                        }
+                        Modifiers {
+                            mods_depressed,
+                            mods_latched,
+                            mods_locked,
+                            group,
+                            ..
+                        } => {
+                            self.pending_mods = false;
+                            self.mods = [*mods_depressed, *mods_latched, *mods_locked, *group];
+                        }
+                        Key {
+                            key, state, serial, ..
+                        } => {
+                            assert!(self.target.is_some());
+                            match state {
+                                wayland_client::WEnum::Value(Down) => {
+                                    assert!(self.held.insert(*key), "重复按下 {key}");
+                                    self.serial = *serial;
+                                }
+                                wayland_client::WEnum::Value(Up) => {
+                                    assert!(self.held.remove(key), "孤立释放 {key}");
+                                }
+                                _ => panic!("unexpected key state"),
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            fn bind(c: &mut TestClient) -> wl_keyboard::WlKeyboard {
+                let k = c
+                    .events
+                    .seat
+                    .as_ref()
+                    .unwrap()
+                    .get_keyboard(&c.queue.handle(), ());
+                c.events.keyboards.insert(k.clone(), Keys::default());
+                k
+            }
+
+            fn keys<'a>(c: &'a TestClient, k: &wl_keyboard::WlKeyboard) -> &'a Keys {
+                let log = &c.events.keyboards[k];
+                assert!(!log.pending_mods);
+                log
+            }
+
+            fn input(s: &mut NestedCompositor, edges: &[(u32, KeyState)]) {
+                for &(code, state) in edges {
+                    s.handle_keyboard_edge(code.into(), state, || 42);
+                }
+            }
+
+            #[test]
+            fn consumed_or_external_press_cannot_release_after_blur() {
+                for alt in [XKB_KEY_ALT_L, XKB_KEY_ALT_R] {
+                    let (mut d, mut s) = server();
+                    let mut c = TestClient::connect(&mut d, &mut s);
+                    let k = bind(&mut c);
+                    let root = c.frame_window(&mut d, &mut s);
+                    input(&mut s, &[(alt, D), (XKB_KEY_SLASH, D), (alt, U)]);
+                    c.sync_frames(&mut d, &mut s);
+                    assert!(s.help_visible && s.consumed_shortcuts.contains(&XKB_KEY_SLASH));
+                    s.clear_host_focus();
+                    c.sync_frames(&mut d, &mut s);
+                    assert!(keys(&c, &k).target.is_none());
+                    s.restore_host_focus();
+                    c.sync_frames(&mut d, &mut s);
+                    assert_eq!(keys(&c, &k).target.as_ref(), Some(&root.0));
+                    assert!(keys(&c, &k).held.is_empty());
+                    input(
+                        &mut s,
+                        &[
+                            (XKB_KEY_SLASH, U),
+                            (X, U),
+                            (XKB_KEY_SLASH, D),
+                            (XKB_KEY_SLASH, U),
+                        ],
+                    );
+                    c.sync_frames(&mut d, &mut s);
+                    assert_eq!(
+                        c.events.key_edges,
+                        [(alt - 8, Down), (alt - 8, Up), (53, Down), (53, Up)]
+                    );
+                }
+            }
+
+            #[test]
+            fn missing_release_clears_seat_without_replaying_keys_or_resetting_locks() {
+                let (mut d, mut s) = server();
+                let mut c = TestClient::connect(&mut d, &mut s);
+                let k = bind(&mut c);
+                let root = c.frame_window(&mut d, &mut s);
+                let kb = s.seat.get_keyboard().unwrap();
+                // CapsLock 完成一次切换，后续失焦仅配平仍按住的普通键与修饰键。
+                input(&mut s, &[(66, D), (66, U)]);
+                c.sync_frames(&mut d, &mut s);
+                let locked = keys(&c, &k).mods;
+                assert_ne!(locked[2], 0);
+                for modifier in [
+                    XKB_KEY_ALT_L,
+                    XKB_KEY_ALT_R,
+                    XKB_KEY_CTRL_L,
+                    XKB_KEY_CTRL_R,
+                    XKB_KEY_SHIFT_L,
+                    XKB_KEY_SHIFT_R,
+                    XKB_KEY_SUPER_L,
+                    XKB_KEY_SUPER_R,
+                ] {
+                    input(&mut s, &[(modifier, D), (X, D)]);
+                    c.sync_frames(&mut d, &mut s);
+                    assert_eq!(keys(&c, &k).held, HashSet::from([modifier - 8, 45]));
+                    let count = c.events.key_edges.len();
+                    s.clear_host_focus();
+                    assert!(kb.current_focus().is_none() && !kb.is_grabbed());
+                    assert!(kb.pressed_keys().is_empty());
+                    s.clear_host_focus();
+                    s.restore_host_focus();
+                    c.sync_frames(&mut d, &mut s);
+                    let log = keys(&c, &k);
+                    assert_eq!(log.target.as_ref(), Some(&root.0));
+                    assert!(log.held.is_empty());
+                    assert_eq!(log.mods, locked);
+                    assert_eq!(c.events.key_edges.len(), count);
+                    input(&mut s, &[(modifier, U), (X, D)]);
+                    s.restore_host_focus();
+                    input(&mut s, &[(X, U), (X, U)]);
+                    c.sync_frames(&mut d, &mut s);
+                    assert_eq!(&c.events.key_edges[count..], &[(45, Down), (45, Up)]);
+                }
+            }
+
+            #[test]
+            fn unfocused_edges_do_not_rearm_shortcuts_or_seat() {
+                let (_d, mut s) = server();
+                s.clear_host_focus();
+                input(&mut s, &[(XKB_KEY_ALT_L, D), (XKB_KEY_SLASH, D), (X, D)]);
+                assert!(!s.help_visible && !s.modifiers.alt() && s.consumed_shortcuts.is_empty());
+                let kb = s.seat.get_keyboard().unwrap();
+                assert!(kb.pressed_keys().is_empty());
+                s.restore_host_focus();
+                // 宿主已聚焦但无客户时，仍须接纳并配平按键。
+                input(&mut s, &[(X, D)]);
+                assert!(kb.pressed_keys().contains(&X.into()));
+                input(&mut s, &[(X, U)]);
+                assert!(kb.pressed_keys().is_empty());
+            }
+
+            #[test]
+            fn repeat_cannot_turn_a_forwarded_key_into_a_shortcut() {
+                let (mut d, mut s) = server();
+                let mut c = TestClient::connect(&mut d, &mut s);
+                let k = bind(&mut c);
+                let _root = c.frame_window(&mut d, &mut s);
+                let slash = XKB_KEY_SLASH;
+                input(
+                    &mut s,
+                    &[(slash, D), (XKB_KEY_ALT_L, D), (slash, D), (slash, U)],
+                );
+                assert!(!s.help_visible);
+                input(
+                    &mut s,
+                    &[(slash, D), (slash, D), (slash, U), (XKB_KEY_ALT_L, U)],
+                );
+                c.sync_frames(&mut d, &mut s);
+                assert!(s.help_visible && keys(&c, &k).held.is_empty());
+                assert_eq!(
+                    c.events.key_edges,
+                    [(53, Down), (56, Down), (53, Up), (56, Up)]
+                );
+            }
+
+            #[test]
+            fn shortcut_switch_and_late_bind_inherit_only_forwarded_keys() {
+                let (mut d, mut s) = server();
+                alt(&mut s, XKB_KEY_G);
+                let mut a = TestClient::connect(&mut d, &mut s);
+                let mut b = TestClient::connect(&mut d, &mut s);
+                let ka = bind(&mut a);
+                let kb = bind(&mut b);
+                let wa = a.frame_window(&mut d, &mut s);
+                let wb = b.frame_window(&mut d, &mut s);
+                // B 按住 X 和 Alt，Alt+1 改焦。A 未收到按下，但应接收两次释放。
+                input(&mut s, &[(X, D), (XKB_KEY_ALT_L, D), (XKB_KEY_1, D)]);
+                a.sync_frames(&mut d, &mut s);
+                b.sync_frames(&mut d, &mut s);
+                assert!(keys(&b, &kb).target.is_none());
+                assert_eq!(b.events.key_edges, [(45, Down), (56, Down)]);
+                let late = bind(&mut a);
+                a.sync_frames(&mut d, &mut s);
+                for k in [&ka, &late] {
+                    assert_eq!(keys(&a, k).target.as_ref(), Some(&wa.0));
+                    assert_eq!(keys(&a, k).held, HashSet::from([45, 56]));
+                }
+                input(&mut s, &[(XKB_KEY_1, U), (X, U), (XKB_KEY_ALT_L, U)]);
+                a.sync_frames(&mut d, &mut s);
+                assert_eq!(a.events.key_edges, [(45, Up), (45, Up), (56, Up), (56, Up)]);
+                input(&mut s, &[(XKB_KEY_ALT_L, D), (XKB_KEY_2, D)]);
+                b.sync_frames(&mut d, &mut s);
+                assert_eq!(keys(&b, &kb).target.as_ref(), Some(&wb.0));
+                assert_eq!(keys(&b, &kb).held, HashSet::from([56]));
+                s.clear_host_focus();
+                s.restore_host_focus();
+                input(&mut s, &[(XKB_KEY_2, U), (XKB_KEY_ALT_L, U)]);
+                b.sync_frames(&mut d, &mut s);
+                assert!(keys(&b, &kb).held.is_empty());
+                assert_eq!(b.events.key_edges, [(45, Down), (56, Down)]);
+            }
+
+            #[test]
+            fn popup_releases_grabs_before_seat_cleanup() {
+                let (mut d, mut s) = server();
+                let mut c = TestClient::connect(&mut d, &mut s);
+                let k = bind(&mut c);
+                let root = c.frame_window(&mut d, &mut s);
+                input(&mut s, &[(X, D)]);
+                c.sync_frames(&mut d, &mut s);
+                let q = c.queue.handle();
+                let pos = c.events.shell.as_ref().unwrap().create_positioner(&q, ());
+                pos.set_size(64, 24);
+                pos.set_anchor_rect(4, 4, 20, 12);
+                let (surface, shell) = c.xdg_surface();
+                let popup = shell.get_popup(Some(&root.1), &pos, &q, ());
+                popup.grab(c.events.seat.as_ref().unwrap(), keys(&c, &k).serial);
+                surface.commit();
+                c.sync_frames(&mut d, &mut s);
+                let kb = s.seat.get_keyboard().unwrap();
+                let pointer = s.seat.get_pointer().unwrap();
+                assert!(kb.is_grabbed() && pointer.is_grabbed());
+                assert_eq!(keys(&c, &k).target.as_ref(), Some(&surface));
+                assert_eq!(keys(&c, &k).held, HashSet::from([45]));
+                s.clear_host_focus();
+                assert!(!kb.is_grabbed() && kb.current_focus().is_none());
+                assert!(!pointer.is_grabbed() && pointer.current_focus().is_none());
+                s.restore_host_focus();
+                c.sync_frames(&mut d, &mut s);
+                assert_eq!(keys(&c, &k).target.as_ref(), Some(&root.0));
+                assert!(keys(&c, &k).held.is_empty());
+                assert_eq!(c.events.key_edges, [(45, Down)]);
+            }
+        }
+
         /// 逐条独立连接收取真实 wl_keyboard、xdg_toplevel 事件。按键从 Seat 送入，
         /// 只证明协议分发，宿主的物理输入和实际高亮另做图形验收。
         fn assert_key_target(
@@ -4462,6 +4795,35 @@ mod linux_nested {
                 s.handle_pointer_button(BTN_LEFT, ButtonState::Released, 5);
                 b.sync_frames(&mut d, &mut s);
                 assert_eq!(b.events.drag_events, ["enter", "leave"]);
+            }
+
+            #[test]
+            fn keyboard_balance_blur_revokes_copy_before_resetting_keys() {
+                let mut t = Trial::accepted();
+                let kb = t.s.seat.get_keyboard().unwrap();
+                t.s.handle_keyboard_edge(53u32.into(), KeyState::Pressed, || 4);
+                t.sync();
+                let before = t.a.events.key_edges.clone();
+                assert!(
+                    !before.is_empty()
+                        && before
+                            .iter()
+                            .all(|e| *e == (45, wl_keyboard::KeyState::Pressed))
+                );
+                t.s.clear_host_focus();
+                t.sync();
+                assert_eq!(t.a.events.drag_events, ["copy", "cancelled"]);
+                assert_eq!(t.b.events.drag_events, ["enter", "leave"]);
+                let p = t.s.seat.get_pointer().unwrap();
+                assert!(!p.is_grabbed() && p.current_focus().is_none());
+                assert!(!kb.is_grabbed() && kb.current_focus().is_none());
+                assert!(kb.pressed_keys().is_empty());
+                t.s.restore_host_focus();
+                t.s.handle_keyboard_edge(53u32.into(), KeyState::Released, || 5);
+                t.release();
+                assert_eq!(t.a.events.key_edges, before);
+                assert!(t.b.events.key_edges.is_empty());
+                assert_eq!(t.b.events.drag_events, ["enter", "leave"]);
             }
 
             #[test]
