@@ -1679,7 +1679,7 @@ mod linux_nested {
             let recipients = {
                 let (renderer, mut framebuffer) = backend.bind()?;
                 self.import_pending_buffers(renderer);
-                let menus = self.popup_elements(renderer);
+                let menus = self.popup_elements(renderer, &placements);
 
                 // 按 z_order 收集需要绘制的卡片纹理元素。
                 let mut draw_cards = Vec::new();
