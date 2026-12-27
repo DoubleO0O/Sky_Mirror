@@ -75,7 +75,10 @@ mod linux_nested {
             },
             wayland_server::{
                 Client, Display, DisplayHandle, ListeningSocket, Resource,
-                backend::{ClientData, ClientId as WlClientId, DisconnectReason, ObjectId},
+                backend::{
+                    ClientData, ClientId as WlClientId, DisconnectReason, ObjectId,
+                    smallvec::SmallVec,
+                },
                 protocol::{
                     wl_buffer::WlBuffer, wl_callback::WlCallback, wl_seat::WlSeat,
                     wl_surface::WlSurface,
@@ -109,7 +112,8 @@ mod linux_nested {
         action::{Action, StackCycleDirection},
         backend_event::{BackendEvent, BackendEventTranslator},
         card_animation::{
-            AnimRect, CardAnimationEngine, CardFlipDirection, CardFlipStyle, compute_stack_dots,
+            AnimRect, CardAnimationEngine, CardFlipDirection, CardFlipStyle, CardLayerTransform,
+            compute_stack_dots,
         },
         config::{ConfigFileState, ConfigFileWatcher, RgbaColor, SkyMirrorConfig, ThemeConfig},
         layout::{OutputSize, Rect},
@@ -384,6 +388,9 @@ mod linux_nested {
         fn initialized(&self, _client_id: WlClientId) {}
         fn disconnected(&self, _client_id: WlClientId, _reason: DisconnectReason) {}
     }
+
+    // 四槽各两层可内联保存；更多接收者仍可扩容，不截断过渡。
+    type FrameRecipients = SmallVec<[WindowId; 8]>;
 
     /// 单个已接入客户端窗口在合成器侧的运行时资源。
     struct ManagedWindow {
@@ -1335,11 +1342,62 @@ mod linux_nested {
             }
         }
 
-        /// 发送所有已排队的 frame done 回调，驱动客户端持续刷新。
-        fn send_frame_callbacks(&mut self) {
+        /// 绘制与回调使用同一批采样。首帧可能还没有纹理，活动卡也可能从全透明开始。
+        fn visit_frame_cards(
+            &self,
+            placements: &[(u8, WindowId, Rect)],
+            mut visit: impl FnMut(CardLayerTransform),
+        ) -> FrameRecipients {
+            let mut recipients = FrameRecipients::new();
+            let mut include = |id| {
+                if !recipients.contains(&id) {
+                    recipients.push(id);
+                }
+            };
+            for (slot, active_win, raw_rect) in placements {
+                include(*active_win);
+                let rect = rect_to_anim(*raw_rect);
+                if !self.config.animation.enabled {
+                    visit(CardLayerTransform {
+                        window_id: *active_win,
+                        rect,
+                        offset_x: 0.0,
+                        offset_y: 0.0,
+                        scale: 1.0,
+                        opacity: 1.0,
+                        z_order: 1,
+                    });
+                    continue;
+                }
+                let target_rect = self.anim.sample_window_rect(*active_win, rect);
+                for card in self.anim.sample_slot_cards(*slot, *active_win, target_rect) {
+                    if card.opacity > 0.0 {
+                        include(card.window_id);
+                    }
+                    visit(card);
+                }
+            }
+            recipients
+        }
+
+        fn complete_frame(
+            &mut self,
+            recipients: FrameRecipients,
+            submitted: Result<(), smithay::backend::SwapBuffersError>,
+        ) -> Result<(), smithay::backend::SwapBuffersError> {
+            submitted?;
             self.send_popup_frames();
             let elapsed_ms = self.start_time.elapsed().as_millis() as u32;
-            for managed in self.windows.values_mut() {
+            for id in recipients {
+                let Some(managed) = self.windows.get_mut(&id) else {
+                    continue;
+                };
+                if managed.explicitly_unmapped
+                    || !managed.toplevel.alive()
+                    || !managed.toplevel.wl_surface().is_alive()
+                {
+                    continue;
+                }
                 for cb in managed.pending_callbacks.drain(..) {
                     cb.done(elapsed_ms);
                     if smoke_evidence_enabled() {
@@ -1350,6 +1408,8 @@ mod linux_nested {
                     }
                 }
             }
+            self.needs_redraw = false;
+            Ok(())
         }
 
         /// 渲染一帧：暗夜背景 + 丝滑卡片叠窗口 + 聚焦边框 + 叠层页码圆点。
@@ -1362,68 +1422,43 @@ mod linux_nested {
             let placements = self.current_placements();
             let summaries = self.core.slot_stack_summaries();
 
-            {
+            let recipients = {
                 let (renderer, mut framebuffer) = backend.bind()?;
                 self.import_pending_buffers(renderer);
                 let menus = self.popup_elements(renderer);
 
                 // 按 z_order 收集需要绘制的卡片纹理元素。
                 let mut draw_cards = Vec::new();
-                for (slot, active_win, raw_rect) in &placements {
-                    let target_rect = if self.config.animation.enabled {
-                        self.anim
-                            .sample_window_rect(*active_win, rect_to_anim(*raw_rect))
-                    } else {
-                        rect_to_anim(*raw_rect)
-                    };
+                let recipients = self.visit_frame_cards(&placements, |card| {
+                    if let Some(managed) = self.windows.get(&card.window_id) {
+                        if let Some(tex) = managed.texture.clone() {
+                            let scaled_w = (card.rect.width * card.scale).max(1.0);
+                            let scaled_h = (card.rect.height * card.scale).max(1.0);
+                            let draw_x =
+                                card.rect.x + (card.rect.width - scaled_w) * 0.5 + card.offset_x;
+                            let draw_y =
+                                card.rect.y + (card.rect.height - scaled_h) * 0.5 + card.offset_y;
 
-                    let cards = if self.config.animation.enabled {
-                        self.anim.sample_slot_cards(*slot, *active_win, target_rect)
-                    } else {
-                        vec![crate::core::card_animation::CardLayerTransform {
-                            window_id: *active_win,
-                            rect: target_rect,
-                            offset_x: 0.0,
-                            offset_y: 0.0,
-                            scale: 1.0,
-                            opacity: 1.0,
-                            z_order: 1,
-                        }]
-                    };
-
-                    for card in cards {
-                        if let Some(managed) = self.windows.get(&card.window_id) {
-                            if let Some(tex) = managed.texture.clone() {
-                                let scaled_w = (card.rect.width * card.scale).max(1.0);
-                                let scaled_h = (card.rect.height * card.scale).max(1.0);
-                                let draw_x = card.rect.x
-                                    + (card.rect.width - scaled_w) * 0.5
-                                    + card.offset_x;
-                                let draw_y = card.rect.y
-                                    + (card.rect.height - scaled_h) * 0.5
-                                    + card.offset_y;
-
-                                let elem = TextureRenderElement::from_static_texture(
-                                    Id::new(),
-                                    renderer.context_id(),
-                                    (draw_x as f64, draw_y as f64),
-                                    tex,
-                                    1,
-                                    Transform::Normal,
-                                    Some(card.opacity.clamp(0.0, 1.0)),
-                                    None,
-                                    Some(Size::from((
-                                        scaled_w.round() as i32,
-                                        scaled_h.round() as i32,
-                                    ))),
-                                    None,
-                                    Kind::Unspecified,
-                                );
-                                draw_cards.push((card.z_order, elem));
-                            }
+                            let elem = TextureRenderElement::from_static_texture(
+                                Id::new(),
+                                renderer.context_id(),
+                                (draw_x as f64, draw_y as f64),
+                                tex,
+                                1,
+                                Transform::Normal,
+                                Some(card.opacity.clamp(0.0, 1.0)),
+                                None,
+                                Some(Size::from((
+                                    scaled_w.round() as i32,
+                                    scaled_h.round() as i32,
+                                ))),
+                                None,
+                                Kind::Unspecified,
+                            );
+                            draw_cards.push((card.z_order, elem));
                         }
                     }
-                }
+                });
                 // Smithay 按从前到后的列表计算遮挡，再反序绘制可见元素。
                 draw_cards.sort_by(|a, b| b.0.cmp(&a.0));
                 let elements: Vec<TextureRenderElement<GlesTexture>> =
@@ -1576,11 +1611,10 @@ mod linux_nested {
                     )?;
                 }
                 let _ = frame.finish()?;
-            }
+                recipients
+            };
 
-            backend.submit(Some(&[output_damage]))?;
-            self.send_frame_callbacks();
-            self.needs_redraw = false;
+            self.complete_frame(recipients, backend.submit(Some(&[output_damage])))?;
             Ok(())
         }
     }
@@ -2088,7 +2122,7 @@ mod linux_nested {
             Connection, Dispatch, EventQueue, QueueHandle,
             backend::WaylandError,
             protocol::{
-                wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+                wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
                 wl_data_source, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface,
             },
         };
@@ -2135,6 +2169,9 @@ mod linux_nested {
             popup_done: usize,
             repositioned: Vec<u32>,
             configures: usize,
+            last_configure: Option<u32>,
+            frame_done: Vec<u32>,
+            barrier: u32,
         }
 
         impl Dispatch<wl_pointer::WlPointer, ()> for ClientEvents {
@@ -2249,6 +2286,7 @@ mod linux_nested {
             ) {
                 if let xdg_surface::Event::Configure { serial } = event {
                     state.configures += 1;
+                    state.last_configure = Some(serial);
                     surface.ack_configure(serial);
                 }
             }
@@ -2854,11 +2892,317 @@ mod linux_nested {
             );
         }
 
+        enum CallbackTag {
+            Frame(u32),
+            Barrier(u32),
+        }
+
+        impl Dispatch<wl_callback::WlCallback, CallbackTag> for ClientEvents {
+            fn event(
+                state: &mut Self,
+                _: &wl_callback::WlCallback,
+                event: wl_callback::Event,
+                tag: &CallbackTag,
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let wl_callback::Event::Done { .. } = event {
+                    match *tag {
+                        CallbackTag::Frame(id) => state.frame_done.push(id),
+                        CallbackTag::Barrier(id) => state.barrier = id,
+                    }
+                }
+            }
+        }
+
+        impl TestClient {
+            // 逐连接确认屏障，空读不能证明没有收到回调。
+            fn sync_frames(
+                &mut self,
+                display: &mut Display<NestedCompositor>,
+                state: &mut NestedCompositor,
+            ) -> Vec<u32> {
+                let next = self.events.barrier + 1;
+                self.conn
+                    .display()
+                    .sync(&self.queue.handle(), CallbackTag::Barrier(next));
+                for _ in 0..16 {
+                    self.pump(display, state);
+                    if self.events.barrier == next {
+                        return std::mem::take(&mut self.events.frame_done);
+                    }
+                }
+                panic!("missing display.sync {next}");
+            }
+
+            fn frame_window(
+                &mut self,
+                display: &mut Display<NestedCompositor>,
+                state: &mut NestedCompositor,
+            ) -> (
+                wl_surface::WlSurface,
+                xdg_surface::XdgSurface,
+                xdg_toplevel::XdgToplevel,
+            ) {
+                let before = self.events.configures;
+                let (surface, xdg) = self.xdg_surface();
+                let top = xdg.get_toplevel(&self.queue.handle(), ());
+                surface.commit();
+                assert!(self.sync_frames(display, state).is_empty());
+                assert!(self.events.configures > before);
+                assert!(self.sync_frames(display, state).is_empty());
+                (surface, xdg, top)
+            }
+
+            fn request_frames(&self, surface: &wl_surface::WlSurface, ids: &[u32]) {
+                for &id in ids {
+                    surface.frame(&self.queue.handle(), CallbackTag::Frame(id));
+                }
+                surface.commit();
+            }
+
+            fn test_pixel(&self) -> wayland_client::protocol::wl_buffer::WlBuffer {
+                use smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
+                use wayland_client::protocol::wl_shm::Format;
+
+                let qh = self.queue.handle();
+                let fd = memfd_create(c"sky-mirror-pixel", MemfdFlags::CLOEXEC).unwrap();
+                let file = std::fs::File::from(fd);
+                file.set_len(4).unwrap();
+                let shm = self.events.shm.as_ref().unwrap();
+                let pool = shm.create_pool(file.as_fd(), 4, &qh, TestPixel);
+                let pixel = pool.create_buffer(0, 1, 1, 4, Format::Xrgb8888, &qh, TestPixel);
+                pool.destroy();
+                pixel
+            }
+        }
+
+        // 只模拟宿主提交结果，沿用生产采样；客户端观察真实协议事件。
+        fn submitted_frame(state: &mut NestedCompositor) -> Vec<(WindowId, f32)> {
+            let mut layers = Vec::new();
+            let ids = state.visit_frame_cards(&state.current_placements(), |card| {
+                layers.push((card.window_id, card.opacity));
+            });
+            state.complete_frame(ids, Ok(())).unwrap();
+            layers
+        }
+
+        #[test]
+        fn frame_callbacks_wait_for_visible_slot_without_new_commit() {
+            let (mut d, mut s) = server();
+            s.config.animation.enabled = false;
+            alt(&mut s, XKB_KEY_G);
+            let mut a = TestClient::connect(&mut d, &mut s);
+            let mut b = TestClient::connect(&mut d, &mut s);
+            let first = a.frame_window(&mut d, &mut s);
+            let id = s.core.compositor.focus.window.unwrap();
+            let second = b.frame_window(&mut d, &mut s);
+            let other = s.core.compositor.focus.window.unwrap();
+            assert!(s.core.move_focused_window_to_slot(0));
+            s.sync_layout_and_configure();
+            a.request_frames(&first.0, &[101, 102]);
+            b.request_frames(&second.0, &[201]);
+            assert!(a.sync_frames(&mut d, &mut s).is_empty());
+            assert!(b.sync_frames(&mut d, &mut s).is_empty());
+            assert_eq!(submitted_frame(&mut s), [(other, 1.0)]);
+            assert_eq!(b.sync_frames(&mut d, &mut s), [201]);
+            for _ in 0..2 {
+                submitted_frame(&mut s);
+                assert!(a.sync_frames(&mut d, &mut s).is_empty());
+                assert!(b.sync_frames(&mut d, &mut s).is_empty());
+                assert_eq!(s.windows[&id].pending_callbacks.len(), 2);
+            }
+            assert!(!s.needs_redraw);
+            alt(&mut s, XKB_KEY_J);
+            assert!(s.needs_redraw);
+            assert_eq!(submitted_frame(&mut s), [(id, 1.0)]);
+            assert_eq!(a.sync_frames(&mut d, &mut s), [101, 102]);
+            submitted_frame(&mut s);
+            assert!(a.sync_frames(&mut d, &mut s).is_empty());
+            assert!(b.sync_frames(&mut d, &mut s).is_empty());
+        }
+
+        #[test]
+        fn frame_callbacks_survive_failed_submit_before_first_buffer() {
+            use smithay::backend::SwapBuffersError::AlreadySwapped;
+            let (mut d, mut s) = server();
+            let mut c = TestClient::connect(&mut d, &mut s);
+            let w = c.frame_window(&mut d, &mut s);
+            let id = s.core.compositor.focus.window.unwrap();
+            w.0.frame(&c.queue.handle(), CallbackTag::Frame(1));
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            assert!(s.windows[&id].pending_callbacks.is_empty());
+            c.request_frames(&w.0, &[2]);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            assert!(s.windows[&id].texture.is_none() && s.windows[&id].pending_buffer.is_none());
+            let ids = s.visit_frame_cards(&s.current_placements(), |_| {});
+            assert!(matches!(
+                s.complete_frame(ids, Err(AlreadySwapped)),
+                Err(AlreadySwapped)
+            ));
+            assert!(s.needs_redraw);
+            assert_eq!(s.windows[&id].pending_callbacks.len(), 2);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            submitted_frame(&mut s);
+            assert_eq!(c.sync_frames(&mut d, &mut s), [1, 2]);
+            let pixel = c.test_pixel();
+            w.0.attach(Some(&pixel), 0, 0);
+            w.0.commit();
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            assert!(s.windows[&id].pending_buffer.is_some());
+            c.request_frames(&w.0, &[3]);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            submitted_frame(&mut s);
+            assert_eq!(c.sync_frames(&mut d, &mut s), [3]);
+        }
+
+        #[test]
+        fn frame_callbacks_follow_sampled_cards_not_client_or_focus() {
+            let (mut d, mut s) = server();
+            s.config.animation.enabled = true;
+            s.config.animation.card_flip_duration_ms = 240;
+            s.flip_style = CardFlipStyle::CrossFade;
+            alt(&mut s, XKB_KEY_S);
+            let mut c = TestClient::connect(&mut d, &mut s);
+            let a = c.frame_window(&mut d, &mut s);
+            let first = s.core.compositor.focus.window.unwrap();
+            let b = c.frame_window(&mut d, &mut s);
+            let second = s.core.compositor.focus.window.unwrap();
+            let mut check = |s: &mut NestedCompositor, seq: u32, expected: &[u32]| {
+                c.request_frames(&a.0, &[100 + seq]);
+                c.request_frames(&b.0, &[200 + seq]);
+                assert!(c.sync_frames(&mut d, s).is_empty());
+                let layers = submitted_frame(s);
+                let mut got = c.sync_frames(&mut d, s);
+                got.sort_unstable(); // 不约束两个根面之间的顺序。
+                assert_eq!(got, expected);
+                layers
+            };
+            assert_eq!(check(&mut s, 1, &[101, 201]).len(), 2);
+            assert!(s.core.move_focused_window_to_slot(0));
+            s.sync_layout_and_configure();
+            check(&mut s, 2, &[202]);
+            alt(&mut s, XKB_KEY_J);
+            // 入场透明也要放行活动卡，立即反向后同一透明卡已成为离场端。
+            assert_eq!(
+                check(&mut s, 3, &[102, 103, 203]),
+                [(second, 1.0), (first, 0.0)]
+            );
+            alt(&mut s, XKB_KEY_K);
+            assert_eq!(check(&mut s, 4, &[204]), [(first, 0.0), (second, 1.0)]);
+            s.anim.tick(0.08);
+            check(&mut s, 5, &[205]);
+            for _ in 0..3 {
+                s.anim.tick(0.1);
+            }
+            check(&mut s, 6, &[206]);
+            alt(&mut s, XKB_KEY_J);
+            s.anim.tick(0.08);
+            let layers = check(&mut s, 7, &[104, 105, 106, 107, 207]);
+            assert_eq!(layers.len(), 2);
+            assert!(layers.iter().all(|(_, alpha)| *alpha > 0.0));
+        }
+
+        #[test]
+        fn frame_callbacks_wait_for_reattach_and_do_not_transfer_on_destroy() {
+            let (mut d, mut s) = server();
+            s.config.animation.enabled = false;
+            alt(&mut s, XKB_KEY_G);
+            let mut c = TestClient::connect(&mut d, &mut s);
+            let a = c.frame_window(&mut d, &mut s);
+            let id = s.core.compositor.focus.window.unwrap();
+            let pixel = c.test_pixel();
+            a.0.attach(Some(&pixel), 0, 0);
+            a.0.commit();
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            assert!(s.windows[&id].pending_buffer.is_some());
+            a.0.attach(None, 0, 0);
+            c.request_frames(&a.0, &[101]);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            assert!(s.windows[&id].explicitly_unmapped && s.windows[&id].pending_buffer.is_none());
+            c.request_frames(&a.0, &[102]);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            submitted_frame(&mut s);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            assert_eq!(s.windows[&id].pending_callbacks.len(), 2);
+            // 由实际尺寸改变触发新的 configure，确认 ack 后再重挂。
+            let serial = c.events.last_configure.unwrap();
+            s.resize_host((1000, 700).into());
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            assert_ne!(c.events.last_configure.unwrap(), serial);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            a.0.attach(Some(&pixel), 0, 0);
+            a.0.commit();
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            assert!(s.windows[&id].pending_buffer.is_some());
+            submitted_frame(&mut s);
+            assert_eq!(c.sync_frames(&mut d, &mut s), [101, 102]);
+
+            let b = c.frame_window(&mut d, &mut s);
+            assert!(s.core.move_focused_window_to_slot(0));
+            s.sync_layout_and_configure();
+            c.request_frames(&a.0, &[103]);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            submitted_frame(&mut s);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            assert_eq!(s.windows[&id].pending_callbacks.len(), 1);
+            a.2.destroy();
+            a.1.destroy();
+            a.0.destroy();
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            assert!(!s.windows.contains_key(&id) && !s.core.registry.is_alive(id));
+            assert!(!s.surface_to_window.values().any(|v| *v == id));
+            assert!(!s.toplevel_to_window.values().any(|v| *v == id));
+            c.request_frames(&b.0, &[201]);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            submitted_frame(&mut s);
+            assert_eq!(c.sync_frames(&mut d, &mut s), [201]);
+            let replacement = c.frame_window(&mut d, &mut s);
+            assert!(s.core.move_focused_window_to_slot(0));
+            s.sync_layout_and_configure();
+            c.request_frames(&replacement.0, &[301]);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            submitted_frame(&mut s);
+            assert_eq!(c.sync_frames(&mut d, &mut s), [301]);
+            submitted_frame(&mut s);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+        }
+
+        #[test]
+        fn frame_callbacks_keep_four_flips_inline_without_truncating_extra_layers() {
+            let (_display, mut state) = server();
+            state.config.animation.enabled = true;
+            let rect = Rect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            };
+            // 第五槽只作为采样输入，验证内联容量不是接收上限。
+            let placements = [0_u8, 1, 2, 3, 4].map(|slot| {
+                let active = u64::from(slot) * 2 + 2;
+                state.anim.trigger_card_flip(
+                    slot,
+                    active - 1,
+                    active,
+                    CardFlipDirection::Next,
+                    rect_to_anim(rect),
+                );
+                (slot, active, rect)
+            });
+            state.anim.tick(0.05);
+            for count in [4, 5] {
+                let mut ids = state.visit_frame_cards(&placements[..count], |_| {});
+                if count == 4 {
+                    assert!(!ids.spilled());
+                }
+                ids.sort_unstable();
+                assert!(ids.into_iter().eq(1..=2 * count as u64));
+            }
+        }
+
         #[test]
         fn unmapped_flip_endpoint_stays_out_until_new_buffer() {
-            use smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
-            use wayland_client::protocol::wl_shm::Format;
-
             let (mut display, mut state) = server();
             state.config.animation.enabled = true;
             alt(&mut state, XKB_KEY_G);
@@ -2870,13 +3214,7 @@ mod linux_nested {
             client.pump(&mut display, &mut state);
             assert!(client.events.configures > 0);
             let first = state.core.compositor.focus.window.unwrap();
-            let fd = memfd_create(c"sky-mirror-pixel", MemfdFlags::CLOEXEC).unwrap();
-            let file = std::fs::File::from(fd);
-            file.set_len(4).unwrap();
-            let shm = client.events.shm.as_ref().unwrap();
-            let pool = shm.create_pool(file.as_fd(), 4, &qh, TestPixel);
-            let pixel = pool.create_buffer(0, 1, 1, 4, Format::Xrgb8888, &qh, TestPixel);
-            pool.destroy();
+            let pixel = client.test_pixel();
             surface.attach(Some(&pixel), 0, 0);
             surface.commit();
             client.pump(&mut display, &mut state);
