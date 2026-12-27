@@ -111,6 +111,119 @@ impl Tree {
     }
 }
 
+fn server_child(parent: &WlSurface) -> WlSurface {
+    smithay::wayland::compositor::get_children(parent)
+        .pop()
+        .unwrap()
+}
+
+impl Tree {
+    fn bare(&self) -> wl_surface::WlSurface {
+        self.c
+            .events
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&self.c.queue.handle(), ())
+    }
+    fn bind(&self, s: &wl_surface::WlSurface, p: &wl_surface::WlSurface) -> WlSubsurface {
+        self.sub
+            .get_subsurface(s, p, &self.c.queue.handle(), TestPixel)
+    }
+    fn server_root(&self) -> &WlSurface {
+        self.s
+            .windows
+            .values()
+            .next()
+            .unwrap()
+            .toplevel
+            .wl_surface()
+    }
+}
+
+// 父先交不可偷取挂图或帧。角色销毁前仍未提交的挂图属于存活的面。
+#[test]
+fn adoption_preserves_pending_until_the_child_commits() {
+    let mut t = Tree::new();
+    t.role.destroy();
+    let (old, r) = t.pixels(4, 4, 0);
+    let (b, used) = t.pixels(4, 4, 1);
+    t.x.attach(Some(&old), 0, 0);
+    t.x.frame(&t.c.queue.handle(), CallbackTag::Frame(81));
+    let role = t.bind(&t.x, &t.root);
+    t.root.commit();
+    assert!(t.sync().is_empty());
+    assert!(content::ready_frames(&server_child(t.server_root())).is_empty());
+    t.x.attach(Some(&b), 0, 0);
+    role.destroy();
+    let next = t.bind(&t.x, &t.root);
+    t.root.commit();
+    t.x.commit();
+    assert!(t.sync().is_empty());
+    assert!(content::ready_frames(&server_child(t.server_root())).is_empty());
+    t.root.commit();
+    assert!(t.sync().is_empty());
+    let ready = content::ready_frames(&server_child(t.server_root()));
+    assert_eq!(ready.len(), 1);
+    next.destroy();
+    t.x.destroy();
+    t.sync();
+    assert_eq!(r.0.load(Ordering::Relaxed), 0);
+    assert_eq!(used.0.load(Ordering::Relaxed), 1);
+}
+
+// 裸父先交时只采纳第一幅子图。第二幅必须等下一次直接父提交。
+#[test]
+fn adoption_observes_the_last_real_parent_cut() {
+    for committed in [true, false] {
+        let mut t = Tree::new();
+        let mid = t.bare();
+        t.role.destroy();
+        let leaf = t.bare();
+        let lr = t.bind(&leaf, &mid);
+        let (a, ra) = t.pixels(4, 4, 1);
+        let (b, rb) = t.pixels(4, 4, 2);
+        let (m, rm) = t.pixels(8, 8, 3);
+        leaf.attach(Some(&a), 0, 0);
+        t.c.request_frames(&leaf, &[81]);
+        mid.attach(Some(&m), 0, 0);
+        mid.frame(&t.c.queue.handle(), CallbackTag::Frame(82));
+        let (pending, rp) = t.pixels(6, 6, 4);
+        if committed {
+            mid.commit();
+            // 已交 82 和未交 83 在接入时必须分开保存。
+            mid.attach(Some(&pending), 0, 0);
+            mid.frame(&t.c.queue.handle(), CallbackTag::Frame(83));
+        }
+        let mr = t.bind(&mid, &t.root);
+        leaf.attach(Some(&b), 0, 0);
+        t.c.request_frames(&leaf, &[84]);
+        t.root.commit();
+        assert!(t.sync().is_empty());
+        let middle = server_child(t.server_root());
+        let child = server_child(&middle);
+        let first = usize::from(committed);
+        assert_eq!(content::ready_frames(&middle).len(), first);
+        assert_eq!(content::ready_frames(&child).len(), first);
+        assert_eq!(ra.0.load(Ordering::Relaxed), 1 - first);
+        assert_eq!(rm.0.load(Ordering::Relaxed), 0);
+        assert_eq!(rp.0.load(Ordering::Relaxed), 0);
+        mid.commit();
+        t.root.commit();
+        assert!(t.sync().is_empty());
+        assert_eq!(content::ready_frames(&middle).len(), 1);
+        assert_eq!(rm.0.load(Ordering::Relaxed), first);
+        assert_eq!(content::ready_frames(&child).len(), 2 - first);
+        assert_eq!(ra.0.load(Ordering::Relaxed), 1);
+        lr.destroy();
+        mr.destroy();
+        t.sync();
+        assert_eq!(rb.0.load(Ordering::Relaxed), 1);
+        assert_eq!(rm.0.load(Ordering::Relaxed), 1);
+        assert_eq!(rp.0.load(Ordering::Relaxed), first);
+    }
+}
+
 #[test]
 fn shared_buffer_waits_for_final_user() {
     let mut t = Tree::new();

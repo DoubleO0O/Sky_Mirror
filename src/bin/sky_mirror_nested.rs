@@ -1972,8 +1972,9 @@ mod linux_nested {
                 .compositor_state
         }
 
-        fn new_subsurface(&mut self, _: &WlSurface, _: &WlSurface) {
+        fn new_subsurface(&mut self, surface: &WlSurface, _: &WlSurface) {
             self.subsurface_roles += 1;
+            self.adopt_content(surface);
         }
 
         fn commit(&mut self, surface: &WlSurface) {

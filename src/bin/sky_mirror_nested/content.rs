@@ -227,10 +227,48 @@ impl NestedCompositor {
         self.surface_to_window.get(&root_of(s).id()).copied()
     }
 
-    /// 0.7 在同步父提交时也会取未提交的子 pending。仅在真实子请求边界接管
-    /// 两种一次性资源，其他客户端协议和菜单仍原样委派。
+    // 挂在裸父下的子面也要保留真实提交边界。暂存内容不授予窗口和输入资格。
+    fn owns_content(&self, root: &WlSurface) -> bool {
+        self.surface_to_window.contains_key(&root.id())
+            || smithay::wayland::compositor::get_role(root).is_none()
+    }
+
+    /// 建立关系时接管本面的两类状态。裸面已生效的内容只等新父接纳，
+    /// 其原有子更新已在裸父提交时推进，不能再借此次接入采纳后续子更新。
+    pub(super) fn adopt_content(&mut self, s: &WlSurface) {
+        if !self.owns_content(&root_of(s)) {
+            return;
+        }
+        self.content_pending(s);
+        let committed = with_states(s, |st| {
+            let mut attrs = st.cached_state.get::<SurfaceAttributes>();
+            let a = attrs.current();
+            if a.buffer.is_none() && a.frame_callbacks.is_empty() {
+                return None;
+            }
+            Some(Update {
+                serial: 0,
+                locked: false,
+                attach: self.take_assignment(a.buffer.take()),
+                props: Properties::from(a),
+                frames: std::mem::take(&mut a.frame_callbacks),
+            })
+        });
+        if let Some(u) = committed {
+            node(s).borrow_mut().cached.push_back(u);
+        }
+    }
+
+    fn take_assignment(&mut self, b: Option<BufferAssignment>) -> Option<Option<Lease>> {
+        b.map(|b| match b {
+            BufferAssignment::NewBuffer(b) => Some(self.buffers.acquire(b)),
+            BufferAssignment::Removed => None,
+        })
+    }
+
+    /// Smithay 0.7 会在同步父提交时取子 pending，先将这两种一次性资源移到面上。
     pub(super) fn content_pending(&self, s: &WlSurface) {
-        if get_parent(s).is_none() || self.content_root(s).is_none() {
+        if get_parent(s).is_none() || !self.owns_content(&root_of(s)) {
             return;
         }
         let local = node(s);
@@ -246,22 +284,24 @@ impl NestedCompositor {
     }
 
     pub(super) fn content_commit(&mut self, s: &WlSurface) {
-        if self.content_root(s).is_none() {
+        let root = root_of(s);
+        let managed = self.surface_to_window.contains_key(&root.id());
+        if !managed && (!self.owns_content(&root) || (s == &root && get_children(s).is_empty())) {
             return;
         }
         self.content_serial += 1;
-        if self.surface_to_window.contains_key(&s.id()) {
+        if s == &root {
             latch_children(s, self.content_serial, None);
+            if !managed {
+                // 裸父没有可见窗口。只推进已采纳的子状态，不能唤醒宿主或更新 Seat。
+                Self::apply_branch(s, self.content_serial, false, &mut Vec::new());
+            }
             return;
         }
         self.content_pending(s);
         let local = node(s);
         let mut n = local.borrow_mut();
-        let n = &mut *n;
-        let attach = n.attach.take().map(|b| match b {
-            BufferAssignment::NewBuffer(b) => Some(self.buffers.acquire(b)),
-            BufferAssignment::Removed => None,
-        });
+        let attach = self.take_assignment(n.attach.take());
         let props = with_states(s, |st| {
             Properties::from(st.cached_state.get::<SurfaceAttributes>().pending())
         });
@@ -280,7 +320,11 @@ impl NestedCompositor {
             u.inherit(old);
         }
         n.cached.push_back(u);
+        drop(n);
         latch_children(s, self.content_serial, replaced);
+        if !managed && !is_sync_subsurface(s) {
+            Self::apply_branch(s, self.content_serial, false, &mut Vec::new());
+        }
     }
 
     // Nested 无异步提交阻断器。每个 DCU 在本次分发内结清，只有未被直接父
@@ -381,9 +425,11 @@ fn unmap_role(s: &WlSurface) {
         ready.append(&mut u.frames);
     }
     let frames = std::mem::take(&mut n.frames);
+    let attach = n.attach.take();
     *n = Node {
         ready,
         frames,
+        attach,
         ..Default::default()
     };
 }
