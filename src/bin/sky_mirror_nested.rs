@@ -1536,12 +1536,24 @@ mod linux_nested {
         }
 
         fn surface_under(&self, pos: Point<f64, Logical>) -> Option<PointerTarget> {
-            self.popup_under(pos)
-                .or_else(|| self.toplevel_under(pos).map(|(_, target)| target))
+            // 只在本次查询中共享逻辑布局。弹窗未中时仍按原槽位逆序查顶层。
+            let placements = self.current_placements();
+            self.popup_under_in(pos, Some(&placements)).or_else(|| {
+                self.toplevel_under_in(pos, &placements)
+                    .map(|(_, target)| target)
+            })
         }
 
         fn toplevel_under(&self, pos: Point<f64, Logical>) -> Option<(u8, PointerTarget)> {
-            for (slot, win_id, rect) in self.current_placements().into_iter().rev() {
+            self.toplevel_under_in(pos, &self.current_placements())
+        }
+
+        fn toplevel_under_in(
+            &self,
+            pos: Point<f64, Logical>,
+            placements: &[(u8, WindowId, Rect)],
+        ) -> Option<(u8, PointerTarget)> {
+            for &(slot, win_id, rect) in placements.iter().rev() {
                 if pointer_point_in_rect(pos, rect)
                     && let Some(managed) = self.pointer_window(win_id)
                 {
@@ -5277,6 +5289,63 @@ mod linux_nested {
                 ),
                 "{events:?}"
             );
+        }
+
+        #[test]
+        fn popup_miss_keeps_slot_order_when_overlapping_menus_change_focus() {
+            let (mut d, mut s, [mut a, mut b], [left, right]) = split_pointer_windows();
+            // 两个根窗口的菜单覆盖右格同一像素。改变键盘焦点后，菜单顺序必须跟随。
+            let mut menu = |c: &mut TestClient, parent: &xdg_surface::XdgSurface, x| {
+                let q = c.queue.handle();
+                let pos = c.events.shell.as_ref().unwrap().create_positioner(&q, ());
+                pos.set_size(1, 1);
+                pos.set_anchor_rect(x, 13, 1, 1);
+                pos.set_anchor(xdg_positioner::Anchor::TopLeft);
+                pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+                let (surface, shell) = c.xdg_surface();
+                let role = shell.get_popup(Some(parent), &pos, &q, ());
+                surface.commit();
+                c.sync_frames(&mut d, &mut s);
+                surface.attach(Some(&c.test_pixel()), 0, 0);
+                surface.commit();
+                c.sync_frames(&mut d, &mut s);
+                (surface, shell, role)
+            };
+            let left_menu = menu(&mut a, &left.1, 412);
+            let right_menu = menu(&mut b, &right.1, 12);
+            let point = (420.5, 21.5).into();
+            let pointer = s.seat.get_pointer().unwrap();
+            s.handle_pointer_motion(point, 1);
+            assert_eq!(
+                pointer.current_focus().unwrap().client().unwrap().id(),
+                a.server_id
+            );
+            alt(&mut s, XKB_KEY_2);
+            let (front, origin) = s.surface_under(point).unwrap();
+            assert_eq!(front.client().unwrap().id(), b.server_id);
+            assert_eq!(origin, (420., 21.).into());
+            assert_eq!(pointer.current_focus(), Some(front));
+
+            // 菜单外是各自的逻辑槽位，间隙仍为空。静止销毁后按同一点重新命中。
+            for (x, client, origin_x) in [(100., &a, 8.), (421., &b, 408.)] {
+                let (hit, origin) = s.surface_under((x, 21.5).into()).unwrap();
+                assert_eq!(hit.client().unwrap().id(), client.server_id);
+                assert_eq!(origin, (origin_x, 8.).into());
+            }
+            assert!(s.surface_under((400., 21.5).into()).is_none());
+            let (aid, bid) = (a.server_id.clone(), b.server_id.clone());
+            for ((surface, shell, role), client, expected) in
+                [(right_menu, &mut b, aid), (left_menu, &mut a, bid)]
+            {
+                role.destroy();
+                shell.destroy();
+                surface.destroy();
+                client.sync_frames(&mut d, &mut s);
+                assert_eq!(
+                    pointer.current_focus().unwrap().client().unwrap().id(),
+                    expected
+                );
+            }
         }
 
         #[test]
