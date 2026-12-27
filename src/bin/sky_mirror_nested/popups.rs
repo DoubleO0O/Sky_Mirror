@@ -309,7 +309,7 @@ impl NestedCompositor {
             return Vec::new();
         }
         let mut visible = Vec::new();
-        // 单查弹窗和绘制时，仅在存在角色后才计算布局。焦点根优先，组内保序。
+        // 绘制和联合命中复用已有布局，仅单查弹窗时按需计算。焦点根优先，组内保序。
         let current;
         let placements = match placements {
             Some(placements) => placements,
@@ -358,6 +358,7 @@ impl NestedCompositor {
     pub(super) fn popup_elements(
         &mut self,
         renderer: &mut GlesRenderer,
+        placements: &[(u8, WindowId, Rect)],
     ) -> Vec<WaylandSurfaceRenderElement<GlesRenderer>> {
         let mut elements = Vec::new();
         self.popups.drawn.clear();
@@ -370,7 +371,7 @@ impl NestedCompositor {
                 .into(),
         );
         let mut opaque = Vec::new();
-        for (surface, origin) in self.popup_surfaces(None) {
+        for (surface, origin) in self.popup_surfaces(Some(placements)) {
             let tree: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
                 render_elements_from_surface_tree(
                     renderer,
