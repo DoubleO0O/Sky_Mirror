@@ -2369,7 +2369,7 @@ mod linux_nested {
             ) {
                 let s = data.surface();
                 state.subsurface_roles = state.subsurface_roles.saturating_sub(1);
-                if s.is_alive() && state.content_root(s).is_some() {
+                if s.is_alive() {
                     state.detached_content(s, false);
                 }
                 <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client, role, data);

@@ -352,20 +352,10 @@ impl NestedCompositor {
     }
 
     pub(super) fn detached_content(&mut self, s: &WlSurface, dying: bool) {
-        let local = node(s);
-        let mut n = local.borrow_mut();
-        // 同父重建不能沿用旧图或抓取。已请求的回调归仍存活的 wl_surface。
-        let mut ready = std::mem::take(&mut n.ready);
-        for mut u in n.cached.drain(..) {
-            ready.append(&mut u.frames);
+        unmap_role(s);
+        if self.content_root(s).is_none() {
+            return;
         }
-        let frames = std::mem::take(&mut n.frames);
-        *n = Node {
-            ready,
-            frames,
-            ..Default::default()
-        };
-        drop(n);
         self.needs_redraw = true;
         self.before_drag_destroy(s.id());
         self.revoke_content_press(&s.id());
@@ -379,7 +369,30 @@ impl NestedCompositor {
     }
 }
 
+// 销毁角色时父链可能已经断开。只清已有的普通内容状态，不为菜单新建节点。
+fn unmap_role(s: &WlSurface) {
+    let Some(local) = with_states(s, |st| st.data_map.get::<Local>().cloned()) else {
+        return;
+    };
+    let mut n = local.borrow_mut();
+    // 同父重建不能沿用旧图或抓取。已请求的回调归仍存活的 wl_surface。
+    let mut ready = std::mem::take(&mut n.ready);
+    for mut u in n.cached.drain(..) {
+        ready.append(&mut u.frames);
+    }
+    let frames = std::mem::take(&mut n.frames);
+    *n = Node {
+        ready,
+        frames,
+        ..Default::default()
+    };
+}
+
 pub(super) fn forget_surface(s: &WlSurface) {
+    // Smithay 随后会解除直接子面的父关系，先释放即将孤立的挂图。
+    for child in get_children(s) {
+        unmap_role(&child);
+    }
     if let Some(local) = with_states(s, |st| st.data_map.get::<Local>().cloned()) {
         *local.borrow_mut() = Node::default();
     }

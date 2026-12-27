@@ -304,3 +304,40 @@ fn empty_role_does_not_change_root_input() {
     t.sync();
     assert!(t.s.surface_under(at).is_some());
 }
+
+#[test]
+fn orphaned_role_releases_committed_image_on_teardown() {
+    for parent_dies in [false, true] {
+        let mut t = Tree::new();
+        let q = t.c.queue.handle();
+        let leaf =
+            t.c.events
+                .compositor
+                .as_ref()
+                .unwrap()
+                .create_surface(&q, ());
+        let role = t.sub.get_subsurface(&leaf, &t.x, &q, TestPixel);
+        let (buf, r) = t.pixels(8, 8, 0xff0000);
+        leaf.attach(Some(&buf), 0, 0);
+        leaf.commit();
+        t.x.commit();
+        t.root.commit();
+        t.sync();
+        assert_eq!(r.0.load(Ordering::Relaxed), 0);
+        if parent_dies {
+            t.x.destroy();
+        } else {
+            t.role.destroy();
+        }
+        t.sync();
+        if parent_dies {
+            assert_eq!(r.0.load(Ordering::Relaxed), 1);
+        }
+        role.destroy();
+        t.sync();
+        assert_eq!(r.0.load(Ordering::Relaxed), 1);
+        leaf.destroy();
+        t.sync();
+        assert_eq!(r.0.load(Ordering::Relaxed), 1);
+    }
+}
