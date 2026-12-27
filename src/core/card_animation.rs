@@ -643,6 +643,12 @@ impl CardAnimationEngine {
             .retain(|_, flip| flip.from_window != window && flip.to_window != window);
     }
 
+    /// 仅在窗口移除时清退布局。插值和旧矩形可能并存，保留插值会让 tick 写回已失效的 ID。
+    pub(crate) fn forget_window_layout(&mut self, window_id: u64) {
+        self.layout_animations.remove(&window_id);
+        self.settled_layouts.remove(&window_id);
+    }
+
     /// 为窗口设置新的布局矩形，并以约 `200ms` 平滑过渡到该矩形。
     ///
     /// 首次设置某个窗口时，当前矩形就是该次传入的矩形；后续设置会从上次
@@ -945,6 +951,34 @@ mod tests {
         width: 360.0,
         height: 640.0,
     };
+
+    #[test]
+    fn removed_window_layout_does_not_accumulate_or_interrupt_other_cards() {
+        let mut engine = CardAnimationEngine::new();
+        let goal = AnimRect {
+            x: 420.0,
+            ..TARGET_RECT
+        };
+        engine.set_layout_target(1, TARGET_RECT);
+        engine.set_layout_target(1, goal);
+        engine.trigger_card_flip(0, 1, 2, CardFlipDirection::Next, goal);
+        engine.tick(0.05);
+        let before = engine.sample_slot_cards(0, 2, goal);
+        assert_eq!(before.len(), 2);
+
+        // 连续销毁时只应留下存活窗口的布局，重复清退不能重置其它插值或翻卡。
+        for id in 3..4099 {
+            engine.set_layout_target(id, TARGET_RECT);
+            engine.set_layout_target(id, goal);
+            engine.forget_window_layout(id);
+            engine.forget_window_layout(id);
+        }
+        assert_eq!(engine.layout_animations.len(), 1);
+        assert_eq!(engine.settled_layouts.len(), 1);
+        assert_eq!(engine.sample_slot_cards(0, 2, goal), before);
+        engine.tick(0.05);
+        assert!(engine.sample_window_rect(1, TARGET_RECT).x > before[0].rect.x);
+    }
 
     #[test]
     fn prune_flips_by_slot_identity_without_resetting_layout() {
