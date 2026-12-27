@@ -88,16 +88,24 @@ struct Placement {
     depth: i64,
 }
 
+/// 本地提交序号只用于截断同步队列。直接父提交之后的新图不得借旧父提交生效。
+struct Update {
+    serial: u64,
+    locked: bool,
+    attach: Option<Option<Lease>>,
+    props: Properties,
+    frames: Vec<WlCallback>,
+}
+
 /// 尚未 wl_surface.commit 的挂载不拥有 release，已提交的挂载由 Lease 唯一管理。
 #[derive(Default)]
 struct Node {
     position: Placement,
-    queued_position: Option<Placement>,
+    queued_position: std::collections::VecDeque<(u64, Placement)>,
+    generation: Rc<()>,
     attach: Option<BufferAssignment>,
     frames: Vec<WlCallback>,
-    pending: Option<Option<Lease>>,
-    cached: Option<Properties>,
-    waiting: Vec<WlCallback>,
+    cached: std::collections::VecDeque<Update>,
     current: Properties,
     image: Option<Lease>,
     texture: Option<GlesTexture>,
@@ -119,7 +127,7 @@ pub(super) fn root_of(s: &WlSurface) -> WlSurface {
 
 /// 0.7 的 place_above/below 直接改变树序，position 又可能先随 desync 子提交更新。
 /// 仅在直接父真的 commit 时取一次带父占位的顺序。同步父还要等祖先生效。
-fn latch_children(parent: &WlSurface) {
+fn latch_children(parent: &WlSurface, serial: u64, replaced: Option<u64>) {
     if get_children(parent).is_empty() {
         return;
     }
@@ -149,10 +157,23 @@ fn latch_children(parent: &WlSurface) {
     };
     for (i, (s, offset)) in layers.into_iter().enumerate() {
         if s != *parent {
-            node(&s).borrow_mut().queued_position = Some(Placement {
-                offset,
-                depth: i as i64 - mid as i64,
-            });
+            let local = node(&s);
+            let mut n = local.borrow_mut();
+            if let Some(seq) = replaced
+                && n.queued_position.back().is_some_and(|(old, _)| *old == seq)
+            {
+                n.queued_position.pop_back();
+            }
+            if let Some(u) = n.cached.back_mut() {
+                u.locked = true;
+            }
+            n.queued_position.push_back((
+                serial,
+                Placement {
+                    offset,
+                    depth: i as i64 - mid as i64,
+                },
+            ));
         }
     }
 }
@@ -184,76 +205,99 @@ impl NestedCompositor {
         if self.content_root(s).is_none() {
             return;
         }
-        latch_children(s);
+        self.content_serial += 1;
         if self.surface_to_window.contains_key(&s.id()) {
+            latch_children(s, self.content_serial, None);
             return;
         }
         self.content_pending(s);
         let local = node(s);
         let mut n = local.borrow_mut();
         let n = &mut *n;
-        if let Some(b) = n.attach.take() {
-            n.pending = Some(match b {
-                BufferAssignment::NewBuffer(b) => Some(self.buffers.acquire(b)),
-                BufferAssignment::Removed => None,
-            });
-        }
-        n.cached = Some(with_states(s, |st| {
+        let attach = n.attach.take().map(|b| match b {
+            BufferAssignment::NewBuffer(b) => Some(self.buffers.acquire(b)),
+            BufferAssignment::Removed => None,
+        });
+        let props = with_states(s, |st| {
             Properties::from(st.cached_state.get::<SurfaceAttributes>().pending())
-        }));
-        n.waiting.append(&mut n.frames);
+        });
+        // 同一个尚未被父采纳的段只保留最后的图和位置，请求仍保持提交次序。
+        let mut u = Update {
+            serial: self.content_serial,
+            locked: false,
+            attach,
+            props,
+            frames: std::mem::take(&mut n.frames),
+        };
+        let mut replaced = None;
+        if n.cached.back().is_some_and(|old| !old.locked) {
+            let mut old = n.cached.pop_back().unwrap();
+            replaced = Some(old.serial);
+            u.attach = u.attach.or(old.attach);
+            old.frames.append(&mut u.frames);
+            u.frames = old.frames;
+        }
+        n.cached.push_back(u);
+        latch_children(s, self.content_serial, replaced);
     }
 
-    /// 生效事务只从不受同步祖先约束的提交开始。遇到独立 desync 分支
-    /// 不跨过去取其孙面的状态。set_desync 解开最后约束时也要兑现已有缓存。
+    // Nested 无异步提交阻断器。每个 DCU 在本次分发内结清，只有未被直接父
+    // 采纳的 SCU 或尚待祖先生效的 SCU 仍在队列中。切换前后的有效同步性都要核。
     pub(super) fn apply_content(&mut self, s: &WlSurface, unlock: bool) {
         let mut invalid = Vec::new();
-        let mut changed = false;
-        self.apply_branch(s, unlock, &mut invalid, &mut changed);
-        if changed {
+        if Self::apply_branch(s, self.content_serial, unlock, &mut invalid) {
             self.needs_redraw = true;
             self.content_changed(&invalid);
         }
     }
 
     fn apply_branch(
-        &self,
         s: &WlSurface,
+        through: u64,
         unlock: bool,
         invalid: &mut Vec<WlSurface>,
-        changed: &mut bool,
-    ) {
-        if get_parent(s).is_some() {
+    ) -> bool {
+        let mut applied = None;
+        if get_parent(s).is_none() {
+            applied = Some(through);
+        } else {
             let local = node(s);
             let mut n = local.borrow_mut();
-            let n = &mut *n;
-            if let Some(props) = n.cached.take() {
-                n.current = props;
-                n.ready.append(&mut n.waiting);
-                if let Some(b) = n.pending.take() {
+            while n.cached.front().is_some_and(|u| u.serial <= through) {
+                let mut u = n.cached.pop_front().unwrap();
+                n.current = u.props;
+                n.ready.append(&mut u.frames);
+                if let Some(b) = u.attach {
                     if b.is_none() {
                         invalid.push(s.clone());
                     }
                     n.image = b;
                     n.texture = None;
                 }
-                *changed = true;
+                applied = Some(u.serial);
             }
         }
+        let mut changed = applied.is_some();
         for child in get_children(s) {
-            let sync = is_sync_subsurface(&child);
-            if !unlock || !sync {
+            if let Some(cut) = applied {
                 let local = node(&child);
                 let mut n = local.borrow_mut();
-                if let Some(pos) = n.queued_position.take() {
-                    n.position = pos;
-                    *changed = true;
+                while n
+                    .queued_position
+                    .front()
+                    .is_some_and(|(seq, _)| *seq <= cut)
+                {
+                    n.position = n.queued_position.pop_front().unwrap().1;
                 }
             }
-            if sync != unlock {
-                self.apply_branch(&child, unlock, invalid, changed);
+            let sync = is_sync_subsurface(&child);
+            if unlock && !sync {
+                changed |= Self::apply_branch(&child, through, true, invalid);
+            } else if sync && let Some(cut) = applied {
+                changed |= Self::apply_branch(&child, cut, false, invalid);
             }
         }
+        changed
     }
 
     pub(super) fn detached_content(&mut self, s: &WlSurface) {
@@ -261,7 +305,9 @@ impl NestedCompositor {
         let mut n = local.borrow_mut();
         // 同父重建不能沿用旧图或抓取。已请求的回调归仍存活的 wl_surface。
         let mut ready = std::mem::take(&mut n.ready);
-        ready.append(&mut n.waiting);
+        for mut u in n.cached.drain(..) {
+            ready.append(&mut u.frames);
+        }
         let frames = std::mem::take(&mut n.frames);
         *n = Node {
             ready,
@@ -287,4 +333,365 @@ pub(super) fn pending_request(request: &wl_surface::Request) -> bool {
         request,
         wl_surface::Request::Attach { .. } | wl_surface::Request::Frame { .. }
     )
+}
+
+use smithay::backend::renderer::{Texture, element::Element};
+use smithay::wayland::compositor::RectangleKind;
+
+type PixelRect = Rectangle<i32, Physical>;
+type Pt = Point<f64, Logical>;
+type Card = TextureRenderElement<GlesTexture>;
+
+/// #119 静态根按 dst 大小取源，未做整图拉伸。以目标左上角为缓冲原点。
+/// 只换算根缓冲倍率和方向。命中沿用活动逻辑槽，绘制使用当帧元素几何。
+#[derive(Clone, Copy)]
+pub(super) struct Mapping {
+    origin: Pt,
+    raw: Size<f64, Logical>,
+    scale: f64,
+    transform: Transform,
+}
+fn inverse(t: Transform) -> Transform {
+    if t.flipped() { t } else { t.invert() }
+}
+impl Mapping {
+    fn new(w: &ManagedWindow, origin: Pt) -> Option<Self> {
+        let props = &w.content.accepted;
+        let scale = f64::from(props.scale);
+        if scale <= 0. || w.last_buffer_error.is_some() {
+            return None;
+        }
+        let size = w.texture.as_ref()?.size();
+        Some(Self {
+            origin,
+            raw: (size.w as f64 / scale, size.h as f64 / scale).into(),
+            scale,
+            transform: props.transform,
+        })
+    }
+    fn point(self, q: Pt) -> Pt {
+        let area = self.transform.transform_size(self.raw);
+        self.origin
+            + inverse(self.transform)
+                .transform_point_in(q, &area)
+                .upscale(self.scale)
+    }
+    fn project(self, offset: Pt, size: Size<f64, Logical>) -> Rectangle<f64, Physical> {
+        let a = self.point(offset);
+        let b = self.point(offset + size.to_point());
+        Rectangle::new(
+            (a.x.min(b.x), a.y.min(b.y)).into(),
+            ((b.x - a.x).abs(), (b.y - a.y).abs()).into(),
+        )
+    }
+    pub(super) fn local(self, pos: Pt) -> Pt {
+        self.transform
+            .transform_point_in((pos - self.origin).downscale(self.scale), &self.raw)
+    }
+}
+
+/// 节点须有图才向下展开。树锁外读取已锁存的深度，父在正负两组之间。
+/// 绘制和指针查询共用此顺序，不以本帧是否发过回调决定命中。
+fn visit(s: &WlSurface, offset: Pt, visit_layer: &mut impl FnMut(&WlSurface, Pt) -> bool) -> bool {
+    let mut children = get_children(s);
+    children.reverse();
+    children.sort_by_key(|c| node(c).borrow().position.depth);
+    let mid = children.partition_point(|c| node(c).borrow().position.depth <= 0);
+    let mut visit_child = |c: &WlSurface| {
+        let local = node(c);
+        let n = local.borrow();
+        if n.texture.is_none() || !c.is_alive() {
+            return false;
+        }
+        let p = offset + n.position.offset.to_f64();
+        drop(n);
+        visit(c, p, visit_layer)
+    };
+    if children[..mid].iter().any(&mut visit_child) {
+        return true;
+    }
+    if visit_layer(s, offset) {
+        return true;
+    }
+    children[mid..].iter().any(|c| {
+        let local = node(c);
+        let n = local.borrow();
+        if n.texture.is_none() || !c.is_alive() {
+            return false;
+        }
+        let p = offset + n.position.offset.to_f64();
+        drop(n);
+        visit(c, p, visit_layer)
+    })
+}
+
+/// 子树在同步状态生效后才可导入。只接受实际成功的 SHM 纹理，不用旧图抵新图。
+fn upload(root: &WlSurface, renderer: &mut GlesRenderer) {
+    for child in get_children(root) {
+        let local = node(&child);
+        let mut n = local.borrow_mut();
+        if n.texture.is_none()
+            && let Some(b) = n.image.as_ref()
+            && b.is_alive()
+        {
+            let solid = buffer_has_alpha(b) == Some(false);
+            match renderer.import_shm_buffer(b, None, &[]) {
+                Ok(texture) => {
+                    n.solid = solid;
+                    n.texture = Some(texture);
+                }
+                Err(e) => eprintln!("[Sky Mirror] 子面 SHM 导入失败 {e}"),
+            }
+        }
+        if n.texture.is_some() {
+            drop(n);
+            upload(&child, renderer);
+        }
+    }
+}
+
+/// GLES 纹理方向是子缓冲到逻辑域，再从根逻辑域到原根缓冲。反射不能只加角度。
+fn orientation(root: Transform, child: Transform) -> Transform {
+    if root == Transform::Normal {
+        return child;
+    }
+    let size = (1., 1.).into();
+    let p: Pt = (0.25, 0.125).into();
+    let q = inverse(root).transform_point_in(child.transform_point_in(p, &size), &size);
+    use Transform::*;
+    [
+        Normal, _90, _180, _270, Flipped, Flipped90, Flipped180, Flipped270,
+    ]
+    .into_iter()
+    .find(|t| t.transform_point_in(p, &size) == q)
+    .unwrap()
+}
+
+fn child_card(
+    renderer: &GlesRenderer,
+    n: &Node,
+    map: Mapping,
+    offset: Pt,
+    card: PixelRect,
+    alpha: f32,
+) -> Option<Card> {
+    let texture = n.texture.as_ref()?;
+    let size = texture
+        .size()
+        .to_logical(n.current.scale, n.current.transform);
+    if size.is_empty() {
+        return None;
+    }
+    let full = map.project(offset, size.to_f64());
+    let clip = full.intersection(card.to_f64())?;
+    let dst: Size<i32, Logical> = (clip.size.w.round() as i32, clip.size.h.round() as i32).into();
+    if dst.is_empty() {
+        return None;
+    }
+    // 先在方向已变换的逻辑域裁切，再逆算源像素。TextureRenderElement::src
+    // 还会按目标大小换算一次，所以按该大小反解传入的逻辑源区。
+    let t = orientation(map.transform, n.current.transform);
+    let ratio = f64::from(n.current.scale) / map.scale;
+    let part: Rectangle<f64, Logical> = Rectangle::new(
+        (
+            (clip.loc.x - full.loc.x) * ratio,
+            (clip.loc.y - full.loc.y) * ratio,
+        )
+            .into(),
+        (clip.size.w * ratio, clip.size.h * ratio).into(),
+    );
+    let area = (full.size.w * ratio, full.size.h * ratio).into();
+    let pixels = transform_box(inverse(t), part, area);
+    let src = inverse(t).transform_rect_in(pixels, &t.transform_size(dst.to_f64()));
+    Some(TextureRenderElement::from_static_texture(
+        Id::new(),
+        renderer.context_id(),
+        (clip.loc.x, clip.loc.y),
+        texture.clone(),
+        1,
+        t,
+        Some(alpha),
+        Some(src),
+        Some(dst),
+        None,
+        Kind::Unspecified,
+    ))
+}
+
+fn transform_box(
+    t: Transform,
+    rect: Rectangle<f64, Logical>,
+    size: Size<f64, Logical>,
+) -> Rectangle<f64, Logical> {
+    let a = t.transform_point_in(rect.loc, &size);
+    let b = t.transform_point_in(rect.loc + rect.size.to_point(), &size);
+    Rectangle::new(
+        (a.x.min(b.x), a.y.min(b.y)).into(),
+        ((b.x - a.x).abs(), (b.y - a.y).abs()).into(),
+    )
+}
+
+/// 几何遮挡必须来自已导入图的格式或有效的不透明区域。
+fn coverage(
+    elem: &Card,
+    solid: bool,
+    props: &Properties,
+    map: Mapping,
+    offset: Pt,
+) -> Vec<PixelRect> {
+    if elem.alpha() < 1. {
+        return Vec::new();
+    }
+    let bounds = elem.geometry(1.0.into());
+    if solid {
+        return vec![bounds];
+    }
+    let mut opaque = Vec::new();
+    if let Some(region) = &props.opaque {
+        for &(kind, r) in &region.rects {
+            let area = map.project(offset + r.loc.to_f64(), r.size.to_f64());
+            if let Some(rect) = area.intersection(bounds.to_f64()) {
+                let rect = rect.to_i32_round();
+                match kind {
+                    RectangleKind::Add => opaque.push(rect),
+                    RectangleKind::Subtract => {
+                        opaque = Rectangle::subtract_rects_many(opaque, [rect])
+                    }
+                }
+            }
+        }
+    }
+    opaque
+}
+
+type Recipient = (WlSurface, Weak<()>, usize);
+#[derive(Default)]
+pub(super) struct Scene {
+    // 卡片仍按原 z 稳定排序。只有有子面时才建关联和遮挡记录。
+    pub(super) cards: Vec<(i32, Card)>,
+    layers: HashMap<Id, (Option<Recipient>, Vec<PixelRect>)>,
+    pub(super) cover: Vec<PixelRect>,
+}
+impl Scene {
+    pub(super) fn append(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        w: &ManagedWindow,
+        z: i32,
+        elem: Card,
+        track: bool,
+    ) {
+        let root = w.toplevel.wl_surface();
+        let dst = elem.geometry(1.0.into());
+        let alpha = elem.alpha();
+        let Some(map) =
+            Mapping::new(w, (dst.loc.x as f64, dst.loc.y as f64).into()).filter(|_| track)
+        else {
+            self.cards.push((z, elem));
+            return;
+        };
+        self.layers.insert(
+            elem.id().clone(),
+            (
+                None,
+                coverage(
+                    &elem,
+                    w.content.solid,
+                    &w.content.accepted,
+                    map,
+                    Pt::default(),
+                ),
+            ),
+        );
+        let mut base = Some(elem);
+        upload(root, renderer);
+        visit(root, Pt::default(), &mut |s, offset| {
+            if s == root {
+                self.cards
+                    .push((z, base.take().expect("每棵内容树只能有一个根")));
+            } else {
+                let local = node(s);
+                let n = local.borrow();
+                if let Some(child) = child_card(renderer, &n, map, offset, dst, alpha) {
+                    let recipient = (s.clone(), Rc::downgrade(&n.generation), n.ready.len());
+                    self.layers.insert(
+                        child.id().clone(),
+                        (
+                            Some(recipient),
+                            coverage(&child, n.solid, &n.current, map, offset),
+                        ),
+                    );
+                    self.cards.push((z, child));
+                }
+            }
+            false
+        });
+    }
+
+    pub(super) fn finish(
+        mut self,
+        roots: FrameRecipients,
+        elements: &[Card],
+        menus: &[impl Element],
+        output: PixelRect,
+    ) -> FrameBatch {
+        let mut batch = FrameBatch::from(roots);
+        if self.layers.is_empty() {
+            return batch;
+        }
+        for menu in menus {
+            if menu.alpha() < 1. {
+                continue;
+            }
+            let origin = menu.geometry(1.0.into()).loc;
+            for mut r in menu.opaque_regions(1.0.into()) {
+                r.loc += origin;
+                self.cover.push(r);
+            }
+        }
+        for elem in elements {
+            let Some((child, regions)) = self.layers.remove(elem.id()) else {
+                continue;
+            };
+            if let Some(target) = child
+                && elem.alpha() > 0.
+                && let Some(r) = elem.geometry(1.0.into()).intersection(output)
+                && !r.subtract_rects(self.cover.iter().copied()).is_empty()
+                && !batch.children.iter().any(|(s, _, _)| s == &target.0)
+            {
+                batch.children.push(target);
+            }
+            self.cover.extend(regions);
+        }
+        batch
+    }
+}
+
+/// 仅含本次实际绘制的资格，提交失败时直接丢弃，未取走的请求仍归原面。
+pub(super) struct FrameBatch {
+    pub(super) roots: FrameRecipients,
+    children: Vec<Recipient>,
+}
+impl From<FrameRecipients> for FrameBatch {
+    fn from(roots: FrameRecipients) -> Self {
+        Self {
+            roots,
+            children: Vec::new(),
+        }
+    }
+}
+impl FrameBatch {
+    pub(super) fn complete_children(&self, time: u32) {
+        for (s, generation, count) in &self.children {
+            if !s.is_alive() || generation.upgrade().is_none() {
+                continue;
+            }
+            let local = node(s);
+            let mut n = local.borrow_mut();
+            let len = (*count).min(n.ready.len());
+            for cb in n.ready.drain(..len) {
+                cb.done(time);
+            }
+        }
+    }
 }

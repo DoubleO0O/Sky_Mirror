@@ -30,6 +30,7 @@ mod host;
 #[path = "sky_mirror_nested"]
 mod linux_nested {
     mod content;
+    use content::FrameBatch;
     mod popups;
     mod runtime_socket;
     mod session_lifecycle;
@@ -57,7 +58,7 @@ mod linux_nested {
             renderer::{
                 Color32F, Frame, ImportMemWl, Renderer,
                 element::{Id, Kind, texture::TextureRenderElement},
-                gles::{GlesRenderer, GlesTexture},
+                gles::{GlesRenderer, GlesTarget, GlesTexture},
                 utils::draw_render_elements,
             },
             winit::{self, WinitEvent},
@@ -470,6 +471,7 @@ mod linux_nested {
         data_device_state: DataDeviceState,
         popups: popups::Popups,
         buffers: content::Buffers,
+        content_serial: u64,
         _output_manager_state: OutputManagerState,
         seat: Seat<Self>,
         output: Output,
@@ -574,6 +576,7 @@ mod linux_nested {
                 data_device_state,
                 popups: popups::Popups::default(),
                 buffers: content::Buffers::default(),
+                content_serial: 0,
                 _output_manager_state: output_manager_state,
                 seat,
                 output,
@@ -1644,13 +1647,15 @@ mod linux_nested {
 
         fn complete_frame(
             &mut self,
-            recipients: FrameRecipients,
+            recipients: impl Into<FrameBatch>,
             submitted: Result<(), smithay::backend::SwapBuffersError>,
         ) -> Result<(), smithay::backend::SwapBuffersError> {
             submitted?;
             self.send_popup_frames();
             let elapsed_ms = self.start_time.elapsed().as_millis() as u32;
-            for id in recipients {
+            let batch = recipients.into();
+            batch.complete_children(elapsed_ms);
+            for id in batch.roots {
                 let Some(managed) = self.windows.get_mut(&id) else {
                     continue;
                 };
@@ -1681,203 +1686,202 @@ mod linux_nested {
         ) -> Result<(), Box<dyn std::error::Error>> {
             let output_phys = backend.window_size();
             let output_damage = Rectangle::from_size(output_phys);
-            let placements = self.current_placements();
-            let summaries = self.core.slot_stack_summaries();
-
             let recipients = {
                 let (renderer, mut framebuffer) = backend.bind()?;
-                self.import_pending_buffers(renderer);
-                let menus = self.popup_elements(renderer, &placements);
+                self.paint_scene(renderer, &mut framebuffer, output_phys)?
+            };
+            self.complete_frame(recipients, backend.submit(Some(&[output_damage])))?;
+            Ok(())
+        }
 
-                // 按 z_order 收集需要绘制的卡片纹理元素。
-                let mut draw_cards = Vec::new();
-                let recipients = self.visit_frame_cards(&placements, |card| {
-                    if let Some(managed) = self.windows.get(&card.window_id) {
-                        if let Some(tex) = managed.texture.clone() {
-                            let scaled_w = (card.rect.width * card.scale).max(1.0);
-                            let scaled_h = (card.rect.height * card.scale).max(1.0);
-                            let draw_x =
-                                card.rect.x + (card.rect.width - scaled_w) * 0.5 + card.offset_x;
-                            let draw_y =
-                                card.rect.y + (card.rect.height - scaled_h) * 0.5 + card.offset_y;
+        /// 生产与离屏共用到 finish 为止。只有宿主可在实际提交成功后兑现该批资格。
+        fn paint_scene(
+            &mut self,
+            renderer: &mut GlesRenderer,
+            target: &mut GlesTarget<'_>,
+            output_phys: Size<i32, Physical>,
+        ) -> Result<FrameBatch, Box<dyn std::error::Error>> {
+            let output_damage = Rectangle::from_size(output_phys);
+            let placements = self.current_placements();
+            let summaries = self.core.slot_stack_summaries();
+            self.import_pending_buffers(renderer);
+            let menus = self.popup_elements(renderer, &placements);
 
-                            let elem = TextureRenderElement::from_static_texture(
-                                Id::new(),
-                                renderer.context_id(),
-                                (draw_x as f64, draw_y as f64),
-                                tex,
-                                1,
-                                Transform::Normal,
-                                Some(card.opacity.clamp(0.0, 1.0)),
-                                None,
-                                Some(Size::from((
-                                    scaled_w.round() as i32,
-                                    scaled_h.round() as i32,
-                                ))),
-                                None,
-                                Kind::Unspecified,
-                            );
-                            draw_cards.push((card.z_order, elem));
-                        }
-                    }
-                });
-                // Smithay 按从前到后的列表计算遮挡，再反序绘制可见元素。
-                draw_cards.sort_by(|a, b| b.0.cmp(&a.0));
-                let elements: Vec<TextureRenderElement<GlesTexture>> =
-                    draw_cards.into_iter().map(|(_, e)| e).collect();
+            // 按 z_order 收集需要绘制的卡片纹理元素。
+            let mut scene = content::Scene::default();
+            let track = self.windows.values().any(|w| {
+                !smithay::wayland::compositor::get_children(w.toplevel.wl_surface()).is_empty()
+            });
+            let recipients = self.visit_frame_cards(&placements, |card| {
+                if let Some(managed) = self.windows.get(&card.window_id) {
+                    if let Some(tex) = managed.texture.clone() {
+                        let scaled_w = (card.rect.width * card.scale).max(1.0);
+                        let scaled_h = (card.rect.height * card.scale).max(1.0);
+                        let draw_x =
+                            card.rect.x + (card.rect.width - scaled_w) * 0.5 + card.offset_x;
+                        let draw_y =
+                            card.rect.y + (card.rect.height - scaled_h) * 0.5 + card.offset_y;
 
-                let bg = rgba_to_color32f(self.config.theme.background);
-                let focused_border = rgba_to_color32f(self.config.theme.focused_border);
-                let unfocused_border = rgba_to_color32f(self.config.theme.unfocused_border);
-                let dot_active = rgba_to_color32f(self.config.theme.dot_active);
-                let dot_inactive = rgba_to_color32f(self.config.theme.dot_inactive);
-                let glow_color = self.config.theme.focused_border;
-                let panel_color = self.config.theme.unfocused_border;
-                let bw = self.config.theme.border_width_px.max(1);
-
-                let mut frame =
-                    renderer.render(&mut framebuffer, output_phys, Transform::Flipped180)?;
-                frame.clear(bg, &[output_damage])?;
-
-                let focused_slot = focused_placement_slot(
-                    &placements,
-                    self.core.compositor.focus.window,
-                    self.core.compositor.focus.slot,
-                );
-                if placements.is_empty() {
-                    let panel = empty_desktop_panel(self.output_size);
-                    for (rect, alpha) in [
-                        (panel.panel, 0.94),
-                        (panel.title_bar, 0.90),
-                        (panel.body_bar, 0.72),
-                        (panel.keycap, 0.86),
-                    ] {
-                        if let Some(rect) = overlay_rectangle(rect, self.output_size) {
-                            frame.draw_solid(
-                                rect,
-                                &[output_damage],
-                                overlay_color(panel_color, alpha),
-                            )?;
-                        }
+                        let elem = TextureRenderElement::from_static_texture(
+                            Id::new(),
+                            renderer.context_id(),
+                            (draw_x as f64, draw_y as f64),
+                            tex,
+                            1,
+                            Transform::Normal,
+                            Some(card.opacity.clamp(0.0, 1.0)),
+                            None,
+                            Some(Size::from((
+                                scaled_w.round() as i32,
+                                scaled_h.round() as i32,
+                            ))),
+                            None,
+                            Kind::Unspecified,
+                        );
+                        scene.append(renderer, managed, card.z_order, elem, track);
                     }
                 }
+            });
+            // Smithay 按从前到后的列表计算遮挡，再反序绘制可见元素。
+            scene.cards.sort_by(|a, b| b.0.cmp(&a.0));
+            let elements: Vec<TextureRenderElement<GlesTexture>> = std::mem::take(&mut scene.cards)
+                .into_iter()
+                .map(|(_, e)| e)
+                .collect();
 
-                for (slot, _, rect) in &placements {
-                    let focused = focused_slot == Some(*slot);
-                    let layers = focus_glow_layers_rect(*rect, focused, 1.0, bw);
-                    for (edges, alpha) in layers.into_iter().zip([0.28, 0.20, 0.13]) {
-                        let color = overlay_color(glow_color, alpha);
-                        for edge in edges {
-                            if let Some(edge) = overlay_rectangle(edge, self.output_size) {
-                                frame.draw_solid(
-                                    edge,
-                                    &[Rectangle::from_size(edge.size)],
-                                    color,
-                                )?;
-                            }
-                        }
+            let bg = rgba_to_color32f(self.config.theme.background);
+            let focused_border = rgba_to_color32f(self.config.theme.focused_border);
+            let unfocused_border = rgba_to_color32f(self.config.theme.unfocused_border);
+            let dot_active = rgba_to_color32f(self.config.theme.dot_active);
+            let dot_inactive = rgba_to_color32f(self.config.theme.dot_inactive);
+            let glow_color = self.config.theme.focused_border;
+            let panel_color = self.config.theme.unfocused_border;
+            let bw = self.config.theme.border_width_px.max(1);
+
+            let mut frame = renderer.render(target, output_phys, Transform::Flipped180)?;
+            frame.clear(bg, &[output_damage])?;
+
+            let focused_slot = focused_placement_slot(
+                &placements,
+                self.core.compositor.focus.window,
+                self.core.compositor.focus.slot,
+            );
+            if placements.is_empty() {
+                let panel = empty_desktop_panel(self.output_size);
+                for (rect, alpha) in [
+                    (panel.panel, 0.94),
+                    (panel.title_bar, 0.90),
+                    (panel.body_bar, 0.72),
+                    (panel.keycap, 0.86),
+                ] {
+                    if let Some(rect) = overlay_rectangle(rect, self.output_size) {
+                        frame.draw_solid(
+                            rect,
+                            &[output_damage],
+                            overlay_color(panel_color, alpha),
+                        )?;
                     }
-                    let color = if focused {
-                        focused_border
-                    } else {
-                        unfocused_border
-                    };
-                    for edge in outer_frame_edges(rect_to_anim(*rect), 0.0, bw as f32) {
+                }
+            }
+
+            for (slot, _, rect) in &placements {
+                let focused = focused_slot == Some(*slot);
+                let layers = focus_glow_layers_rect(*rect, focused, 1.0, bw);
+                for (edges, alpha) in layers.into_iter().zip([0.28, 0.20, 0.13]) {
+                    let color = overlay_color(glow_color, alpha);
+                    for edge in edges {
                         if let Some(edge) = overlay_rectangle(edge, self.output_size) {
                             frame.draw_solid(edge, &[Rectangle::from_size(edge.size)], color)?;
                         }
                     }
                 }
-
-                // 客户端纹理盖在所有槽位装饰之上，包括跨槽移动的动画帧。
-                if !elements.is_empty() {
-                    draw_render_elements::<GlesRenderer, _, _>(
-                        &mut frame,
-                        1.0,
-                        &elements,
-                        &[output_damage],
-                    )?;
+                let color = if focused {
+                    focused_border
+                } else {
+                    unfocused_border
+                };
+                for edge in outer_frame_edges(rect_to_anim(*rect), 0.0, bw as f32) {
+                    if let Some(edge) = overlay_rectangle(edge, self.output_size) {
+                        frame.draw_solid(edge, &[Rectangle::from_size(edge.size)], color)?;
+                    }
                 }
+            }
 
-                if self.help_visible {
-                    let help = help_panel_geometry(self.output_size, true);
-                    if let Some(rect) = overlay_rectangle(help.panel, self.output_size) {
+            // 客户端纹理盖在所有槽位装饰之上，包括跨槽移动的动画帧。
+            if !elements.is_empty() {
+                draw_render_elements::<GlesRenderer, _, _>(
+                    &mut frame,
+                    1.0,
+                    &elements,
+                    &[output_damage],
+                )?;
+            }
+
+            if self.help_visible {
+                let help = help_panel_geometry(self.output_size, true);
+                if let Some(rect) = overlay_rectangle(help.panel, self.output_size) {
+                    frame.draw_solid(rect, &[output_damage], overlay_color(panel_color, 0.96))?;
+                }
+                if let Some(rect) = overlay_rectangle(help.title_bar, self.output_size) {
+                    frame.draw_solid(rect, &[output_damage], overlay_color(glow_color, 0.90))?;
+                }
+                for keycap in help.keys {
+                    if let Some(rect) = overlay_rectangle(keycap.key, self.output_size) {
                         frame.draw_solid(
                             rect,
                             &[output_damage],
-                            overlay_color(panel_color, 0.96),
+                            overlay_color(glow_color, 0.78),
                         )?;
                     }
-                    if let Some(rect) = overlay_rectangle(help.title_bar, self.output_size) {
+                    if let Some(rect) = overlay_rectangle(keycap.bar, self.output_size) {
                         frame.draw_solid(
                             rect,
                             &[output_damage],
-                            overlay_color(glow_color, 0.90),
+                            overlay_color(glow_color, 0.52),
                         )?;
                     }
-                    for keycap in help.keys {
-                        if let Some(rect) = overlay_rectangle(keycap.key, self.output_size) {
-                            frame.draw_solid(
-                                rect,
-                                &[output_damage],
-                                overlay_color(glow_color, 0.78),
-                            )?;
+                }
+            }
+
+            // 绘制 Z 轴叠层页码圆点（当某槽位叠层深度 > 1 时显示）。
+            for summary in &summaries {
+                if summary.total_windows <= 1 {
+                    continue;
+                }
+                if let Some((_, _, rect)) = placements.iter().find(|(s, _, _)| *s == summary.slot) {
+                    let dots = compute_stack_dots(
+                        rect_to_anim(*rect),
+                        summary.active_index,
+                        summary.total_windows,
+                    );
+                    for dot in dots {
+                        let d = (dot.radius * 2.0).round().max(4.0) as i32;
+                        let x = (dot.cx - dot.radius).round() as i32;
+                        let y = (dot.cy - dot.radius).round() as i32;
+                        let color = if dot.is_active {
+                            dot_active
+                        } else {
+                            dot_inactive
+                        };
+                        let box_rect = Rectangle::new((x, y).into(), (d, d).into());
+                        if track && color.is_opaque() {
+                            scene.cover.push(box_rect);
                         }
-                        if let Some(rect) = overlay_rectangle(keycap.bar, self.output_size) {
-                            frame.draw_solid(
-                                rect,
-                                &[output_damage],
-                                overlay_color(glow_color, 0.52),
-                            )?;
-                        }
+                        frame.draw_solid(box_rect, &[output_damage], color)?;
                     }
                 }
+            }
 
-                // 绘制 Z 轴叠层页码圆点（当某槽位叠层深度 > 1 时显示）。
-                for summary in &summaries {
-                    if summary.total_windows <= 1 {
-                        continue;
-                    }
-                    if let Some((_, _, rect)) =
-                        placements.iter().find(|(s, _, _)| *s == summary.slot)
-                    {
-                        let dots = compute_stack_dots(
-                            rect_to_anim(*rect),
-                            summary.active_index,
-                            summary.total_windows,
-                        );
-                        for dot in dots {
-                            let d = (dot.radius * 2.0).round().max(4.0) as i32;
-                            let x = (dot.cx - dot.radius).round() as i32;
-                            let y = (dot.cy - dot.radius).round() as i32;
-                            let color = if dot.is_active {
-                                dot_active
-                            } else {
-                                dot_inactive
-                            };
-                            frame.draw_solid(
-                                Rectangle::new((x, y).into(), (d, d).into()),
-                                &[output_damage],
-                                color,
-                            )?;
-                        }
-                    }
-                }
-
-                if !menus.is_empty() {
-                    draw_render_elements::<GlesRenderer, _, _>(
-                        &mut frame,
-                        1.0,
-                        &menus,
-                        &[output_damage],
-                    )?;
-                }
-                let _ = frame.finish()?;
-                recipients
-            };
-
-            self.complete_frame(recipients, backend.submit(Some(&[output_damage])))?;
-            Ok(())
+            if !menus.is_empty() {
+                draw_render_elements::<GlesRenderer, _, _>(
+                    &mut frame,
+                    1.0,
+                    &menus,
+                    &[output_damage],
+                )?;
+            }
+            let _ = frame.finish()?;
+            Ok(scene.finish(recipients, &elements, &menus, output_damage))
         }
     }
 
@@ -2279,7 +2283,8 @@ mod linux_nested {
                 handle: &DisplayHandle,
                 init: &mut DataInit<'_, Self>,
             ) {
-                let unlock = matches!(request, wl_subsurface::Request::SetDesync);
+                let unlock = matches!(request, wl_subsurface::Request::SetDesync)
+                    && smithay::wayland::compositor::is_sync_subsurface(data.surface());
                 <CompositorState as Dispatch<_, _, Self>>::request(
                     state, client, role, request, data, handle, init,
                 );

@@ -157,3 +157,57 @@ fn only_effective_updates_wake_the_host() {
     t.sync();
     assert!(t.s.needs_redraw);
 }
+
+#[test]
+fn grandchild_commits_stop_at_the_parent_update() {
+    // L1 → P1 → L2 → R1。仅 L1 可随 P1 生效，L2 仍等下一次直接父提交。
+    let mut t = Tree::new();
+    let q = t.c.queue.handle();
+    let leaf =
+        t.c.events
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&q, ());
+    let _r = t.sub.get_subsurface(&leaf, &t.x, &q, TestPixel);
+    let (first, a) = t.pixels(8, 8, 0xff0000);
+    let (second, b) = t.pixels(8, 8, 0x00ff00);
+    leaf.attach(Some(&first), 0, 0);
+    leaf.commit();
+    t.x.commit();
+    leaf.attach(Some(&second), 0, 0);
+    leaf.commit();
+    t.root.commit();
+    t.sync();
+    assert_eq!(a.0.load(Ordering::Relaxed), 0);
+    t.root.commit();
+    t.sync();
+    assert_eq!(a.0.load(Ordering::Relaxed), 0);
+    t.x.commit();
+    t.root.commit();
+    t.sync();
+    assert_eq!(a.0.load(Ordering::Relaxed), 1);
+    assert_eq!(b.0.load(Ordering::Relaxed), 0);
+    leaf.destroy();
+    t.sync();
+    assert_eq!(b.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn repeated_unlatched_images_release_superseded_shm() {
+    let mut t = Tree::new();
+    let mut counts = Vec::new();
+    for _ in 0..16 {
+        let (buf, r) = t.pixels(4, 4, 0);
+        t.x.attach(Some(&buf), 0, 0);
+        t.x.commit();
+        counts.push(r);
+    }
+    t.sync();
+    assert!(
+        counts[..15]
+            .iter()
+            .all(|r| r.0.load(Ordering::Relaxed) == 1)
+    );
+    assert_eq!(counts[15].0.load(Ordering::Relaxed), 0);
+}
