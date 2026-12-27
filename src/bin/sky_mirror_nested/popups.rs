@@ -2,6 +2,7 @@
 use super::*;
 use smithay::{
     backend::renderer::{
+        ImportAll,
         element::{
             Element,
             surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
@@ -322,7 +323,8 @@ impl NestedCompositor {
         let front = placements.iter().filter(|p| Some(p.1) == focus);
         let rest = placements.iter().filter(|p| Some(p.1) != focus);
         for &(_, id, rect) in front.chain(rest) {
-            let Some(managed) = self.windows.get(&id) else {
+            // 根解映时槽位和弹窗角色仍在，整棵树等根重挂后再参与绘制和帧通知。
+            let Some(managed) = self.pointer_window(id) else {
                 continue;
             };
             let root = managed.toplevel.wl_surface();
@@ -355,11 +357,14 @@ impl NestedCompositor {
             })
     }
 
-    pub(super) fn popup_elements(
+    pub(super) fn popup_elements<R: ImportAll>(
         &mut self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut R,
         placements: &[(u8, WindowId, Rect)],
-    ) -> Vec<WaylandSurfaceRenderElement<GlesRenderer>> {
+    ) -> Vec<WaylandSurfaceRenderElement<R>>
+    where
+        R::TextureId: Clone + 'static,
+    {
         let mut elements = Vec::new();
         self.popups.drawn.clear();
         self.popups.visible.clear();
@@ -372,15 +377,14 @@ impl NestedCompositor {
         );
         let mut opaque = Vec::new();
         for (surface, origin) in self.popup_surfaces(Some(placements)) {
-            let tree: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-                render_elements_from_surface_tree(
-                    renderer,
-                    &surface,
-                    origin.to_physical_precise_round(1.),
-                    1.,
-                    1.,
-                    Kind::Unspecified,
-                );
+            let tree: Vec<WaylandSurfaceRenderElement<R>> = render_elements_from_surface_tree(
+                renderer,
+                &surface,
+                origin.to_physical_precise_round(1.),
+                1.,
+                1.,
+                Kind::Unspecified,
+            );
             if !tree.is_empty() {
                 // 与 draw_render_elements 一样以前景到背景的顺序排除完全遮挡的元素。
                 // 同棵树里可能还有未映射、未导入或输出外的子表面。
