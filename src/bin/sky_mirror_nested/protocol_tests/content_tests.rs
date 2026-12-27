@@ -745,6 +745,70 @@ fn popup_detach_distinguishes_drag_origin_from_target() {
     }
 }
 
+// 先让弹窗导入叶面，再只迁移中间面。几何提交仍应命中这张图，
+// 而真正的 attach（即使复用同一对象）必须拒绝旧纹理。
+#[test]
+fn popup_texture_follows_the_same_image_across_geometry_changes() {
+    use smithay::backend::renderer::test::DummyRenderer;
+    use wayland_client::protocol::wl_output;
+    for rotate in [false, true] {
+        for replace in [true, false] {
+            let (mut t, menu, role) = popup_child();
+            let leaf = t.bare();
+            let _link = t.bind(&leaf, &t.x);
+            let (old, releases) = t.pixels(8, 8, 0x00ff00);
+            leaf.attach(Some(&old), 0, 0);
+            leaf.commit();
+            t.x.commit();
+            menu.commit();
+            t.sync();
+            let placements = t.s.current_placements();
+            assert_eq!(t.s.popup_elements(&mut DummyRenderer, &placements).len(), 3);
+            t.s.complete_frame(FrameRecipients::new(), Ok(())).unwrap();
+            t.sync();
+            let l = server_child(&server_child(
+                t.s.xdg_shell_state.popup_surfaces()[0].wl_surface(),
+            ));
+            assert!(content::has_popup_texture(&l));
+            assert_eq!(releases.0.load(Ordering::Relaxed), 0);
+            if !replace {
+                old.destroy();
+            }
+            role.destroy();
+            t.sync();
+            let _new = t.bind(&t.x, &t.root);
+            if replace {
+                leaf.attach(Some(&old), 0, 0);
+                leaf.damage(0, 0, 8, 8);
+                leaf.commit();
+            }
+            if rotate {
+                leaf.set_buffer_transform(wl_output::Transform::_180);
+            } else {
+                leaf.set_buffer_scale(2);
+            }
+            leaf.commit();
+            t.x.attach(Some(&t.c.shm_buffer(16, 16)), 0, 0);
+            t.x.commit();
+            t.sync();
+            assert!(content::has_popup_texture(&l));
+            t.root.commit();
+            t.sync();
+            assert_eq!(
+                content::has_popup_texture(&l),
+                !replace,
+                "rotate={rotate}, replace={replace}"
+            );
+            leaf.attach(None, 0, 0);
+            leaf.commit();
+            t.x.commit();
+            t.root.commit();
+            t.sync();
+            assert!(!content::has_popup_texture(&l));
+        }
+    }
+}
+
 #[test]
 fn subsurface_role_rejects_xdg_wrapper_at_creation() {
     for removed in [false, true] {

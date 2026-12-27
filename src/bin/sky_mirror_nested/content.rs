@@ -122,6 +122,15 @@ struct Update {
     frames: Vec<WlCallback>,
 }
 
+// 同图变换和换图都要更新 Smithay 的视图，只有换图会使已导入的纹理失效。
+#[derive(Default, PartialEq)]
+enum PopupUpdate {
+    #[default]
+    Clean,
+    Geometry,
+    Buffer,
+}
+
 /// 尚未 wl_surface.commit 的挂载不拥有 release，已提交的挂载由 Lease 唯一管理。
 #[derive(Default)]
 struct Node {
@@ -135,7 +144,7 @@ struct Node {
     cached: std::collections::VecDeque<Update>,
     current: Properties,
     image: Option<Lease>,
-    popup_dirty: bool,
+    popup_update: PopupUpdate,
     texture: Option<GlesTexture>,
     uploading: Option<Properties>,
     solid: bool,
@@ -446,12 +455,12 @@ impl NestedCompositor {
                     {
                         retire_view(s, Some(old));
                     }
-                    n.popup_dirty = true;
-                } else if n.image.is_some() {
+                    n.popup_update = PopupUpdate::Buffer;
+                } else if n.image.is_some() && n.popup_update == PopupUpdate::Clean {
                     // 原生视图只在 NewBuffer 时更新倍率与方向，同图改属性也须重新发布。
                     let p = n.uploading.as_ref().unwrap_or(&n.current);
                     if (p.scale, p.transform) != (u.props.scale, u.props.transform) {
-                        n.popup_dirty = true;
+                        n.popup_update = PopupUpdate::Geometry;
                     }
                 }
                 match u.attach {
@@ -542,7 +551,7 @@ impl NestedCompositor {
                     .buffer
                     .take()
             })
-        } else if std::mem::take(&mut n.popup_dirty) {
+        } else if std::mem::take(&mut n.popup_update) != PopupUpdate::Clean {
             Some(match &n.image {
                 Some(image) => BufferAssignment::NewBuffer(image.0.buffer.clone()),
                 None => BufferAssignment::Removed,
@@ -586,7 +595,7 @@ impl NestedCompositor {
                         ))
                 });
             } else if restored.is_none() && !root {
-                n.popup_dirty = true;
+                n.popup_update = PopupUpdate::Buffer;
                 attachment = None;
                 prime = true;
             }
@@ -773,12 +782,7 @@ fn upload(root: &WlSurface, renderer: &mut GlesRenderer, changes: &mut InputChan
         if let Some(props) = n.uploading.take() {
             changes.refresh = true;
             // Q → R 保留已导入的同一图，即使客户端已销毁协议缓冲对象。
-            let from_popup = if n.popup_dirty {
-                None
-            } else {
-                with_renderer_surface_state(&child, |st| st.texture(renderer.context_id()).cloned())
-                    .flatten()
-            };
+            let from_popup = n.popup_texture(&child, renderer);
             let texture = from_popup.or_else(|| {
                 n.image.as_ref().filter(|b| b.is_alive()).and_then(|b| {
                     renderer
@@ -808,6 +812,16 @@ fn upload(root: &WlSurface, renderer: &mut GlesRenderer, changes: &mut InputChan
 }
 
 impl Node {
+    fn popup_texture<R: Renderer>(&self, s: &WlSurface, renderer: &R) -> Option<R::TextureId>
+    where
+        R::TextureId: Clone + 'static,
+    {
+        if self.popup_update == PopupUpdate::Buffer {
+            return None;
+        }
+        with_renderer_surface_state(s, |st| st.texture(renderer.context_id()).cloned()).flatten()
+    }
+
     fn mapped(&self) -> bool {
         self.texture.is_some()
     }
@@ -1198,6 +1212,14 @@ impl Mapping {
     pub(super) fn displacement(self, delta: Pt) -> Pt {
         self.local(delta) - self.local(Pt::default())
     }
+}
+
+#[cfg(test)]
+pub(super) fn has_popup_texture(s: &WlSurface) -> bool {
+    node(s)
+        .borrow()
+        .popup_texture(s, &smithay::backend::renderer::test::DummyRenderer)
+        .is_some()
 }
 
 #[cfg(test)]
