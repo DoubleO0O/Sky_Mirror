@@ -804,7 +804,9 @@ mod linux_nested {
 
         fn sync_pointer_focus(&mut self) {
             self.revoke_stale_click(None);
-            self.retarget_pointer(None);
+            if !self.retarget_after_dispatch {
+                self.retarget_pointer(None);
+            }
         }
 
         fn retarget_pointer(&mut self, pressed_on: Option<PointerTarget>) {
@@ -2381,7 +2383,7 @@ mod linux_nested {
                 let s = data.surface();
                 state.subsurface_roles = state.subsurface_roles.saturating_sub(1);
                 if s.is_alive() {
-                    state.detached_content(s, false);
+                    state.detached_content(s);
                 }
                 <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client, role, data);
             }
@@ -2509,7 +2511,7 @@ mod linux_nested {
                 }
                 if p.with_grab(|s, g| s == serial && g.is::<DnDGrab<Self>>()) == Some(true) {
                     self.cancel_pointer_buttons(&p);
-                    if self.host_focused {
+                    if self.host_focused && !self.retarget_after_dispatch {
                         let under = self
                             .surface_under(self.pointer_location)
                             .filter(|(s, _)| !in_destroyed_tree(self, s));
@@ -2576,10 +2578,10 @@ mod linux_nested {
                 s: &WlSurface,
                 data: &SurfaceUserData,
             ) {
-                let ordinary = smithay::wayland::compositor::get_parent(s).is_some()
-                    && state.content_root(s).is_some();
-                if ordinary {
-                    state.detached_content(s, true);
+                if smithay::wayland::compositor::get_parent(s).is_some()
+                    && state.drag_owner(s).is_some()
+                {
+                    state.detached_content(s);
                 } else {
                     state.before_drag_destroy(s.id());
                     state.revoke_content_press(&s.id());

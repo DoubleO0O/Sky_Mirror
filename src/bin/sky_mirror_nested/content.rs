@@ -496,24 +496,20 @@ impl NestedCompositor {
         changed
     }
 
-    pub(super) fn detached_content(&mut self, s: &WlSurface, dying: bool) {
+    pub(super) fn detached_content(&mut self, s: &WlSurface) {
         // 父面先死时已经清过旧代。迟到的角色析构不能再清这段时间的新提交。
         if get_parent(s).is_none() {
             return;
         }
+        // 解除父关系以前，普通窗口与弹窗都能沿原链找到所属窗口。
+        let owned = self.drag_owner(s).is_some();
         unmap_role(s);
-        if self.content_root(s).is_none() {
-            return;
-        }
-        self.needs_redraw = true;
-        self.before_drag_destroy(s.id());
-        self.revoke_content_press(&s.id());
-        self.revoke_stale_click(None);
-        // 同批依次销毁叶和父时，不应短暂 enter 另一个也将销毁的对象。
-        if dying {
+        if owned {
+            self.needs_redraw = true;
+            // 立即撤销整支的按下和拖放资格。等 Smithay 真正卸父且同批销毁结束，
+            // 再由 flush_content_pointer 对静止指针重判一次。
             self.retarget_after_dispatch = true;
-        } else {
-            self.content_changed(&[]);
+            self.revoke_invalid_content(std::slice::from_ref(s));
         }
     }
 }

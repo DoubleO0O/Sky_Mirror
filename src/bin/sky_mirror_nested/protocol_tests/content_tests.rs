@@ -532,6 +532,219 @@ fn popup_reuses_a_busy_buffer_without_retaining_each_replacement() {
     assert!(r.0.load(Ordering::Relaxed) > 0);
 }
 
+// 真实请求及分发屏障，无宿主运动、强制绘制或补交来帮助卸载生效。
+// Tree 绑定 v1 指针，客户端记录 enter/leave/button，不会收到 v5 frame。
+fn popup_child() -> (Tree, wl_surface::WlSurface, WlSubsurface) {
+    let mut t = Tree::new();
+    t.c.events.observe_frames = true;
+    t.role.destroy();
+    t.root.attach(Some(&t.c.shm_buffer(128, 128)), 0, 0);
+    t.root.commit();
+    t.sync();
+    let q = t.c.queue.handle();
+    let pos = t.c.events.shell.as_ref().unwrap().create_positioner(&q, ());
+    pos.set_size(32, 32);
+    pos.set_anchor_rect(12, 13, 1, 1);
+    pos.set_anchor(xdg_positioner::Anchor::TopLeft);
+    pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+    let (menu, shell) = t.c.xdg_surface();
+    let _popup = shell.get_popup(Some(&t.parent), &pos, &q, ());
+    menu.commit();
+    t.sync();
+    let role = t.bind(&t.x, &menu);
+    t.x.attach(Some(&t.c.shm_buffer(16, 16)), 0, 0);
+    t.x.commit();
+    menu.attach(Some(&t.c.shm_buffer(32, 32)), 0, 0);
+    menu.commit();
+    t.sync();
+    t.s.handle_pointer_motion((21., 22.).into(), 1);
+    t.sync();
+    assert!(matches!(t.c.events.pointer_events.last(),
+        Some(wl_pointer::Event::Enter { surface, .. }) if surface == &t.x));
+    t.c.events.pointer_events.clear();
+    t.s.needs_redraw = false;
+    (t, menu, role)
+}
+
+#[test]
+fn popup_detach_retargets_hover_and_balances_the_next_click() {
+    use wl_pointer::Event::{Enter, Leave};
+    let (mut t, menu, role) = popup_child();
+    role.destroy();
+    t.sync();
+    assert!(matches!(&t.c.events.pointer_events[..],
+        [Leave { surface: old, .. }, Enter { surface, .. }] if old == &t.x && surface == &menu));
+    assert!(t.s.needs_redraw);
+    t.s.needs_redraw = false;
+    t.c.events.pointer_events.clear();
+    t.x.destroy();
+    t.sync();
+    assert!(!t.s.needs_redraw && t.c.events.pointer_events.is_empty());
+    next_click(&mut t);
+}
+
+fn next_click(t: &mut Tree) {
+    use wl_pointer::Event::Button;
+    t.s.handle_pointer_button(BTN_LEFT, ButtonState::Pressed, 301);
+    t.s.handle_pointer_button(BTN_LEFT, ButtonState::Released, 302);
+    t.sync();
+    assert!(matches!(
+        &t.c.events.pointer_events[..],
+        [
+            Button {
+                time: 301,
+                state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            },
+            Button {
+                time: 302,
+                state: wayland_client::WEnum::Value(wl_pointer::ButtonState::Released),
+                ..
+            }
+        ]
+    ));
+}
+
+#[test]
+fn popup_detach_cancels_held_click_without_forwarding_an_orphan_release() {
+    let (mut t, menu, role) = popup_child();
+    let p = t.s.seat.get_pointer().unwrap();
+    t.s.handle_pointer_button(BTN_LEFT, ButtonState::Pressed, 102);
+    t.sync();
+    assert!(p.is_grabbed());
+    t.c.events.pointer_events.clear();
+    role.destroy();
+    t.sync();
+    assert!(!p.is_grabbed() && t.s.seat_buttons.is_empty());
+    assert!(matches!(&t.c.events.pointer_events[..],
+        [wl_pointer::Event::Leave { surface: old, .. },
+         wl_pointer::Event::Enter {surface, ..}] if old == &t.x && surface == &menu));
+    t.c.events.pointer_events.clear();
+    t.s.handle_pointer_button(BTN_LEFT, ButtonState::Released, 103);
+    t.sync();
+    assert!(t.c.events.pointer_events.is_empty());
+    next_click(&mut t);
+}
+
+#[test]
+fn popup_detach_preserves_sibling_grab_but_not_same_surface_recreated_in_batch() {
+    use wl_pointer::Event::{Enter, Leave};
+    let (mut t, menu, role) = popup_child();
+    let sibling = t.bare();
+    let other = t.bind(&sibling, &menu);
+    other.set_position(24, 24);
+    sibling.attach(Some(&t.c.shm_buffer(8, 8)), 0, 0);
+    sibling.commit();
+    menu.commit();
+    t.sync();
+    let p = t.s.seat.get_pointer().unwrap();
+    t.s.handle_pointer_button(BTN_LEFT, ButtonState::Pressed, 101);
+    t.sync();
+    assert!(p.is_grabbed());
+    t.c.events.pointer_events.clear();
+    other.destroy();
+    t.sync();
+    assert!(p.is_grabbed() && t.c.events.pointer_events.is_empty());
+    assert_eq!(t.s.seat_buttons.as_slice(), &[BTN_LEFT]);
+
+    role.destroy();
+    let _new = t.bind(&t.x, &menu);
+    t.x.attach(Some(&t.c.shm_buffer(16, 16)), 0, 0);
+    t.x.commit();
+    menu.commit();
+    t.sync();
+    assert!(!p.is_grabbed() && t.s.seat_buttons.is_empty());
+    assert!(matches!(&t.c.events.pointer_events[..],
+        [Leave { surface: old, .. }, Enter { surface, .. }] if old == &t.x && surface == &t.x));
+    t.c.events.pointer_events.clear();
+    t.s.handle_pointer_button(BTN_LEFT, ButtonState::Released, 102);
+    t.sync();
+    assert!(t.c.events.pointer_events.is_empty());
+    next_click(&mut t);
+}
+
+#[test]
+fn popup_detach_retargets_only_once_after_batch_removal() {
+    let (mut t, menu, role) = popup_child();
+    let leaf = t.bare();
+    let lr = t.bind(&leaf, &t.x);
+    leaf.attach(Some(&t.c.shm_buffer(8, 8)), 0, 0);
+    leaf.commit();
+    t.x.commit();
+    menu.commit();
+    t.sync();
+    assert!(matches!(t.c.events.pointer_events.last(),
+        Some(wl_pointer::Event::Enter { surface, .. }) if surface == &leaf));
+    t.c.events.pointer_events.clear();
+    t.s.needs_redraw = false;
+    lr.destroy();
+    role.destroy();
+    t.x.destroy();
+    t.sync();
+    assert!(t.s.needs_redraw);
+    assert!(matches!(&t.c.events.pointer_events[..],
+        [wl_pointer::Event::Leave { surface: old, .. },
+         wl_pointer::Event::Enter {surface, ..}] if old == &leaf && surface == &menu));
+}
+
+// 卸掉祖先时，起点在该支内要取消；仅目的面消失只撤 offer，
+// 不能把静止重判变成又一次拖入或把迟放变成投放。
+#[test]
+fn popup_detach_distinguishes_drag_origin_from_target() {
+    for from_leaf in [false, true] {
+        let (mut t, menu, role) = popup_child();
+        let leaf = t.bare();
+        let _lr = t.bind(&leaf, &t.x);
+        leaf.attach(Some(&t.c.shm_buffer(8, 8)), 0, 0);
+        leaf.commit();
+        t.x.commit();
+        menu.commit();
+        let device = t.c.bind_data_device();
+        t.c.events.accept_copy = true;
+        t.sync();
+        if !from_leaf {
+            t.s.handle_pointer_motion((46., 46.).into(), 2);
+            t.sync();
+        }
+        let origin = if from_leaf {
+            leaf.clone()
+        } else {
+            menu.clone()
+        };
+        assert!(matches!(t.c.events.pointer_events.last(),
+            Some(wl_pointer::Event::Enter { surface, .. }) if surface == &origin));
+        t.s.handle_pointer_button(BTN_LEFT, ButtonState::Pressed, 3);
+        t.sync();
+        let Some(wl_pointer::Event::Button { serial, .. }) = t.c.events.pointer_events.last()
+        else {
+            panic!("missing drag press");
+        };
+        device.start_drag(None, &origin, None, *serial);
+        t.sync();
+        t.s.handle_pointer_motion((21., 22.).into(), 4);
+        t.sync();
+        let target = t.s.pointer_drag.as_ref().unwrap().target.as_ref().unwrap();
+        assert_eq!(
+            target.0,
+            server_child(&server_child(
+                t.s.xdg_shell_state.popup_surfaces()[0].wl_surface()
+            ))
+        );
+        role.destroy();
+        t.sync();
+        if from_leaf {
+            assert!(t.s.pointer_drag.is_none() && t.s.seat_buttons.is_empty());
+        } else {
+            assert!(t.s.pointer_drag.as_ref().unwrap().target.is_none());
+            assert_eq!(t.s.seat_buttons.as_slice(), &[BTN_LEFT]);
+        }
+        t.s.handle_pointer_button(BTN_LEFT, ButtonState::Released, 5);
+        t.sync();
+        assert!(!t.c.events.drag_events.contains(&"drop"));
+        assert!(t.s.pointer_drag.is_none() && t.s.seat_buttons.is_empty());
+    }
+}
+
 #[test]
 fn subsurface_role_rejects_xdg_wrapper_at_creation() {
     for removed in [false, true] {
