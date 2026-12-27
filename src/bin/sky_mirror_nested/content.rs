@@ -8,8 +8,8 @@ use smithay::{
     },
     reexports::wayland_server::protocol::wl_surface,
     wayland::compositor::{
-        RegionAttributes, SubsurfaceCachedState, TraversalAction, get_children, get_parent,
-        is_sync_subsurface, with_surface_tree_downward,
+        RegionAttributes, SUBSURFACE_ROLE, SubsurfaceCachedState, TraversalAction, get_children,
+        get_parent, get_role, is_sync_subsurface, with_surface_tree_downward,
     },
 };
 use std::{
@@ -264,22 +264,25 @@ impl NestedCompositor {
     fn owns_content(&self, root: &WlSurface) -> bool {
         self.surface_to_window.contains_key(&root.id())
             || matches!(
-                smithay::wayland::compositor::get_role(root),
-                None | Some(
-                    smithay::wayland::compositor::SUBSURFACE_ROLE
-                        | smithay::wayland::shell::xdg::XDG_POPUP_ROLE
-                )
+                get_role(root),
+                None | Some(SUBSURFACE_ROLE | smithay::wayland::shell::xdg::XDG_POPUP_ROLE)
             )
     }
 
-    pub(super) fn content_mode(&self, s: &WlSurface, desync: bool) {
+    pub(super) fn content_mode(&mut self, s: &WlSurface, desync: bool) {
         let root = root_of(s);
         if s == &root || !self.owns_content(&root) {
             return;
         }
         node(s).borrow_mut().desync = desync;
-        if desync && !self.surface_to_window.contains_key(&root.id()) && !detached_sync(s) {
+        if !desync || self.surface_to_window.contains_key(&root.id()) || detached_sync(s) {
+            return;
+        }
+        let changed =
             Self::apply_branch(s, self.content_serial, true, &mut Vec::new(), detached_sync);
+        if changed && get_role(&root) == Some(smithay::wayland::shell::xdg::XDG_POPUP_ROLE) {
+            // set_desync 只改同步位，没有后续 commit 回调。立即发布已解除依赖的菜单内容。
+            self.commit_popup(s);
         }
     }
 
@@ -318,7 +321,9 @@ impl NestedCompositor {
 
     /// Smithay 0.7 会在同步父提交时取子 pending，先将这两种一次性资源移到面上。
     pub(super) fn content_pending(&self, s: &WlSurface) {
-        if get_parent(s).is_none() || !self.owns_content(&root_of(s)) {
+        if (get_parent(s).is_none() && get_role(s) != Some(SUBSURFACE_ROLE))
+            || !self.owns_content(&root_of(s))
+        {
             return;
         }
         let local = node(s);
@@ -339,7 +344,10 @@ impl NestedCompositor {
         if !managed && !self.owns_content(&root) {
             return;
         }
-        if !managed && s == &root && get_children(s).is_empty() {
+        // 卸旧角色后到重绑前，Smithay 仍可能保留无父的同步位。此时本面提交
+        // 也由我们接管，不能让已交的帧留在 pending，或在重绑时复活上一代图。
+        let between = s == &root && !managed && get_role(s) == Some(SUBSURFACE_ROLE);
+        if !managed && !between && s == &root && get_children(s).is_empty() {
             return;
         }
         self.content_serial += 1;
@@ -355,7 +363,9 @@ impl NestedCompositor {
                     detached_sync,
                 );
             }
-            return;
+            if !between {
+                return;
+            }
         }
         self.content_pending(s);
         let local = node(s);
@@ -366,7 +376,7 @@ impl NestedCompositor {
         });
         // 同一个尚未被父采纳的段只保留最后的图和位置，请求仍保持提交次序。
         let mut u = Update {
-            serial: self.content_serial,
+            serial: if between { 0 } else { self.content_serial },
             locked: false,
             attach,
             props,
@@ -380,6 +390,10 @@ impl NestedCompositor {
         }
         n.cached.push_back(u);
         drop(n);
+        if between {
+            // 本次真正提交已推进直接子更新，接入时用与裸面 current 相同的截断。
+            return;
+        }
         latch_children(s, self.content_serial, replaced);
         if !managed && !detached_sync(s) {
             Self::apply_branch(
@@ -427,10 +441,18 @@ impl NestedCompositor {
                 // 上传前保留上一张完整图和配套属性，绝不组合旧尺寸和新输入区。
                 if let Some(next) = &u.attach {
                     // 弹窗转回普通根时可继续持有同一图的视图，换图后不可留旧视图。
-                    if !matches!((&n.image,next), (Some(a),Some(b)) if a.id()==b.id()) {
-                        retire_view(s, n.image.as_ref());
+                    if let Some(old) = &n.image
+                        && next.as_ref().is_none_or(|b| old.id() != b.id())
+                    {
+                        retire_view(s, Some(old));
                     }
                     n.popup_dirty = true;
+                } else if n.image.is_some() {
+                    // 原生视图只在 NewBuffer 时更新倍率与方向，同图改属性也须重新发布。
+                    let p = n.uploading.as_ref().unwrap_or(&n.current);
+                    if (p.scale, p.transform) != (u.props.scale, u.props.transform) {
+                        n.popup_dirty = true;
+                    }
                 }
                 match u.attach {
                     Some(Some(b)) => {
@@ -475,6 +497,10 @@ impl NestedCompositor {
     }
 
     pub(super) fn detached_content(&mut self, s: &WlSurface, dying: bool) {
+        // 父面先死时已经清过旧代。迟到的角色析构不能再清这段时间的新提交。
+        if get_parent(s).is_none() {
+            return;
+        }
         unmap_role(s);
         if self.content_root(s).is_none() {
             return;
@@ -533,8 +559,10 @@ impl NestedCompositor {
                 BufferAssignment::NewBuffer(b) => Some(self.buffers.acquire(b.clone())),
                 BufferAssignment::Removed => None,
             };
-            if !matches!((&n.image,&next),(Some(a),Some(b)) if a.id()==b.id()) {
-                retire_view(s, n.image.as_ref());
+            if let Some(old) = &n.image
+                && next.as_ref().is_none_or(|b| old.id() != b.id())
+            {
+                retire_view(s, Some(old));
             }
             n.image = next;
         }
@@ -570,6 +598,14 @@ impl NestedCompositor {
         with_states(s, |st| {
             let mut attrs = st.cached_state.get::<SurfaceAttributes>();
             let a = attrs.current();
+            // Smithay 的父事务可能读到子面尚未提交的属性。只发布与生效图相配的一组。
+            if !root && n.image.is_some() {
+                let props = n.uploading.as_ref().unwrap_or(&n.current);
+                a.buffer_scale = props.scale;
+                a.buffer_transform = props.transform.into();
+                a.input_region.clone_from(&props.input);
+                a.opaque_region.clone_from(&props.opaque);
+            }
             a.buffer = attachment;
             a.frame_callbacks.append(&mut n.ready);
         });
@@ -609,7 +645,9 @@ fn reclaim_frames(s: &WlSurface) {
     }
 }
 fn unmap_role(s: &WlSurface) {
-    reclaim_frames(s);
+    if get_role(&root_of(s)) == Some(smithay::wayland::shell::xdg::XDG_POPUP_ROLE) {
+        reclaim_frames(s);
+    }
     let Some(local) = with_states(s, |st| st.data_map.get::<Local>().cloned()) else {
         return;
     };

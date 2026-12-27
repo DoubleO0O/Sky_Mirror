@@ -287,12 +287,31 @@ fn detached_leaf_keeps_real_commits_and_ignores_pending_images() {
     }
 }
 
+#[test]
+fn pending_attachment_survives_a_commit_between_roles() {
+    let mut t = Tree::new();
+    let (image, released) = t.pixels(4, 4, 1);
+    t.x.attach(Some(&image), 0, 0);
+    t.x.frame(&t.c.queue.handle(), CallbackTag::Frame(87));
+    t.role.destroy();
+    t.x.commit();
+    let role = t.bind(&t.x, &t.root);
+    t.root.commit();
+    assert!(t.sync().is_empty());
+    let child = server_child(t.server_root());
+    assert_eq!(content::ready_frames(&child).len(), 1);
+    assert_eq!(released.0.load(Ordering::Relaxed), 0);
+    role.destroy();
+    t.sync();
+    assert_eq!(released.0.load(Ordering::Relaxed), 1);
+}
+
 // 同一子面换父，先前的请求仍归本面。菜单父抢交不可带出未交图。
 // 若裸父后来变成菜单，已交子图应交接给菜单且不得提前释放。
 #[test]
 fn popup_adoption_transfers_only_committed_child_content() {
     use smithay::backend::renderer::test::DummyRenderer;
-    for bare in [false, true] {
+    for (bare, unlock) in [(false, false), (true, false), (false, true)] {
         let mut t = Tree::new();
         let q = t.c.queue.handle();
         let menu = t.bare();
@@ -335,11 +354,37 @@ fn popup_adoption_transfers_only_committed_child_content() {
         };
         if !bare {
             assert_eq!(draw(&mut t), (1, vec![]));
+            t.x.set_buffer_scale(2);
             t.x.commit();
-            menu.commit();
+            // 新倍率还没有对应的提交。父提交或真正解除同步只能采用已交的 2。
+            t.x.set_buffer_scale(1);
+            if unlock {
+                xr.set_desync();
+            } else {
+                menu.commit();
+            }
             assert!(t.sync().is_empty());
         }
         assert_eq!(draw(&mut t), (2, vec![92]));
+        let surface = server_child(t.s.xdg_shell_state.popup_surfaces()[0].wl_surface());
+        let scale =
+            smithay::backend::renderer::utils::with_renderer_surface_state(&surface, |st| {
+                st.buffer_scale()
+            });
+        assert_eq!(scale, Some(if bare { 1 } else { 2 }));
+        if !bare {
+            t.x.commit();
+            if !unlock {
+                menu.commit();
+            }
+            assert!(t.sync().is_empty());
+            assert_eq!(draw(&mut t), (2, vec![]));
+            assert_eq!(
+                smithay::backend::renderer::utils::with_renderer_surface_state(&surface, |st| st
+                    .buffer_scale()),
+                Some(1)
+            );
+        }
         assert_eq!(released.0.load(Ordering::Relaxed), 0);
         xr.destroy();
         let _root = t.bind(&t.x, &t.root);
