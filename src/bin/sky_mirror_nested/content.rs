@@ -110,6 +110,8 @@ struct Node {
     position: Placement,
     queued_position: std::collections::VecDeque<(u64, Placement)>,
     generation: Rc<()>,
+    // 仅断链时需要显式模式，Smithay 会把已无父面的旧同步位继续传下去。
+    desync: bool,
     attach: Option<BufferAssignment>,
     frames: Vec<WlCallback>,
     cached: std::collections::VecDeque<Update>,
@@ -222,6 +224,18 @@ fn latch_children(parent: &WlSurface, serial: u64, replaced: Option<u64>) {
     }
 }
 
+// 到真实父链的末端为止。无父面的协议角色还在，但不再是同步约束。
+fn detached_sync(s: &WlSurface) -> bool {
+    let mut child = s.clone();
+    while let Some(parent) = get_parent(&child) {
+        if !node(&child).borrow().desync {
+            return true;
+        }
+        child = parent;
+    }
+    false
+}
+
 impl NestedCompositor {
     pub(super) fn content_root(&self, s: &WlSurface) -> Option<WindowId> {
         self.surface_to_window.get(&root_of(s).id()).copied()
@@ -230,7 +244,21 @@ impl NestedCompositor {
     // 挂在裸父下的子面也要保留真实提交边界。暂存内容不授予窗口和输入资格。
     fn owns_content(&self, root: &WlSurface) -> bool {
         self.surface_to_window.contains_key(&root.id())
-            || smithay::wayland::compositor::get_role(root).is_none()
+            || matches!(
+                smithay::wayland::compositor::get_role(root),
+                None | Some(smithay::wayland::compositor::SUBSURFACE_ROLE)
+            )
+    }
+
+    pub(super) fn content_mode(&self, s: &WlSurface, desync: bool) {
+        let root = root_of(s);
+        if s == &root || !self.owns_content(&root) {
+            return;
+        }
+        node(s).borrow_mut().desync = desync;
+        if desync && !self.surface_to_window.contains_key(&root.id()) && !detached_sync(s) {
+            Self::apply_branch(s, self.content_serial, true, &mut Vec::new(), detached_sync);
+        }
     }
 
     /// 建立关系时接管本面的两类状态。裸面已生效的内容只等新父接纳，
@@ -294,7 +322,13 @@ impl NestedCompositor {
             latch_children(s, self.content_serial, None);
             if !managed {
                 // 裸父没有可见窗口。只推进已采纳的子状态，不能唤醒宿主或更新 Seat。
-                Self::apply_branch(s, self.content_serial, false, &mut Vec::new());
+                Self::apply_branch(
+                    s,
+                    self.content_serial,
+                    false,
+                    &mut Vec::new(),
+                    detached_sync,
+                );
             }
             return;
         }
@@ -322,8 +356,14 @@ impl NestedCompositor {
         n.cached.push_back(u);
         drop(n);
         latch_children(s, self.content_serial, replaced);
-        if !managed && !is_sync_subsurface(s) {
-            Self::apply_branch(s, self.content_serial, false, &mut Vec::new());
+        if !managed && !detached_sync(s) {
+            Self::apply_branch(
+                s,
+                self.content_serial,
+                false,
+                &mut Vec::new(),
+                detached_sync,
+            );
         }
     }
 
@@ -331,7 +371,13 @@ impl NestedCompositor {
     // 采纳的 SCU 或尚待祖先生效的 SCU 仍在队列中。切换前后的有效同步性都要核。
     pub(super) fn apply_content(&mut self, s: &WlSurface, unlock: bool) {
         let mut invalid = Vec::new();
-        if Self::apply_branch(s, self.content_serial, unlock, &mut invalid) {
+        if Self::apply_branch(
+            s,
+            self.content_serial,
+            unlock,
+            &mut invalid,
+            is_sync_subsurface,
+        ) {
             self.needs_redraw = true;
             self.content_changed(&invalid);
         }
@@ -342,6 +388,7 @@ impl NestedCompositor {
         through: u64,
         unlock: bool,
         invalid: &mut Vec<WlSurface>,
+        sync_for: fn(&WlSurface) -> bool,
     ) -> bool {
         let mut applied = None;
         if get_parent(s).is_none() {
@@ -385,11 +432,11 @@ impl NestedCompositor {
                     changed = true;
                 }
             }
-            let sync = is_sync_subsurface(&child);
+            let sync = sync_for(&child);
             if unlock && !sync {
-                changed |= Self::apply_branch(&child, through, true, invalid);
+                changed |= Self::apply_branch(&child, through, true, invalid, sync_for);
             } else if sync && let Some(cut) = applied {
-                changed |= Self::apply_branch(&child, cut, false, invalid);
+                changed |= Self::apply_branch(&child, cut, false, invalid, sync_for);
             }
         }
         changed

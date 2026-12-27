@@ -2348,12 +2348,22 @@ mod linux_nested {
                 handle: &DisplayHandle,
                 init: &mut DataInit<'_, Self>,
             ) {
-                let unlock = matches!(request, wl_subsurface::Request::SetDesync)
+                let desync = match request {
+                    wl_subsurface::Request::SetDesync => Some(true),
+                    wl_subsurface::Request::SetSync => Some(false),
+                    _ => None,
+                };
+                let unlock = desync == Some(true)
                     && smithay::wayland::compositor::is_sync_subsurface(data.surface());
                 <CompositorState as Dispatch<_, _, Self>>::request(
                     state, client, role, request, data, handle, init,
                 );
                 let s = data.surface();
+                if let Some(mode) = desync
+                    && s.is_alive()
+                {
+                    state.content_mode(s, mode);
+                }
                 if unlock
                     && s.is_alive()
                     && state.content_root(s).is_some()

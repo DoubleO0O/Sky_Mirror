@@ -224,6 +224,62 @@ fn adoption_observes_the_last_real_parent_cut() {
     }
 }
 
+// 断链只撤失父的角色。仍有直接父的叶面可以更新或清空，无须重交。
+// 新附件未提交时必须保留旧图，下一次真实提交仍须带上积累的帧请求。
+#[test]
+fn detached_leaf_keeps_real_commits_and_ignores_pending_images() {
+    for (remove, submit) in [(false, true), (true, true), (false, false)] {
+        let mut t = Tree::new();
+        let l = t.bare();
+        let g = t.bare();
+        let lr = t.bind(&l, &t.x);
+        let gr = t.bind(&g, &l);
+        let (a, ra) = t.pixels(4, 4, 1);
+        let (b, rb) = t.pixels(4, 4, 2);
+        let (fresh, _) = t.pixels(4, 4, 3);
+        g.attach(Some(&a), 0, 0);
+        t.c.request_frames(&g, &[81]);
+        l.commit();
+        t.x.commit();
+        t.root.commit();
+        assert!(t.sync().is_empty());
+        let leaf = server_child(&server_child(&server_child(t.server_root())));
+        t.role.destroy();
+        t.x.destroy();
+        lr.destroy();
+        t.sync();
+        t.s.needs_redraw = false;
+        g.attach((!remove).then_some(&b), 0, 0);
+        g.frame(&t.c.queue.handle(), CallbackTag::Frame(82));
+        if submit {
+            g.commit();
+        }
+        l.commit();
+        assert!(t.sync().is_empty());
+        assert!(!t.s.needs_redraw);
+        let _new = t.bind(&l, &t.root);
+        l.attach(Some(&t.c.test_pixel()), 0, 0);
+        l.commit();
+        t.root.commit();
+        assert!(t.sync().is_empty());
+        assert_eq!(ra.0.load(Ordering::Relaxed), usize::from(submit));
+        assert_eq!(rb.0.load(Ordering::Relaxed), 0);
+        g.attach(Some(&fresh), 0, 0);
+        t.c.request_frames(&g, &[83]);
+        l.commit();
+        t.root.commit();
+        assert!(t.sync().is_empty());
+        assert_eq!(rb.0.load(Ordering::Relaxed), usize::from(submit && !remove));
+        // 仅核同一面已具备的队列顺序。这里不模拟宿主显示。
+        for cb in content::ready_frames(&leaf) {
+            cb.done(42);
+        }
+        assert_eq!(t.sync(), [81, 82, 83]);
+        gr.destroy();
+        t.sync();
+    }
+}
+
 #[test]
 fn shared_buffer_waits_for_final_user() {
     let mut t = Tree::new();
