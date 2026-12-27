@@ -756,7 +756,7 @@ mod linux_nested {
             self.needs_redraw = true;
         }
 
-        /// 将 Smithay Seat 的键盘焦点同步到 Core 当前聚焦窗口的 `WlSurface`。
+        /// Core 在解映期间保留选中窗口，但 Seat 只能聚焦仍有输入资格的目标。
         fn sync_keyboard_focus(&mut self) {
             let target_surface = self
                 .host_focused
@@ -768,7 +768,7 @@ mod linux_nested {
                         .compositor
                         .focus
                         .window
-                        .and_then(|id| self.windows.get(&id))
+                        .and_then(|id| self.pointer_window(id))
                         .map(|w| w.toplevel.wl_surface().clone())
                 })
                 .flatten();
@@ -1956,7 +1956,8 @@ mod linux_nested {
             if now_unmapped != was_unmapped {
                 let menu = self.popup_owner();
                 self.reconcile_popups();
-                if menu != self.popup_owner() {
+                // 解映和重挂都可能只改变当前窗口的输入资格，不触发布局或菜单变更。
+                if menu != self.popup_owner() || self.core.compositor.focus.window == Some(win_id) {
                     self.sync_keyboard_focus();
                 }
                 self.revoke_stale_click(None);
@@ -3543,16 +3544,22 @@ mod linux_nested {
             }
 
             fn test_pixel(&self) -> wayland_client::protocol::wl_buffer::WlBuffer {
+                self.shm_buffer(1, 1)
+            }
+
+            fn shm_buffer(&self, w: i32, h: i32) -> wayland_client::protocol::wl_buffer::WlBuffer {
                 use smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
                 use wayland_client::protocol::wl_shm::Format;
 
+                assert!(w > 0 && h > 0);
                 let qh = self.queue.handle();
                 let fd = memfd_create(c"sky-mirror-pixel", MemfdFlags::CLOEXEC).unwrap();
                 let file = std::fs::File::from(fd);
-                file.set_len(4).unwrap();
+                let size = 4 * w * h;
+                file.set_len(size as u64).unwrap();
                 let shm = self.events.shm.as_ref().unwrap();
-                let pool = shm.create_pool(file.as_fd(), 4, &qh, TestPixel);
-                let pixel = pool.create_buffer(0, 1, 1, 4, Format::Xrgb8888, &qh, TestPixel);
+                let pool = shm.create_pool(file.as_fd(), size, &qh, TestPixel);
+                let pixel = pool.create_buffer(0, w, h, 4 * w, Format::Xrgb8888, &qh, TestPixel);
                 pool.destroy();
                 pixel
             }
@@ -4215,6 +4222,182 @@ mod linux_nested {
             fn input(s: &mut NestedCompositor, edges: &[(u32, KeyState)]) {
                 for &(code, state) in edges {
                     s.handle_keyboard_edge(code.into(), state, || 42);
+                }
+            }
+
+            fn attach_configured(c: &TestClient, surface: &wl_surface::WlSurface) {
+                let &(w, h) = c.events.sizes.last().unwrap();
+                surface.attach(Some(&c.shm_buffer(w, h)), 0, 0);
+                surface.commit();
+            }
+
+            #[test]
+            fn unmap_withdraws_focus_until_buffer_and_preserves_held_keys() {
+                let (mut d, mut s) = server();
+                let mut a = TestClient::connect(&mut d, &mut s);
+                let k = bind(&mut a);
+                let root = a.frame_window(&mut d, &mut s);
+                assert_eq!(keys(&a, &k).target.as_ref(), Some(&root.0));
+                attach_configured(&a, &root.0);
+                a.sync_frames(&mut d, &mut s);
+                let focus = s.core.compositor.focus;
+                let kb = s.seat.get_keyboard().unwrap();
+                input(&mut s, &[(X, D)]);
+                root.0.attach(None, 0, 0);
+                root.0.commit();
+                a.sync_frames(&mut d, &mut s);
+                assert!(kb.current_focus().is_none() && keys(&a, &k).target.is_none());
+                assert!(kb.pressed_keys().contains(&X.into()));
+                assert_eq!(s.core.compositor.focus, focus);
+
+                // 无焦时放完旧键，新按住的键只通过重映后的 enter 同步。
+                input(&mut s, &[(X, U), (X, D), (X, D)]);
+                root.0.commit();
+                a.sync_frames(&mut d, &mut s);
+                a.sync_frames(&mut d, &mut s);
+                s.sync_layout_and_configure();
+                a.sync_frames(&mut d, &mut s);
+                assert!(kb.current_focus().is_none() && keys(&a, &k).target.is_none());
+                assert_eq!(a.events.key_edges, [(45, Down)]);
+                attach_configured(&a, &root.0);
+                a.sync_frames(&mut d, &mut s);
+                assert_eq!(keys(&a, &k).target.as_ref(), Some(&root.0));
+                assert_eq!(keys(&a, &k).held, HashSet::from([45]));
+                input(&mut s, &[(X, U)]);
+                a.sync_frames(&mut d, &mut s);
+                assert_eq!(a.events.key_edges, [(45, Down), (45, Up)]);
+            }
+
+            #[test]
+            fn unmap_does_not_select_another_client_or_steal_focus_on_remap() {
+                let (mut d, mut s) = server();
+                alt(&mut s, XKB_KEY_S);
+                let mut b = TestClient::connect(&mut d, &mut s);
+                let mut a = TestClient::connect(&mut d, &mut s);
+                let kb = bind(&mut b);
+                let ka = bind(&mut a);
+                let other = b.frame_window(&mut d, &mut s);
+                let root = a.frame_window(&mut d, &mut s);
+                b.sync_frames(&mut d, &mut s);
+                attach_configured(&b, &other.0);
+                b.sync_frames(&mut d, &mut s);
+                attach_configured(&a, &root.0);
+                a.sync_frames(&mut d, &mut s);
+                assert_eq!(keys(&a, &ka).target.as_ref(), Some(&root.0));
+                input(&mut s, &[(X, D)]);
+                root.0.attach(None, 0, 0);
+                root.0.commit();
+                a.sync_frames(&mut d, &mut s);
+                b.sync_frames(&mut d, &mut s);
+                assert!(keys(&a, &ka).target.is_none() && keys(&b, &kb).target.is_none());
+
+                // 左槽 B 只在主动切换时继承 X 与左 Alt，数字由合成器消费。
+                input(&mut s, &[(XKB_KEY_ALT_L, D), (XKB_KEY_1, D)]);
+                b.sync_frames(&mut d, &mut s);
+                assert_eq!(keys(&b, &kb).target.as_ref(), Some(&other.0));
+                assert_eq!(keys(&b, &kb).held, HashSet::from([45, 56]));
+                let entered = b.events.enter_serial.unwrap();
+                root.0.commit();
+                a.sync_frames(&mut d, &mut s);
+                a.sync_frames(&mut d, &mut s);
+                attach_configured(&a, &root.0);
+                a.sync_frames(&mut d, &mut s);
+                input(&mut s, &[(XKB_KEY_1, U), (X, U), (XKB_KEY_ALT_L, U)]);
+                b.sync_frames(&mut d, &mut s);
+                a.sync_frames(&mut d, &mut s);
+                assert_eq!(b.events.enter_serial, Some(entered));
+                assert_eq!(b.events.key_edges, [(45, Up), (56, Up)]);
+                assert!(keys(&a, &ka).target.is_none());
+                assert_eq!(a.events.key_edges, [(45, Down)]);
+            }
+
+            #[test]
+            fn unmap_clears_data_device_focus_until_reentry() {
+                use smithay::wayland::selection::data_device::set_data_device_selection;
+                let (mut d, mut s) = server();
+                alt(&mut s, XKB_KEY_S);
+                let mut b = TestClient::connect(&mut d, &mut s);
+                let _other_device = b.bind_data_device();
+                let other = b.frame_window(&mut d, &mut s);
+                attach_configured(&b, &other.0);
+                b.sync_frames(&mut d, &mut s);
+                let mut a = TestClient::connect(&mut d, &mut s);
+                let _device = a.bind_data_device();
+                let root = a.frame_window(&mut d, &mut s);
+                attach_configured(&a, &root.0);
+                a.sync_frames(&mut d, &mut s);
+                set_data_device_selection(&s.display_handle, &s.seat, vec![MIME.into()], ());
+                a.sync_frames(&mut d, &mut s);
+                b.sync_frames(&mut d, &mut s);
+                assert!(b.events.selection.is_none());
+                a.events.selection.take().unwrap().destroy();
+                root.0.attach(None, 0, 0);
+                root.0.commit();
+                a.sync_frames(&mut d, &mut s);
+                // leave 不保证发 selection(nil)，用新 offer 检查旧目标是否仍在收件。
+                set_data_device_selection(
+                    &s.display_handle,
+                    &s.seat,
+                    vec!["text/plain".into()],
+                    (),
+                );
+                root.0.commit();
+                a.sync_frames(&mut d, &mut s);
+                a.sync_frames(&mut d, &mut s);
+                b.sync_frames(&mut d, &mut s);
+                assert!(a.events.selection.is_none() && b.events.selection.is_none());
+                attach_configured(&a, &root.0);
+                a.sync_frames(&mut d, &mut s);
+                b.sync_frames(&mut d, &mut s);
+                assert!(a.events.selection.is_some() && b.events.selection.is_none());
+            }
+
+            #[test]
+            fn unmap_with_popup_withdraws_both_grabs_before_host_blur() {
+                for grab in [true, false] {
+                    let (mut d, mut s) = server();
+                    let mut a = TestClient::connect(&mut d, &mut s);
+                    let k = bind(&mut a);
+                    let root = a.frame_window(&mut d, &mut s);
+                    attach_configured(&a, &root.0);
+                    a.sync_frames(&mut d, &mut s);
+                    input(&mut s, &[(X, D)]);
+                    a.sync_frames(&mut d, &mut s);
+                    let q = a.queue.handle();
+                    let pos = a.events.shell.as_ref().unwrap().create_positioner(&q, ());
+                    pos.set_size(1, 1);
+                    pos.set_anchor_rect(0, 0, 1, 1);
+                    let (w, shell) = a.xdg_surface();
+                    let popup = shell.get_popup(Some(&root.1), &pos, &q, ());
+                    if grab {
+                        popup.grab(a.events.seat.as_ref().unwrap(), keys(&a, &k).serial);
+                    }
+                    w.commit();
+                    a.sync_frames(&mut d, &mut s);
+                    w.attach(Some(&a.test_pixel()), 0, 0);
+                    w.commit();
+                    a.sync_frames(&mut d, &mut s);
+                    let kb = s.seat.get_keyboard().unwrap();
+                    let ptr = s.seat.get_pointer().unwrap();
+                    assert_eq!(kb.is_grabbed(), grab);
+                    assert_eq!(ptr.is_grabbed(), grab);
+                    assert_eq!(
+                        keys(&a, &k).target.as_ref(),
+                        Some(if grab { &w } else { &root.0 })
+                    );
+                    root.0.attach(None, 0, 0);
+                    root.0.commit();
+                    a.sync_frames(&mut d, &mut s);
+                    assert!(s.popup_owner().is_none() && !kb.is_grabbed() && !ptr.is_grabbed());
+                    assert!(kb.current_focus().is_none() && keys(&a, &k).target.is_none());
+                    assert!(kb.pressed_keys().contains(&X.into()));
+                    s.clear_host_focus();
+                    s.restore_host_focus();
+                    input(&mut s, &[(X, U), (X, D), (X, U)]);
+                    a.sync_frames(&mut d, &mut s);
+                    assert!(keys(&a, &k).target.is_none() && kb.pressed_keys().is_empty());
+                    assert_eq!(a.events.key_edges, [(45, Down)]);
+                    popup.destroy();
                 }
             }
 
