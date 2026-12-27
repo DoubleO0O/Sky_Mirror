@@ -3576,6 +3576,79 @@ mod linux_nested {
         }
 
         #[test]
+        fn popup_frames_wait_for_root_remap() {
+            use smithay::backend::{
+                SwapBuffersError::AlreadySwapped, renderer::test::DummyRenderer,
+            };
+
+            let (mut d, mut s) = server();
+            let mut c = TestClient::connect_with_frames(&mut d, &mut s, true);
+            let (root, parent, _top) = c.frame_window(&mut d, &mut s);
+            let (w, h) = *c.events.sizes.last().unwrap();
+            root.attach(Some(&c.shm_buffer(w, h)), 0, 0);
+            root.commit();
+            c.sync_frames(&mut d, &mut s);
+            let q = c.queue.handle();
+            let pos = c.events.shell.as_ref().unwrap().create_positioner(&q, ());
+            pos.set_size(1, 1);
+            pos.set_anchor_rect(0, 0, 1, 1);
+            let (menu, shell) = c.xdg_surface();
+            let popup = shell.get_popup(Some(&parent), &pos, &q, ());
+            menu.commit();
+            c.sync_frames(&mut d, &mut s);
+            assert_eq!(c.events.popup_geometry.last(), Some(&(0, 0, 1, 1)));
+            menu.attach(Some(&c.test_pixel()), 0, 0);
+            c.request_frames(&menu, &[1]);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+
+            // 真实客户端和绘制候选，只有渲染器和宿主提交结果为替身。
+            let prepare = |s: &mut NestedCompositor| {
+                let placements = s.current_placements();
+                s.popup_elements(&mut DummyRenderer, &placements).len()
+            };
+            assert_eq!(prepare(&mut s), 1);
+            s.complete_frame(FrameRecipients::new(), Ok(())).unwrap();
+            assert_eq!(c.sync_frames(&mut d, &mut s), [1]);
+
+            // 失败帧留下旧请求。根解映后即使菜单仍有缓冲，新旧请求都不能提前完成。
+            c.request_frames(&menu, &[2]);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            assert_eq!(prepare(&mut s), 1);
+            assert!(
+                s.complete_frame(FrameRecipients::new(), Err(AlreadySwapped))
+                    .is_err()
+            );
+            root.attach(None, 0, 0);
+            root.commit();
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            c.request_frames(&menu, &[3]);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            assert_eq!(prepare(&mut s), 0);
+            s.complete_frame(FrameRecipients::new(), Ok(())).unwrap();
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+
+            // 空提交和 ACK 后仍不绘制。重新挂缓冲并成功提交才一次收齐。
+            let before = c.events.configures;
+            root.commit();
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            assert!(c.events.configures > before);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            assert_eq!(prepare(&mut s), 0);
+            s.complete_frame(FrameRecipients::new(), Ok(())).unwrap();
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            root.attach(Some(&c.shm_buffer(w, h)), 0, 0);
+            root.commit();
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            for expected in [&[2, 3][..], &[]] {
+                assert_eq!(prepare(&mut s), 1);
+                s.complete_frame(FrameRecipients::new(), Ok(())).unwrap();
+                assert_eq!(c.sync_frames(&mut d, &mut s), expected);
+            }
+            assert_eq!(c.events.popup_done, 0);
+            popup.destroy();
+        }
+
+        #[test]
         fn frame_callbacks_wait_for_visible_slot_without_new_commit() {
             let (mut d, mut s) = server();
             s.config.animation.enabled = false;
