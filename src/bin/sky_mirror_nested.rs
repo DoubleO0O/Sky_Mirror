@@ -29,6 +29,7 @@ mod host;
 #[cfg(feature = "smithay-linux")]
 #[path = "sky_mirror_nested"]
 mod linux_nested {
+    mod content;
     mod popups;
     mod runtime_socket;
     mod session_lifecycle;
@@ -322,9 +323,8 @@ mod linux_nested {
     /// 为 client 排队 `wl_buffer.release`，并在受控 smoke 中记录 server 侧调用事实。
     /// 该标记携带 Core 窗口身份，便于多 client harness 逐窗口核对。
     /// 标记只表示 release event 已排队，不代表 client 已经消费事件。
-    fn release_buffer(window_id: WindowId, buffer: WlBuffer) {
-        buffer.release();
-        if smoke_evidence_enabled() {
+    fn release_buffer(window_id: WindowId, buffer: content::Lease) {
+        if buffer.release() && smoke_evidence_enabled() {
             println!("SKY_MIRROR_SMOKE_BUFFER_RELEASE_QUEUED window={window_id}");
         }
     }
@@ -399,7 +399,8 @@ mod linux_nested {
         window_id: WindowId,
         toplevel: ToplevelSurface,
         surface_id: ObjectId,
-        pending_buffer: Option<WlBuffer>,
+        pending_buffer: Option<content::Lease>,
+        content: content::Root,
         // 仅表示此前显式提交了空挂载，不能从纹理或待导入缓冲是否为空推断。
         explicitly_unmapped: bool,
         // A buffer commit arms one handshake for the next unmap cycle.
@@ -468,6 +469,7 @@ mod linux_nested {
         seat_state: SeatState<Self>,
         data_device_state: DataDeviceState,
         popups: popups::Popups,
+        buffers: content::Buffers,
         _output_manager_state: OutputManagerState,
         seat: Seat<Self>,
         output: Output,
@@ -571,6 +573,7 @@ mod linux_nested {
                 seat_state,
                 data_device_state,
                 popups: popups::Popups::default(),
+                buffers: content::Buffers::default(),
                 _output_manager_state: output_manager_state,
                 seat,
                 output,
@@ -1574,6 +1577,7 @@ mod linux_nested {
                 let Some(buffer) = managed.pending_buffer.take() else {
                     continue;
                 };
+                let solid = smithay::backend::renderer::buffer_has_alpha(&buffer) == Some(false);
                 let import_result = renderer.import_shm_buffer(&buffer, None, &[]);
                 release_buffer(managed.window_id, buffer);
                 match import_result {
@@ -1584,6 +1588,7 @@ mod linux_nested {
                                 managed.window_id
                             );
                         }
+                        managed.content.uploaded(solid);
                         managed.texture = Some(texture);
                         managed.last_buffer_error = None;
                         self.needs_redraw = true;
@@ -1908,7 +1913,20 @@ mod linux_nested {
         fn commit(&mut self, surface: &WlSurface) {
             let sid = surface.id();
             let Some(&win_id) = self.surface_to_window.get(&sid) else {
-                self.commit_popup(surface);
+                if self.content_root(surface).is_some() {
+                    with_states(surface, |st| {
+                        st.cached_state
+                            .get::<SurfaceAttributes>()
+                            .current()
+                            .damage
+                            .clear()
+                    });
+                    if !smithay::wayland::compositor::is_sync_subsurface(surface) {
+                        self.apply_content(surface, false);
+                    }
+                } else {
+                    self.commit_popup(surface);
+                }
                 return;
             };
             let Some(managed) = self.windows.get_mut(&win_id) else {
@@ -1928,7 +1946,9 @@ mod linux_nested {
                         BufferAssignment::NewBuffer(buf) => {
                             managed.remap_armed = true;
                             managed.explicitly_unmapped = false;
-                            if let Some(old) = managed.pending_buffer.replace(buf) {
+                            if let Some(old) =
+                                managed.pending_buffer.replace(self.buffers.acquire(buf))
+                            {
                                 release_buffer(managed.window_id, old);
                             }
                         }
@@ -1942,9 +1962,13 @@ mod linux_nested {
                         }
                     }
                 }
+                current.damage.clear();
+                managed
+                    .content
+                    .update(current, managed.pending_buffer.is_some());
                 managed
                     .pending_callbacks
-                    .extend(current.frame_callbacks.drain(..));
+                    .append(&mut current.frame_callbacks);
                 configure
             });
 
@@ -1956,6 +1980,7 @@ mod linux_nested {
 
             // 退出 with_states 再访问 Seat。解映时旧角色仍存活，重挂时可能没有新运动。
             let now_unmapped = managed.explicitly_unmapped;
+            self.apply_content(surface, false);
             if now_unmapped != was_unmapped {
                 let menu = self.popup_owner();
                 self.reconcile_popups();
@@ -1994,6 +2019,7 @@ mod linux_nested {
 
     impl BufferHandler for NestedCompositor {
         fn buffer_destroyed(&mut self, buffer: &WlBuffer) {
+            self.buffers.forget(buffer);
             self.discard_destroyed_pending_buffer(buffer);
         }
     }
@@ -2051,6 +2077,7 @@ mod linux_nested {
                     toplevel: surface,
                     surface_id,
                     pending_buffer: None,
+                    content: content::Root::default(),
                     explicitly_unmapped: false,
                     remap_armed: false,
                     texture: None,
@@ -2200,7 +2227,8 @@ mod linux_nested {
                     wl_data_device_manager::WlDataDeviceManager,
                     wl_region::WlRegion,
                     wl_subcompositor::WlSubcompositor,
-                    wl_subsurface::WlSubsurface,
+                    wl_subsurface::{self, WlSubsurface},
+                    wl_surface,
                 },
             },
             utils::IsAlive,
@@ -2241,7 +2269,42 @@ mod linux_nested {
         delegate_global_dispatch!(NestedCompositor: [WlSubcompositor: ()] => CompositorState);
         delegate_dispatch!(NestedCompositor: [WlCompositor: ()] => CompositorState);
         delegate_dispatch!(NestedCompositor: [WlSubcompositor: ()] => CompositorState);
-        delegate_dispatch!(NestedCompositor: [WlSubsurface: SubsurfaceUserData] => CompositorState);
+        impl Dispatch<WlSubsurface, SubsurfaceUserData> for NestedCompositor {
+            fn request(
+                state: &mut Self,
+                client: &Client,
+                role: &WlSubsurface,
+                request: wl_subsurface::Request,
+                data: &SubsurfaceUserData,
+                handle: &DisplayHandle,
+                init: &mut DataInit<'_, Self>,
+            ) {
+                let unlock = matches!(request, wl_subsurface::Request::SetDesync);
+                <CompositorState as Dispatch<_, _, Self>>::request(
+                    state, client, role, request, data, handle, init,
+                );
+                let s = data.surface();
+                if unlock
+                    && s.is_alive()
+                    && state.content_root(s).is_some()
+                    && !smithay::wayland::compositor::is_sync_subsurface(s)
+                {
+                    state.apply_content(s, true);
+                }
+            }
+            fn destroyed(
+                state: &mut Self,
+                client: WlClientId,
+                role: &WlSubsurface,
+                data: &SubsurfaceUserData,
+            ) {
+                let s = data.surface();
+                if s.is_alive() && state.content_root(s).is_some() {
+                    state.detached_content(s);
+                }
+                <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client, role, data);
+            }
+        }
         delegate_dispatch!(NestedCompositor: [WlCallback: ()] => CompositorState);
         delegate_dispatch!(NestedCompositor: [WlRegion: RegionUserData] => CompositorState);
         delegate_global_dispatch!(NestedCompositor: [WlDataDeviceManager: ()] => DataDeviceState);
@@ -2384,7 +2447,38 @@ mod linux_nested {
                 }
             };
         }
-        dispatch_before_destroy!(WlSurface, SurfaceUserData, CompositorState);
+        impl Dispatch<WlSurface, SurfaceUserData> for NestedCompositor {
+            fn request(
+                state: &mut Self,
+                client: &Client,
+                s: &WlSurface,
+                request: wl_surface::Request,
+                data: &SurfaceUserData,
+                handle: &DisplayHandle,
+                init: &mut DataInit<'_, Self>,
+            ) {
+                if matches!(request, wl_surface::Request::Commit) {
+                    state.content_commit(s);
+                }
+                let pending = content::pending_request(&request);
+                <CompositorState as Dispatch<_, _, Self>>::request(
+                    state, client, s, request, data, handle, init,
+                );
+                if pending {
+                    state.content_pending(s);
+                }
+            }
+            fn destroyed(
+                state: &mut Self,
+                client: WlClientId,
+                s: &WlSurface,
+                data: &SurfaceUserData,
+            ) {
+                state.before_drag_destroy(s.id());
+                content::forget_surface(s);
+                <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client, s, data);
+            }
+        }
         dispatch_before_destroy!(WlDataSource, DataSourceUserData, DataDeviceState);
     }
 
@@ -2641,6 +2735,7 @@ mod linux_nested {
 
     #[cfg(test)]
     mod protocol_tests {
+        mod content_tests;
         use super::*;
         use crate::core::session::{SessionState, workspace_from_session};
         use std::io::{Read, Write};

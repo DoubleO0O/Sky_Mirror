@@ -1,0 +1,159 @@
+//! 普通内容树走真实 Wayland 分发。每段通过 display.sync 确认请求已处理。
+//! 独立绑定子协议的做法取自 #99 的 protocol_tests/subsurfaces.rs。
+use super::*;
+use smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicUsize, Ordering},
+};
+use wayland_client::protocol::{
+    wl_buffer, wl_subcompositor::WlSubcompositor, wl_subsurface::WlSubsurface,
+};
+
+#[derive(Clone, Default)]
+struct BindSub(Arc<OnceLock<WlSubcompositor>>);
+impl Dispatch<wl_registry::WlRegistry, BindSub> for ClientEvents {
+    fn event(
+        _: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        bind: &BindSub,
+        _: &Connection,
+        q: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name, interface, ..
+        } = event
+            && interface == "wl_subcompositor"
+        {
+            bind.0.set(registry.bind(name, 1, q, TestPixel)).unwrap();
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct Releases(Arc<AtomicUsize>);
+impl Dispatch<wl_buffer::WlBuffer, Releases> for ClientEvents {
+    fn event(
+        _: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        r: &Releases,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if matches!(event, wl_buffer::Event::Release) {
+            r.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+struct Tree {
+    d: Display<NestedCompositor>,
+    s: NestedCompositor,
+    c: TestClient,
+    root: wl_surface::WlSurface,
+    sub: WlSubcompositor,
+    x: wl_surface::WlSurface,
+    role: WlSubsurface,
+}
+impl Tree {
+    fn new() -> Self {
+        let (mut d, mut s) = server();
+        s.config.animation.enabled = false;
+        let mut c = TestClient::connect(&mut d, &mut s);
+        let bind = BindSub::default();
+        let q = c.queue.handle();
+        let _reg = c.conn.display().get_registry(&q, bind.clone());
+        let (root, _xdg, _top) = c.frame_window(&mut d, &mut s);
+        let sub = bind.0.get().unwrap().clone();
+        let x = c.events.compositor.as_ref().unwrap().create_surface(&q, ());
+        let role = sub.get_subsurface(&x, &root, &q, TestPixel);
+        role.set_position(30, 20);
+        c.events.seat.as_ref().unwrap().get_pointer(&q, ());
+        c.sync_frames(&mut d, &mut s);
+        Self {
+            d,
+            s,
+            c,
+            root,
+            sub,
+            x,
+            role,
+        }
+    }
+    fn sync(&mut self) -> Vec<u32> {
+        self.c.sync_frames(&mut self.d, &mut self.s)
+    }
+    fn pixels(&self, w: i32, h: i32, rgb: u32) -> (wl_buffer::WlBuffer, Releases) {
+        let q = self.c.queue.handle();
+        let mut f = std::fs::File::from(memfd_create(c"child", MemfdFlags::CLOEXEC).unwrap());
+        f.write_all(&(0xff000000 | rgb).to_le_bytes().repeat((w * h) as usize))
+            .unwrap();
+        let pool =
+            self.c
+                .events
+                .shm
+                .as_ref()
+                .unwrap()
+                .create_pool(f.as_fd(), 4 * w * h, &q, TestPixel);
+        let count = Releases::default();
+        let buf = pool.create_buffer(
+            0,
+            w,
+            h,
+            4 * w,
+            wayland_client::protocol::wl_shm::Format::Xrgb8888,
+            &q,
+            count.clone(),
+        );
+        pool.destroy();
+        (buf, count)
+    }
+}
+
+#[test]
+fn shared_buffer_waits_for_final_user() {
+    let mut t = Tree::new();
+    let (b, releases) = t.pixels(40, 24, 0x00ff00);
+    // 相同对象重复挂到根，另有同步子面在使用。任一次替换都不能提前允许覆写。
+    for surface in [&t.root, &t.x, &t.root] {
+        surface.attach(Some(&b), 0, 0);
+        surface.commit();
+    }
+    t.sync();
+    assert_eq!(releases.0.load(Ordering::Relaxed), 0);
+    t.root.attach(None, 0, 0);
+    t.root.commit();
+    t.sync();
+    assert_eq!(releases.0.load(Ordering::Relaxed), 0);
+    t.role.destroy();
+    t.sync();
+    assert_eq!(releases.0.load(Ordering::Relaxed), 1);
+    t.x.destroy();
+    t.sync();
+    assert_eq!(releases.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn only_effective_updates_wake_the_host() {
+    let mut t = Tree::new();
+    let (b, _) = t.pixels(40, 24, 0x00ff00);
+    t.s.needs_redraw = false;
+    t.x.attach(Some(&b), 0, 0);
+    t.c.request_frames(&t.x, &[81]);
+    assert!(t.sync().is_empty());
+    assert!(!t.s.needs_redraw);
+    t.root.commit();
+    t.sync();
+    assert!(t.s.needs_redraw);
+    t.s.needs_redraw = false;
+    t.role.set_desync();
+    t.x.attach(None, 0, 0);
+    t.x.commit();
+    assert!(t.sync().is_empty());
+    assert!(t.s.needs_redraw);
+    t.s.needs_redraw = false;
+    t.role.destroy();
+    t.sync();
+    assert!(t.s.needs_redraw);
+}
