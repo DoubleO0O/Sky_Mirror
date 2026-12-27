@@ -865,6 +865,10 @@ mod linux_nested {
         /// 应用合法热重载后的配置，并同步翻页风格、Split 比例及布局重绘。
         fn apply_config(&mut self, new_config: SkyMirrorConfig) {
             let prev_split = self.config.default_split_ratio;
+            if self.config.animation.enabled && !new_config.animation.enabled {
+                // 禁用期间布局仍会变化。连同过渡一起清掉旧矩形，重开时以当前布局为起点。
+                self.anim = CardAnimationEngine::new();
+            }
             self.flip_style = new_config.animation.flip_style;
             // Hot reload may replace the theme with a built-in preset or a custom
             // palette. Keep Alt+T deterministic by deriving the cycle origin now.
@@ -3762,6 +3766,85 @@ mod linux_nested {
             let layers = check(&mut s, 7, &[104, 105, 106, 107, 207]);
             assert_eq!(layers.len(), 2);
             assert!(layers.iter().all(|(_, alpha)| *alpha > 0.0));
+        }
+
+        #[test]
+        fn disabled_animation_rebases_layout_and_stops_active_resize() {
+            let (mut d, mut s) = server();
+            let mut on = s.config.clone();
+            on.animation.enabled = true;
+            s.apply_config(on.clone());
+            let mut c = TestClient::connect(&mut d, &mut s);
+            let _window = c.frame_window(&mut d, &mut s);
+            let (_, id, original) = s.current_placements()[0];
+            assert!(!s.anim.is_animating());
+
+            // 即使切换前没有插值，禁用期间的尺寸变化也会让旧的稳定矩形过期。
+            let mut off = on.clone();
+            off.animation.enabled = false;
+            s.apply_config(off.clone());
+            s.resize_host((1024, 768).into());
+            let target = s.current_placements()[0].2;
+            assert_ne!(target, original);
+            s.apply_config(on);
+            assert_eq!(
+                s.anim.sample_window_rect(id, NO_LAYOUT),
+                rect_to_anim(target)
+            );
+            assert!(!s.anim.is_animating());
+
+            // 新变化仍能启动动画，中途禁用应立即停止调度，保留最终布局重绘。
+            s.resize_host((1152, 800).into());
+            s.anim.tick(0.05);
+            assert!(s.anim.is_animating());
+            submitted_frame(&mut s);
+            assert!(!s.needs_redraw);
+            s.apply_config(off);
+            assert!(s.needs_redraw);
+            assert!(!s.anim.is_animating());
+        }
+
+        #[test]
+        fn disabled_animation_does_not_resume_flip_or_release_hidden_callbacks() {
+            let (mut d, mut s) = server();
+            let mut on = s.config.clone();
+            on.animation.enabled = true;
+            on.animation.flip_style = CardFlipStyle::CrossFade;
+            on.animation.card_flip_duration_ms = 800;
+            s.apply_config(on.clone());
+            alt(&mut s, XKB_KEY_S);
+            let mut c = TestClient::connect(&mut d, &mut s);
+            let a = c.frame_window(&mut d, &mut s);
+            let first = s.core.compositor.focus.window.unwrap();
+            let b = c.frame_window(&mut d, &mut s);
+            assert!(s.core.move_focused_window_to_slot(0));
+            s.sync_layout_and_configure();
+            for _ in 0..3 {
+                s.anim.tick(0.1);
+            }
+            alt(&mut s, XKB_KEY_J);
+            s.anim.tick(0.05);
+            assert_eq!(submitted_frame(&mut s).len(), 2);
+
+            // 离场卡的请求跨过关闭和重开，只能在再次翻到它时完成一次。
+            c.request_frames(&b.0, &[2]);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            let mut off = on.clone();
+            off.animation.enabled = false;
+            s.apply_config(off);
+            assert!(!s.anim.is_animating());
+            assert_eq!(submitted_frame(&mut s), [(first, 1.0)]);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            s.apply_config(on);
+            c.request_frames(&a.0, &[1]);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            assert_eq!(submitted_frame(&mut s), [(first, 1.0)]);
+            assert_eq!(c.sync_frames(&mut d, &mut s), [1]);
+            alt(&mut s, XKB_KEY_K);
+            assert_eq!(submitted_frame(&mut s).len(), 2);
+            assert_eq!(c.sync_frames(&mut d, &mut s), [2]);
+            submitted_frame(&mut s);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
         }
 
         // 与所有测试布局均不同。已移除 ID 的采样只能使用调用者提供的回退矩形。
