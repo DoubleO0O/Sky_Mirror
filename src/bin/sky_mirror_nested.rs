@@ -1907,11 +1907,9 @@ mod linux_nested {
                     if p.with_grab(|_, g| g.is::<DnDGrab<Self>>()) == Some(true) {
                         // 静止时无关窗口的解映和重挂不推进协商。实际目标解映必须撤掉旧 offer。
                         if now_unmapped
-                            && self
-                                .pointer_drag
-                                .as_ref()
-                                .and_then(|d| d.target.as_ref())
-                                .is_some_and(|(_, owner)| *owner == Some(win_id))
+                            && let Some(drag) = &self.pointer_drag
+                            && matches!(drag.target, Some((_, Some(owner))) if owner == win_id)
+                            && drag.can_clear_offer(&p)
                         {
                             self.send_pointer_motion(None, 0);
                         }
@@ -2100,7 +2098,11 @@ mod linux_nested {
             // Nested 仅注册指针和键盘。Smithay 0.7 校验角色后、set_grab 加锁前才到这里。
             // 替换时先撤掉已接受的旧 offer，否则 set_grab 会把旧拖放当作末放投递。
             self.started_source = Some(source.as_ref().map(Resource::id));
-            if self.pointer_drag.is_some() {
+            // started 返回后 Smithay 还要读取原抓取的起点，不能让 motion 隐式撤抓。
+            if let Some(drag) = &self.pointer_drag
+                && let Some(pointer) = self.seat.get_pointer()
+                && drag.can_clear_offer(&pointer)
+            {
                 self.send_pointer_motion(None, 0);
             }
         }
@@ -2150,6 +2152,25 @@ mod linux_nested {
             source: Option<ObjectId>,
             // 只有真正送出 motion 才有目标。表面销毁看完整身份，顶层解映还需覆盖子弹窗。
             pub(super) target: Option<(ObjectId, Option<WindowId>)>,
+        }
+
+        impl Drag {
+            // 只借读当前抓取，退出锁后才发送 motion。与 Smithay 的存活判定一致，
+            // 起点未绑定表面时仍可撤 offer，已绑定的表面则必须存活。
+            pub(super) fn can_clear_offer(
+                &self,
+                pointer: &PointerHandle<NestedCompositor>,
+            ) -> bool {
+                pointer.with_grab(|serial, grab| {
+                    serial == self.serial
+                        && grab.is::<DnDGrab<NestedCompositor>>()
+                        && grab
+                            .start_data()
+                            .focus
+                            .as_ref()
+                            .is_none_or(|(surface, _)| surface.alive())
+                }) == Some(true)
+            }
         }
 
         delegate_global_dispatch!(NestedCompositor: [WlCompositor: ()] => CompositorState);
