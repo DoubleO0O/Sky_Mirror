@@ -32,15 +32,18 @@ mod linux_nested {
     mod popups;
     mod runtime_socket;
     mod session_lifecycle;
+    mod terminal_spawn;
     use runtime_socket::{Runtime, bind_wayland_socket};
     use std::{
         collections::{HashMap, HashSet},
         io::ErrorKind,
         path::{Path, PathBuf},
-        process::Command,
         sync::Arc,
-        thread,
         time::{Duration, Instant},
+    };
+    use terminal_spawn::{
+        PendingSpawn, apply_spawn_attempt, cleanup_pending_spawn, prune_pending_spawn,
+        resolve_pending_spawn_slot,
     };
 
     use smithay::{
@@ -154,8 +157,6 @@ mod linux_nested {
     const DIVIDER_GRAB_WIDTH: u32 = 14;
     /// 配置文件热重载轮询间隔，避免主循环每帧读取磁盘与重复分配。
     const CONFIG_POLL_INTERVAL: Duration = Duration::from_millis(250);
-    /// `Alt+Shift+Enter` 期望新窗口进入指定槽位的最长等待窗口期。
-    const PENDING_SPAWN_TTL: Duration = Duration::from_secs(5);
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct WindowConfigureDecision {
@@ -371,86 +372,6 @@ mod linux_nested {
         } else {
             None
         }
-    }
-
-    struct PendingSpawn {
-        slot: Option<u8>,
-        pid: u32,
-        child: Option<std::process::Child>,
-        created_at: Instant,
-    }
-
-    /// 释放 pending 记录前必须终止并 reap 仍在运行的子进程，避免遗留孤儿客户端。
-    fn cleanup_pending_spawn(pending: &mut Option<PendingSpawn>) {
-        let Some(mut entry) = pending.take() else {
-            return;
-        };
-        let Some(mut child) = entry.child.take() else {
-            return;
-        };
-        if matches!(child.try_wait(), Ok(None)) {
-            let _ = child.kill();
-        }
-        let _ = child.wait();
-    }
-
-    /// 将已匹配 toplevel 的子进程交给后台 wait，避免 Drop Child 造成未 reap 的僵尸。
-    fn reap_spawn_child(child: Option<std::process::Child>) {
-        let Some(mut child) = child else {
-            return;
-        };
-        thread::spawn(move || {
-            let _ = child.wait();
-        });
-    }
-
-    /// 每次触发终端启动时先回收旧 pending；只要进程成功拉起就记录，包含未指定槽位的 Alt+Enter。
-    fn apply_spawn_attempt(
-        pending: &mut Option<PendingSpawn>,
-        requested_slot: Option<u8>,
-        spawn_result: Option<(u32, Option<std::process::Child>)>,
-        now: Instant,
-    ) {
-        cleanup_pending_spawn(pending);
-        if let Some((pid, child)) = spawn_result {
-            *pending = Some(PendingSpawn {
-                slot: requested_slot,
-                pid,
-                child,
-                created_at: now,
-            });
-        }
-    }
-
-    /// 清理已超时或子进程已退出但未创建 toplevel 的待分配槽位记录。
-    fn prune_pending_spawn(pending: &mut Option<PendingSpawn>, now: Instant) {
-        let Some(entry) = pending.as_mut() else {
-            return;
-        };
-        let expired = now.saturating_duration_since(entry.created_at) > PENDING_SPAWN_TTL;
-        let exited = entry
-            .child
-            .as_mut()
-            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
-        if expired || exited {
-            cleanup_pending_spawn(pending);
-        }
-    }
-
-    /// 匹配成功时消费整个 pending 条目，并把仍存活的子进程交给后台 wait/reap。
-    fn resolve_pending_spawn_slot(
-        pending: &mut Option<PendingSpawn>,
-        client_pid: Option<u32>,
-        now: Instant,
-    ) -> Option<u8> {
-        prune_pending_spawn(pending, now);
-        let expected_pid = pending.as_ref()?.pid;
-        if client_pid != Some(expected_pid) {
-            return None;
-        }
-        let entry = pending.take()?;
-        reap_spawn_child(entry.child);
-        entry.slot
     }
 
     /// 每个 Wayland 客户端的私有数据，持有 Smithay compositor 所需状态。
@@ -886,45 +807,13 @@ mod linux_nested {
             path: &Path,
             outcome: Result<(), Box<dyn std::error::Error>>,
         ) -> Result<(), Box<dyn std::error::Error>> {
-            self.cleanup_pending_spawn();
+            cleanup_pending_spawn(&mut self.pending_spawn);
             session_lifecycle::finish(path, outcome, |path| self.save_session_to_path(path))
         }
 
         /// 一键启动配置中的终端程序并连接到当前 Sky Mirror Wayland socket。
         fn spawn_terminal(&self) -> Option<(u32, std::process::Child)> {
-            let cmd = self.config.terminal_command.trim();
-            if cmd.is_empty() {
-                eprintln!("[Sky Mirror] terminal_command 为空，跳过启动客户端");
-                return None;
-            }
-            let mut parts = cmd.split_whitespace();
-            let bin = parts.next()?;
-            let args: Vec<&str> = parts.collect();
-            let mut command = Command::new(bin);
-            command
-                .args(args)
-                .env("WAYLAND_DISPLAY", &self.socket_name)
-                .env_remove("WAYLAND_SOCKET");
-            let display = Path::new(&self.socket_name);
-            if display.is_absolute()
-                && let Some(parent) = display.parent()
-            {
-                command.env("XDG_RUNTIME_DIR", parent);
-            }
-            match command.spawn() {
-                Ok(child) => {
-                    let pid = child.id();
-                    println!(
-                        "[Sky Mirror] 已启动客户端 `{cmd}` (pid={pid}) -> WAYLAND_DISPLAY={}",
-                        self.socket_name
-                    );
-                    Some((pid, child))
-                }
-                Err(err) => {
-                    eprintln!("[Sky Mirror] 启动客户端 `{cmd}` 失败: {err}");
-                    None
-                }
-            }
+            terminal_spawn::spawn_terminal(&self.config.terminal_command, &self.socket_name)
         }
 
         /// 清理已断开连接客户端残留的窗口，并回收过期或已退出的待分配终端进程。
@@ -949,11 +838,6 @@ mod linux_nested {
                 self.remove_managed_window(win_id);
             }
             self.sync_layout_and_configure();
-        }
-
-        /// 退出或待分配超时时终止并回收尚未创建 toplevel 的子进程。
-        fn cleanup_pending_spawn(&mut self) {
-            cleanup_pending_spawn(&mut self.pending_spawn);
         }
 
         fn remove_managed_window(&mut self, win_id: WindowId) {
@@ -2134,7 +2018,7 @@ mod linux_nested {
         let outcome: Result<(), Box<dyn std::error::Error>> = loop {
             let mut timeout = CONFIG_POLL_INTERVAL.saturating_sub(last_config_poll.elapsed());
             if let Some(spawn) = &state.pending_spawn {
-                timeout = timeout.min(PENDING_SPAWN_TTL.saturating_sub(spawn.created_at.elapsed()));
+                timeout = timeout.min(spawn.remaining());
             }
             if let Some(frame) = last_frame {
                 timeout = timeout.min(FRAME_INTERVAL.saturating_sub(frame.elapsed()));
@@ -2199,6 +2083,7 @@ mod linux_nested {
         use crate::core::session::{SessionState, workspace_from_session};
         use std::io::{Read, Write};
         use std::os::{fd::AsFd, unix::net::UnixStream};
+        use std::{process::Command, thread};
         use wayland_client::{
             Connection, Dispatch, EventQueue, QueueHandle,
             backend::WaylandError,
@@ -2886,12 +2771,13 @@ mod linux_nested {
                 assert!(restored.is_err());
                 let child = Command::new("sleep").arg("30").spawn().unwrap();
                 let pid = child.id();
-                state.pending_spawn = Some(PendingSpawn {
-                    slot: Some(0),
-                    pid,
-                    child: Some(child),
-                    created_at: Instant::now(),
-                });
+                apply_spawn_attempt(
+                    &mut state.pending_spawn,
+                    Some(0),
+                    Some((pid, Some(child))),
+                    Instant::now(),
+                );
+                assert!(state.pending_spawn.is_some());
                 let error = state.finish_session(&file.0, restored).unwrap_err();
                 assert!(state.pending_spawn.is_none());
                 assert!(!Path::new(&format!("/proc/{pid}")).try_exists().unwrap());
@@ -3675,104 +3561,6 @@ mod linux_nested {
                     activated: false,
                 })
             );
-        }
-
-        #[test]
-        fn pending_spawn_clears_on_failure_exit_timeout_and_isolates_unrelated_clients() {
-            let now = Instant::now();
-            let mut pending: Option<PendingSpawn> = None;
-
-            // Seed a valid pending spawn first.
-            apply_spawn_attempt(&mut pending, Some(2), Some((4242, None)), now);
-            assert!(pending.is_some());
-
-            // Failed or empty spawn must clear previous pending slot!
-            apply_spawn_attempt(&mut pending, Some(1), None, now + Duration::from_millis(10));
-            assert!(pending.is_none());
-
-            // Seed again for client PID isolation & timeout tests.
-            apply_spawn_attempt(&mut pending, Some(3), Some((5001, None)), now);
-            // Different client PID must not consume slot 3.
-            assert_eq!(
-                resolve_pending_spawn_slot(
-                    &mut pending,
-                    Some(9999),
-                    now + Duration::from_millis(50)
-                ),
-                None
-            );
-            assert!(pending.is_some());
-
-            // Missing client PID (None) must NOT consume slot 3 and must preserve pending.
-            assert_eq!(
-                resolve_pending_spawn_slot(&mut pending, None, now + Duration::from_millis(55)),
-                None
-            );
-            assert!(pending.is_some());
-
-            // Matching client PID consumes slot 3.
-            assert_eq!(
-                resolve_pending_spawn_slot(
-                    &mut pending,
-                    Some(5001),
-                    now + Duration::from_millis(60)
-                ),
-                Some(3)
-            );
-            assert!(pending.is_none());
-
-            // Expired pending spawn must be cleared and not move any window.
-            apply_spawn_attempt(&mut pending, Some(1), Some((5002, None)), now);
-            assert_eq!(
-                resolve_pending_spawn_slot(&mut pending, Some(5002), now + Duration::from_secs(10)),
-                None
-            );
-            assert!(pending.is_none());
-
-            // Spawned child that already exited without opening a toplevel clears pending.
-            let mut exited_child = Command::new("true").spawn().expect("spawn true");
-            let _ = exited_child.wait();
-            let exited_pid = exited_child.id();
-            apply_spawn_attempt(
-                &mut pending,
-                Some(2),
-                Some((exited_pid, Some(exited_child))),
-                now,
-            );
-            assert_eq!(
-                resolve_pending_spawn_slot(
-                    &mut pending,
-                    Some(exited_pid),
-                    now + Duration::from_millis(20),
-                ),
-                None
-            );
-            assert!(pending.is_none());
-        }
-
-        #[test]
-        fn pending_spawn_cleanup_kills_and_reaps_unmatched_child() {
-            let child = Command::new("sleep")
-                .arg("30")
-                .spawn()
-                .expect("sleep child must start");
-            let pid = child.id();
-            let mut pending = Some(PendingSpawn {
-                slot: Some(0),
-                pid,
-                child: Some(child),
-                created_at: Instant::now(),
-            });
-
-            cleanup_pending_spawn(&mut pending);
-
-            assert!(pending.is_none());
-            let status = Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .expect("kill -0 must run");
-            assert!(!status.success(), "pending child {pid} must be reaped");
         }
     }
 }
