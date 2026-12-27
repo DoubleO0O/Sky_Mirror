@@ -82,8 +82,8 @@ mod linux_nested {
                     smallvec::SmallVec,
                 },
                 protocol::{
-                    wl_buffer::WlBuffer, wl_callback::WlCallback, wl_seat::WlSeat,
-                    wl_surface::WlSurface,
+                    wl_buffer::WlBuffer, wl_callback::WlCallback, wl_data_source::WlDataSource,
+                    wl_seat::WlSeat, wl_surface::WlSurface,
                 },
             },
         },
@@ -483,6 +483,9 @@ mod linux_nested {
         divider_drag_button: Option<u32>,
         // 仅记录交给此 Seat、尚待配平的按键。焦点及抓取仍以 Smithay 为准。
         seat_buttons: SmallVec<[u32; 4]>,
+        pointer_drag: Option<drag_lifetime::Drag>,
+        // 仅在当前 StartDrag 委托期间有效。外层 None 表示未回调，Some(None) 是合法无源拖放。
+        started_source: Option<Option<ObjectId>>,
         pending_spawn: Option<PendingSpawn>,
 
         windows: HashMap<WindowId, ManagedWindow>,
@@ -579,6 +582,8 @@ mod linux_nested {
                 dragging_divider: false,
                 divider_drag_button: None,
                 seat_buttons: SmallVec::new(),
+                pointer_drag: None,
+                started_source: None,
                 pending_spawn: None,
                 config,
                 anim: CardAnimationEngine::new(),
@@ -802,6 +807,12 @@ mod linux_nested {
             let location = self.pointer_location;
             if let Some(pointer) = self.seat.get_pointer() {
                 let serial = SERIAL_COUNTER.next_serial();
+                if self.pointer_drag.is_some() {
+                    let target = under.as_ref().map(|(s, _)| (s.id(), self.click_owner(s)));
+                    if let Some(drag) = self.pointer_drag.as_mut() {
+                        drag.target = target;
+                    }
+                }
                 pointer.motion(
                     self,
                     under,
@@ -1881,7 +1892,8 @@ mod linux_nested {
             }
 
             // 退出 with_states 再访问 Seat。解映时旧角色仍存活，重挂时可能没有新运动。
-            if managed.explicitly_unmapped != was_unmapped {
+            let now_unmapped = managed.explicitly_unmapped;
+            if now_unmapped != was_unmapped {
                 let menu = self.popup_owner();
                 self.reconcile_popups();
                 if menu != self.popup_owner() {
@@ -1892,6 +1904,20 @@ mod linux_nested {
                     && let Some(p) = self.seat.get_pointer()
                     && self.click_start().is_none()
                 {
+                    if p.with_grab(|_, g| g.is::<DnDGrab<Self>>()) == Some(true) {
+                        // 静止时无关窗口的解映和重挂不推进协商。实际目标解映必须撤掉旧 offer。
+                        if now_unmapped
+                            && self
+                                .pointer_drag
+                                .as_ref()
+                                .and_then(|d| d.target.as_ref())
+                                .is_some_and(|(_, owner)| *owner == Some(win_id))
+                        {
+                            self.send_pointer_motion(None, 0);
+                        }
+                        self.needs_redraw = true;
+                        return;
+                    }
                     let under = self.surface_under(self.pointer_location);
                     if p.is_grabbed() || p.current_focus().as_ref() != under.as_ref().map(|v| &v.0)
                     {
@@ -2064,7 +2090,27 @@ mod linux_nested {
         type SelectionUserData = ();
     }
 
-    impl ClientDndGrabHandler for NestedCompositor {}
+    impl ClientDndGrabHandler for NestedCompositor {
+        fn started(
+            &mut self,
+            source: Option<WlDataSource>,
+            _icon: Option<WlSurface>,
+            _seat: Seat<Self>,
+        ) {
+            // Nested 仅注册指针和键盘。Smithay 0.7 校验角色后、set_grab 加锁前才到这里。
+            // 替换时先撤掉已接受的旧 offer，否则 set_grab 会把旧拖放当作末放投递。
+            self.started_source = Some(source.as_ref().map(Resource::id));
+            if self.pointer_drag.is_some() {
+                self.send_pointer_motion(None, 0);
+            }
+        }
+
+        // 此回调仍持有 pointer 锁和 SeatData 可变借用，严禁重入 PointerHandle 或操作选择区。
+        // 替换时旧回调在新请求返回前执行，只清当前登记，不能清 started_source。
+        fn dropped(&mut self, _target: Option<WlSurface>, _valid: bool, _seat: Seat<Self>) {
+            self.pointer_drag = None;
+        }
+    }
     impl ServerDndGrabHandler for NestedCompositor {}
 
     impl DataDeviceHandler for NestedCompositor {
@@ -2075,12 +2121,192 @@ mod linux_nested {
 
     impl OutputHandler for NestedCompositor {}
 
-    smithay::delegate_compositor!(NestedCompositor);
+    // Smithay 在自己的 destroyed 中先置死 tracker，常规 destroyed 回调已经太迟。
+    // 仅拦截拖放请求和两类资源的销毁，其他接口保留 0.7 的原始委托。
+    mod drag_lifetime {
+        use super::*;
+        use smithay::{
+            reexports::wayland_server::{
+                DataInit, Dispatch, delegate_dispatch, delegate_global_dispatch,
+                protocol::{
+                    wl_compositor::WlCompositor,
+                    wl_data_device::{self, WlDataDevice},
+                    wl_data_device_manager::WlDataDeviceManager,
+                    wl_region::WlRegion,
+                    wl_subcompositor::WlSubcompositor,
+                    wl_subsurface::WlSubsurface,
+                },
+            },
+            utils::IsAlive,
+            wayland::{
+                compositor::{RegionUserData, SubsurfaceUserData, SurfaceUserData},
+                selection::data_device::{DataDeviceUserData, DataSourceUserData},
+            },
+        };
+
+        pub(super) struct Drag {
+            serial: Serial,
+            origin: ObjectId,
+            source: Option<ObjectId>,
+            // 只有真正送出 motion 才有目标。表面销毁看完整身份，顶层解映还需覆盖子弹窗。
+            pub(super) target: Option<(ObjectId, Option<WindowId>)>,
+        }
+
+        delegate_global_dispatch!(NestedCompositor: [WlCompositor: ()] => CompositorState);
+        delegate_global_dispatch!(NestedCompositor: [WlSubcompositor: ()] => CompositorState);
+        delegate_dispatch!(NestedCompositor: [WlCompositor: ()] => CompositorState);
+        delegate_dispatch!(NestedCompositor: [WlSubcompositor: ()] => CompositorState);
+        delegate_dispatch!(NestedCompositor: [WlSubsurface: SubsurfaceUserData] => CompositorState);
+        delegate_dispatch!(NestedCompositor: [WlCallback: ()] => CompositorState);
+        delegate_dispatch!(NestedCompositor: [WlRegion: RegionUserData] => CompositorState);
+        delegate_global_dispatch!(NestedCompositor: [WlDataDeviceManager: ()] => DataDeviceState);
+        delegate_dispatch!(NestedCompositor: [WlDataDeviceManager: ()] => DataDeviceState);
+
+        impl Dispatch<WlDataDevice, DataDeviceUserData> for NestedCompositor {
+            fn request(
+                state: &mut Self,
+                client: &Client,
+                resource: &WlDataDevice,
+                request: wl_data_device::Request,
+                data: &DataDeviceUserData,
+                handle: &DisplayHandle,
+                init: &mut DataInit<'_, Self>,
+            ) {
+                // started 未提供请求 origin。保留完整对象身份，待实际安装成功后才登记。
+                let candidate = match &request {
+                    wl_data_device::Request::StartDrag {
+                        origin,
+                        source,
+                        serial,
+                        ..
+                    } => Some(Drag {
+                        serial: (*serial).into(),
+                        origin: origin.id(),
+                        source: source.as_ref().map(Resource::id),
+                        target: None,
+                    }),
+                    _ => None,
+                };
+                state.started_source = None;
+                <DataDeviceState as Dispatch<WlDataDevice, DataDeviceUserData, Self>>::request(
+                    state, client, resource, request, data, handle, init,
+                );
+                // 同一 serial 的旧抓取可能仍在。被拒请求没有 started，不能覆盖旧来源或目标。
+                let started = state.started_source.take();
+                if let Some(drag) = candidate
+                    && started.as_ref() == Some(&drag.source)
+                    && let Some(p) = state.seat.get_pointer()
+                    && p.with_grab(|s, g| s == drag.serial && g.is::<DnDGrab<Self>>()) == Some(true)
+                {
+                    state.pointer_drag = Some(drag);
+                }
+            }
+
+            fn destroyed(
+                state: &mut Self,
+                client: WlClientId,
+                resource: &WlDataDevice,
+                data: &DataDeviceUserData,
+            ) {
+                <DataDeviceState as Dispatch<WlDataDevice, DataDeviceUserData, Self>>::destroyed(
+                    state, client, resource, data,
+                );
+            }
+        }
+
+        impl NestedCompositor {
+            fn before_drag_destroy(&mut self, id: ObjectId) {
+                let Some(drag) = self.pointer_drag.as_ref() else {
+                    return;
+                };
+                let Some(p) = self.seat.get_pointer() else {
+                    return;
+                };
+                let serial = drag.serial;
+                let Some(start) = p
+                    .with_grab(|s, g| {
+                        (s == serial && g.is::<DnDGrab<Self>>())
+                            .then(|| g.start_data().focus.clone())
+                    })
+                    .flatten()
+                else {
+                    return;
+                };
+                let root = self.surface_to_window.get(&id).copied();
+                let in_destroyed_tree = |s: &WlSurface| {
+                    s.id() == id || root.is_some_and(|owner| self.click_owner(s) == Some(owner))
+                };
+                let cancel = id == drag.origin
+                    || drag.source.as_ref() == Some(&id)
+                    || start.as_ref().is_some_and(|(s, _)| in_destroyed_tree(s));
+                if !cancel
+                    && !drag.target.as_ref().is_some_and(|(target, owner)| {
+                        *target == id || (root.is_some() && root == *owner)
+                    })
+                {
+                    return;
+                }
+                // 起点的 Smithay tracker 必须仍有效，不能在置死后调用 motion 冒充取消。
+                if start.as_ref().is_some_and(|(surface, _)| !surface.alive()) {
+                    eprintln!("[Sky Mirror] 拖放起点已失效，无法提前撤销");
+                    return;
+                }
+                self.send_pointer_motion(None, 0);
+                // 单独销毁目的面只撤旧 offer。源和按键仍有效，可继续拖到新目的面。
+                if !cancel {
+                    return;
+                }
+                if p.with_grab(|s, g| s == serial && g.is::<DnDGrab<Self>>()) == Some(true) {
+                    self.cancel_pointer_buttons(&p);
+                    if self.host_focused {
+                        let under = self.surface_under(self.pointer_location).filter(|(s, _)| {
+                            s.id() != id
+                                && !root.is_some_and(|owner| self.click_owner(s) == Some(owner))
+                        });
+                        self.send_pointer_motion(under, 0);
+                    }
+                }
+            }
+        }
+
+        macro_rules! dispatch_before_destroy {
+            ($resource:ty, $data:ty, $state:ty) => {
+                impl Dispatch<$resource, $data> for NestedCompositor {
+                    fn request(
+                        state: &mut Self,
+                        client: &Client,
+                        resource: &$resource,
+                        request: <$resource as Resource>::Request,
+                        data: &$data,
+                        handle: &DisplayHandle,
+                        init: &mut DataInit<'_, Self>,
+                    ) {
+                        <$state as Dispatch<$resource, $data, Self>>::request(
+                            state, client, resource, request, data, handle, init,
+                        );
+                    }
+                    fn destroyed(
+                        state: &mut Self,
+                        client: WlClientId,
+                        resource: &$resource,
+                        data: &$data,
+                    ) {
+                        state.before_drag_destroy(resource.id());
+                        <$state as Dispatch<$resource, $data, Self>>::destroyed(
+                            state, client, resource, data,
+                        );
+                    }
+                }
+            };
+        }
+        dispatch_before_destroy!(WlSurface, SurfaceUserData, CompositorState);
+        dispatch_before_destroy!(WlDataSource, DataSourceUserData, DataDeviceState);
+    }
+
     smithay::delegate_shm!(NestedCompositor);
     smithay::delegate_xdg_shell!(NestedCompositor);
     smithay::delegate_xdg_decoration!(NestedCompositor);
     smithay::delegate_seat!(NestedCompositor);
-    smithay::delegate_data_device!(NestedCompositor);
     smithay::delegate_output!(NestedCompositor);
 
     /// 直接使用非阻塞监听器接入客户端。单个客户端注册失败只拒绝该连接；
@@ -2376,6 +2602,8 @@ mod linux_nested {
             enter_serial: Option<u32>,
             pressed: Vec<u32>,
             key_edges: Vec<(u32, wl_keyboard::KeyState)>,
+            accept_copy: bool,
+            drag_events: Vec<&'static str>,
             pointer_presses: usize,
             observe_frames: bool,
             pointer_events: Vec<wl_pointer::Event>,
@@ -2443,6 +2671,9 @@ mod linux_nested {
                             state.seat = Some(registry.bind(name, version.min(5), qh, ()))
                         }
                         "wl_seat" => state.seat = Some(registry.bind(name, 1, qh, ())),
+                        "wl_data_device_manager" if state.observe_frames => {
+                            state.manager = Some(registry.bind(name, version.min(3), qh, ()))
+                        }
                         "wl_data_device_manager" => {
                             state.manager = Some(registry.bind(name, 1, qh, ()))
                         }
@@ -2582,6 +2813,24 @@ mod linux_nested {
                 _: &Connection,
                 _: &QueueHandle<Self>,
             ) {
+                if state.accept_copy {
+                    use wl_data_device::Event;
+                    use wl_data_device_manager::DndAction;
+                    match &event {
+                        Event::Enter {
+                            serial,
+                            id: Some(offer),
+                            ..
+                        } => {
+                            state.drag_events.push("enter");
+                            offer.accept(*serial, Some(MIME.into()));
+                            offer.set_actions(DndAction::Copy, DndAction::Copy);
+                        }
+                        Event::Drop => state.drag_events.push("drop"),
+                        Event::Leave => state.drag_events.push("leave"),
+                        _ => {}
+                    }
+                }
                 if let wl_data_device::Event::Selection { id } = event {
                     state.selection = id;
                 }
@@ -2590,13 +2839,24 @@ mod linux_nested {
 
         impl Dispatch<wl_data_source::WlDataSource, ()> for ClientEvents {
             fn event(
-                _: &mut Self,
+                state: &mut Self,
                 _: &wl_data_source::WlDataSource,
                 event: wl_data_source::Event,
                 _: &(),
                 _: &Connection,
                 _: &QueueHandle<Self>,
             ) {
+                use wl_data_source::Event;
+                match &event {
+                    Event::Action {
+                        dnd_action: wayland_client::WEnum::Value(action),
+                    } if *action == wl_data_device_manager::DndAction::Copy => {
+                        state.drag_events.push("copy")
+                    }
+                    Event::DndDropPerformed => state.drag_events.push("performed"),
+                    Event::Cancelled => state.drag_events.push("cancelled"),
+                    _ => {}
+                }
                 if let wl_data_source::Event::Send { mime_type, fd } = event {
                     assert_eq!(mime_type, MIME);
                     std::fs::File::from(fd).write_all(TEXT).unwrap();
@@ -3905,11 +4165,19 @@ mod linux_nested {
             [TestClient; 2],
             PointerWindow,
         ) {
+            let (d, s, clients, [first, _]) = split_pointer_windows();
+            (d, s, clients, first)
+        }
+        fn split_pointer_windows() -> (
+            Display<NestedCompositor>,
+            NestedCompositor,
+            [TestClient; 2],
+            [PointerWindow; 2],
+        ) {
             let (mut d, mut s) = server();
             s.config.animation.enabled = false;
             alt(&mut s, XKB_KEY_G);
-            let mut first = None;
-            let mut clients = std::array::from_fn(|_| {
+            let [(a, first), (b, second)] = std::array::from_fn(|_| {
                 let mut c = TestClient::connect_with_frames(&mut d, &mut s, true);
                 let seat = c.events.seat.as_ref().unwrap();
                 seat.get_pointer(&c.queue.handle(), ());
@@ -3917,10 +4185,10 @@ mod linux_nested {
                 let (surface, shell, top) = c.frame_window(&mut d, &mut s);
                 surface.attach(Some(&c.test_pixel()), 0, 0);
                 surface.commit();
-                first.get_or_insert((surface, shell, top));
                 c.sync_frames(&mut d, &mut s);
-                c
+                (c, (surface, shell, top))
             });
+            let mut clients = [a, b];
             alt(&mut s, XKB_KEY_S);
             alt(&mut s, XKB_KEY_1);
             s.handle_pointer_motion((100., 120.).into(), 1);
@@ -3928,7 +4196,264 @@ mod linux_nested {
                 c.sync_frames(&mut d, &mut s);
                 c.events.pointer_events.clear();
             }
-            (d, s, clients, first.unwrap())
+            (d, s, clients, [first, second])
+        }
+        // 受控协议回归。用独立 socketpair 真实投递请求，宿主只合成输入。
+        // B 的 Copy 已经被接受后，任何中断都不得因 unset 把它当作用户末放。
+        mod pointer_drag {
+            use super::*;
+            use wl_data_device_manager::DndAction;
+
+            struct Trial {
+                d: Display<NestedCompositor>,
+                s: NestedCompositor,
+                a: TestClient,
+                b: TestClient,
+                origin: PointerWindow,
+                dest: PointerWindow,
+                device: wl_data_device::WlDataDevice,
+                source: wl_data_source::WlDataSource,
+                serial: u32,
+            }
+
+            fn copy_source(c: &TestClient) -> wl_data_source::WlDataSource {
+                let source = c
+                    .events
+                    .manager
+                    .as_ref()
+                    .unwrap()
+                    .create_data_source(&c.queue.handle(), ());
+                source.offer(MIME.into());
+                source.set_actions(DndAction::Copy);
+                source
+            }
+
+            impl Trial {
+                fn start() -> Self {
+                    let (mut d, mut s, [mut a, mut b], [origin, dest]) = split_pointer_windows();
+                    b.events.accept_copy = true;
+                    b.bind_data_device();
+                    b.sync_frames(&mut d, &mut s);
+                    let device = a.bind_data_device();
+                    let source = copy_source(&a);
+                    s.handle_pointer_button(BTN_LEFT, ButtonState::Pressed, 2);
+                    a.sync_frames(&mut d, &mut s);
+                    let [
+                        wl_pointer::Event::Button { serial, .. },
+                        wl_pointer::Event::Frame,
+                    ] = a.events.pointer_events[..]
+                    else {
+                        panic!("missing drag press")
+                    };
+                    device.start_drag(Some(&source), &origin.0, None, serial);
+                    a.sync_frames(&mut d, &mut s);
+                    assert!(s.pointer_drag.is_some());
+                    Self {
+                        d,
+                        s,
+                        a,
+                        b,
+                        origin,
+                        dest,
+                        device,
+                        source,
+                        serial,
+                    }
+                }
+
+                fn sync(&mut self) {
+                    // 先处理 A 的请求，再让 B 收 Enter 并发回接受动作，最后读 A 的协商结果。
+                    for client in [&mut self.a, &mut self.b] {
+                        client.sync_frames(&mut self.d, &mut self.s);
+                    }
+                    self.b.sync_frames(&mut self.d, &mut self.s);
+                    self.a.sync_frames(&mut self.d, &mut self.s);
+                }
+
+                fn accepted() -> Self {
+                    let mut t = Self::start();
+                    t.s.handle_pointer_motion((600., 120.).into(), 3);
+                    t.sync();
+                    assert_eq!(t.b.events.drag_events, ["enter"]);
+                    assert_eq!(t.a.events.drag_events, ["copy"]);
+                    t
+                }
+
+                fn release(&mut self) {
+                    self.s
+                        .handle_pointer_button(BTN_LEFT, ButtonState::Released, 5);
+                    self.sync();
+                    assert!(self.s.pointer_drag.is_none() && self.s.seat_buttons.is_empty());
+                    assert!(!self.s.seat.get_pointer().unwrap().is_grabbed());
+                }
+            }
+
+            #[test]
+            fn rejected_same_serial_keeps_original_offer_and_source() {
+                let mut t = Trial::accepted();
+                // 独立连接持有已有顶层角色的 icon。协议错误仅应断开该连接。
+                let mut other = TestClient::connect_with_frames(&mut t.d, &mut t.s, true);
+                let device = other.bind_data_device();
+                let (icon, xdg) = other.xdg_surface();
+                let _role = xdg.get_toplevel(&other.queue.handle(), ());
+                let source = copy_source(&other);
+                other.sync_frames(&mut t.d, &mut t.s);
+                let target = t.s.pointer_drag.as_ref().unwrap().target.clone();
+                assert!(target.is_some());
+                device.start_drag(Some(&source), &icon, Some(&icon), t.serial);
+                other.conn.flush().unwrap();
+                t.d.dispatch_clients(&mut t.s).unwrap();
+                let _ = other.conn.prepare_read().unwrap().read();
+                let err = other.conn.protocol_error().expect("role error");
+                assert_eq!(err.code, wl_data_device::Error::Role as u32);
+                assert_eq!(err.object_interface, "wl_data_device");
+                t.sync();
+                assert_eq!(
+                    t.s.pointer_drag.as_ref().expect("original drag").target,
+                    target
+                );
+                assert_eq!(t.a.events.drag_events, ["copy"]);
+                t.dest.0.attach(None, 0, 0);
+                t.dest.0.commit();
+                t.sync();
+                assert!(t.s.pointer_drag.as_ref().unwrap().target.is_none());
+                t.source.destroy();
+                t.sync();
+                assert!(t.s.pointer_drag.is_none());
+                t.release();
+                assert!(!t.b.events.drag_events.contains(&"drop"));
+            }
+
+            #[test]
+            fn accepted_replacement_does_not_complete_the_old_copy() {
+                let mut t = Trial::accepted();
+                let new = copy_source(&t.a);
+                let origin =
+                    t.a.events
+                        .compositor
+                        .as_ref()
+                        .unwrap()
+                        .create_surface(&t.a.queue.handle(), ());
+                t.device.start_drag(Some(&new), &origin, None, t.serial);
+                t.sync();
+                assert_eq!(t.a.events.drag_events, ["copy", "cancelled"]);
+                assert_eq!(t.b.events.drag_events, ["enter", "leave"]);
+                t.source.destroy();
+                t.sync();
+                assert!(t.s.pointer_drag.is_some());
+                t.s.handle_pointer_motion((600., 120.).into(), 4);
+                t.sync();
+                origin.destroy();
+                t.sync();
+                assert!(t.s.pointer_drag.is_none());
+                t.release();
+                assert_eq!(
+                    t.a.events.drag_events,
+                    ["copy", "cancelled", "copy", "cancelled"]
+                );
+                assert_eq!(t.b.events.drag_events, ["enter", "leave", "enter", "leave"]);
+            }
+
+            #[test]
+            fn destroying_target_with_a_live_role_revokes_only_the_offer() {
+                let mut t = Trial::accepted();
+                t.dest.0.destroy();
+                t.sync();
+                assert!(t.s.pointer_drag.as_ref().unwrap().target.is_none());
+                t.release();
+                assert_eq!(t.a.events.drag_events, ["copy", "cancelled"]);
+                assert_eq!(t.b.events.drag_events, ["enter", "leave"]);
+            }
+
+            #[test]
+            fn destroyed_origin_never_refocuses_its_popup() {
+                let mut t = Trial::start();
+                let qh = t.a.queue.handle();
+                let pos =
+                    t.a.events
+                        .shell
+                        .as_ref()
+                        .unwrap()
+                        .create_positioner(&qh, ());
+                pos.set_size(1, 1);
+                pos.set_anchor_rect(12, 13, 1, 1);
+                pos.set_anchor(xdg_positioner::Anchor::TopLeft);
+                pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+                let (popup, shell) = t.a.xdg_surface();
+                let _role = shell.get_popup(Some(&t.origin.1), &pos, &qh, ());
+                popup.commit();
+                t.sync();
+                popup.attach(Some(&t.a.test_pixel()), 0, 0);
+                popup.commit();
+                t.sync();
+                let at = (20.5, 21.5).into();
+                assert!(t.s.popup_under(at).is_some());
+                t.s.handle_pointer_motion(at, 3);
+                t.origin.0.destroy();
+                t.sync();
+                assert!(t.s.seat.get_pointer().unwrap().current_focus().is_none());
+                t.release();
+                assert_eq!(t.a.events.drag_events, ["cancelled"]);
+            }
+
+            #[test]
+            fn unmap_before_first_motion_has_no_offer() {
+                let mut t = Trial::start();
+                t.dest.0.attach(None, 0, 0);
+                t.dest.0.commit();
+                t.sync();
+                assert!(t.s.pointer_drag.as_ref().unwrap().target.is_none());
+                t.release();
+                assert!(t.b.events.drag_events.is_empty());
+                assert_eq!(t.a.events.drag_events, ["cancelled"]);
+            }
+
+            #[test]
+            fn cancelled_before_frame_when_origin_or_data_source_dies() {
+                for source_first in [false, true] {
+                    let mut t = Trial::accepted();
+                    if source_first {
+                        t.source.destroy();
+                    } else {
+                        t.origin.0.destroy();
+                    }
+                    t.sync();
+                    assert!(t.s.pointer_drag.is_none() && t.s.seat_buttons.is_empty());
+                    t.s.seat.get_pointer().unwrap().frame(&mut t.s);
+                    t.release();
+                    assert_eq!(t.b.events.drag_events, ["enter", "leave"]);
+                    if !source_first {
+                        assert_eq!(t.a.events.drag_events, ["copy", "cancelled"]);
+                    }
+                }
+            }
+
+            #[test]
+            fn disconnect_cancels_before_physical_release() {
+                let Trial {
+                    mut s,
+                    mut d,
+                    mut b,
+                    ..
+                } = Trial::accepted();
+                b.sync_frames(&mut d, &mut s);
+                assert!(s.pointer_drag.is_none() && s.seat_buttons.is_empty());
+                s.handle_pointer_button(BTN_LEFT, ButtonState::Released, 5);
+                b.sync_frames(&mut d, &mut s);
+                assert_eq!(b.events.drag_events, ["enter", "leave"]);
+            }
+
+            #[test]
+            fn valid_copy_waits_for_last_release() {
+                let mut t = Trial::accepted();
+                t.s.handle_pointer_button(273, ButtonState::Pressed, 3);
+                t.s.handle_pointer_button(273, ButtonState::Released, 4);
+                t.sync();
+                assert_eq!(t.b.events.drag_events, ["enter"]);
+                t.release();
+                assert_eq!(t.a.events.drag_events, ["copy", "performed"]);
+                assert_eq!(t.b.events.drag_events, ["enter", "drop", "leave"]);
+            }
         }
 
         #[test]
