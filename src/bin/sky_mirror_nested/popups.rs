@@ -301,14 +301,27 @@ impl NestedCompositor {
 
     /// Smithay 的树迭代器已累计嵌套偏移，并按子菜单在前的顺序返回。
     /// 绘制与命中共享同一原点，减去客户端阴影造成的 window_geometry 偏移。
-    fn popup_surfaces(&self) -> Vec<(WlSurface, Origin)> {
+    fn popup_surfaces(
+        &self,
+        placements: Option<&[(u8, WindowId, Rect)]>,
+    ) -> Vec<(WlSurface, Origin)> {
         if self.xdg_shell_state.popup_surfaces().is_empty() {
             return Vec::new();
         }
         let mut visible = Vec::new();
-        let mut placements = self.current_placements();
-        placements.sort_by_key(|(_, id, _)| Some(*id) != self.core.compositor.focus.window);
-        for (_, id, rect) in placements {
+        // 单查弹窗和绘制时，仅在存在角色后才计算布局。焦点根优先，组内保序。
+        let current;
+        let placements = match placements {
+            Some(placements) => placements,
+            None => {
+                current = self.current_placements();
+                &current
+            }
+        };
+        let focus = self.core.compositor.focus.window;
+        let front = placements.iter().filter(|p| Some(p.1) == focus);
+        let rest = placements.iter().filter(|p| Some(p.1) != focus);
+        for &(_, id, rect) in front.chain(rest) {
             let Some(managed) = self.windows.get(&id) else {
                 continue;
             };
@@ -324,11 +337,16 @@ impl NestedCompositor {
         visible
     }
 
-    pub(super) fn popup_under(
+    pub(super) fn popup_under(&self, pos: Point<f64, Logical>) -> Option<PointerTarget> {
+        self.popup_under_in(pos, None)
+    }
+
+    pub(super) fn popup_under_in(
         &self,
         pos: Point<f64, Logical>,
-    ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        self.popup_surfaces()
+        placements: Option<&[(u8, WindowId, Rect)]>,
+    ) -> Option<PointerTarget> {
+        self.popup_surfaces(placements)
             .into_iter()
             .find_map(|(surface, origin)| {
                 under_from_surface_tree(&surface, pos, origin, WindowSurfaceType::ALL)
@@ -352,7 +370,7 @@ impl NestedCompositor {
                 .into(),
         );
         let mut opaque = Vec::new();
-        for (surface, origin) in self.popup_surfaces() {
+        for (surface, origin) in self.popup_surfaces(None) {
             let tree: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
                 render_elements_from_surface_tree(
                     renderer,
