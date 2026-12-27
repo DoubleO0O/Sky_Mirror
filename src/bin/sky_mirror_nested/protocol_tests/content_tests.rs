@@ -275,3 +275,32 @@ fn superseding_a_parent_retires_only_unreachable_descendant_images() {
         );
     }
 }
+
+#[test]
+fn empty_role_does_not_change_root_input() {
+    let mut t = Tree::new();
+    let q = t.c.queue.handle();
+    let at = (50., 35.).into();
+    assert!(t.s.surface_under(at).is_some());
+    let empty =
+        t.c.events
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_region(&q, TestPixel);
+    t.root.set_input_region(Some(&empty));
+    empty.destroy();
+    t.root.commit();
+    t.sync();
+    assert!(t.s.surface_under(at).is_none());
+    t.role.destroy();
+    t.sync();
+    assert!(t.s.surface_under(at).is_none());
+    let _new_role = t.sub.get_subsurface(&t.x, &t.root, &q, TestPixel);
+    t.sync();
+    assert!(t.s.surface_under(at).is_none());
+    t.root.set_input_region(None);
+    t.root.commit();
+    t.sync();
+    assert!(t.s.surface_under(at).is_some());
+}

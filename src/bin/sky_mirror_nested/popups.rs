@@ -41,6 +41,17 @@ impl NestedCompositor {
         self.popups.active.as_ref()?.1.current_grab()
     }
 
+    /// 拖放撤销必须保留解映前的归属，即使该面当前已不能接收指针。
+    pub(super) fn drag_owner(&self, s: &WlSurface) -> Option<WindowId> {
+        let root = content::root_of(s);
+        if let Some(id) = self.surface_to_window.get(&root.id()) {
+            return Some(*id);
+        }
+        let popup = self.popups.manager.find_popup(&root)?;
+        let parent = find_popup_root_surface(&popup).ok()?;
+        self.surface_to_window.get(&parent.id()).copied()
+    }
+
     /// 隐式抓取跟随表面身份。弹窗移位或被覆盖后，按下时的坐标已不能证明归属。
     pub(super) fn click_owner(&self, surface: &WlSurface) -> Option<WindowId> {
         use smithay::backend::renderer::utils::with_renderer_surface_state;
@@ -50,26 +61,18 @@ impl NestedCompositor {
         if self.content_root(surface).is_some() {
             return self.child_owner(surface);
         }
-        let id = self
-            .surface_to_window
-            .get(&surface.id())
-            .copied()
-            .or_else(|| {
-                let mut root = surface.clone();
-                loop {
-                    // 子面和弹窗都可能在保留角色时解映。顶层不使用 renderer 的缓冲状态。
-                    if !with_renderer_surface_state(&root, |state| state.view().is_some())? {
-                        return None;
-                    }
-                    let Some(parent) = get_parent(&root) else {
-                        break;
-                    };
-                    root = parent;
-                }
-                let popup = self.popups.manager.find_popup(&root)?;
-                let parent = find_popup_root_surface(&popup).ok()?;
-                self.surface_to_window.get(&parent.id()).copied()
-            })?;
+        // 弹窗树仍以 Smithay 的缓冲视图和父链为准。
+        let mut root = surface.clone();
+        loop {
+            if !with_renderer_surface_state(&root, |state| state.view().is_some())? {
+                return None;
+            }
+            let Some(parent) = get_parent(&root) else {
+                break;
+            };
+            root = parent;
+        }
+        let id = self.drag_owner(&root)?;
         self.pointer_window(id).map(|_| id)
     }
 

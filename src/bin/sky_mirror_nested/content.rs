@@ -76,6 +76,11 @@ impl Root {
             self.accepted = props;
         }
     }
+    pub(super) fn custom_input(&self) -> bool {
+        let custom =
+            |p: &Properties| p.input.is_some() || p.scale > 1 || p.transform != Transform::Normal;
+        custom(&self.accepted) || self.next.as_ref().is_some_and(custom)
+    }
     pub(super) fn uploaded(&mut self, solid: bool) {
         self.solid = solid;
         self.accepted = self.next.take().unwrap_or_default();
@@ -109,7 +114,7 @@ struct Node {
     current: Properties,
     image: Option<Lease>,
     texture: Option<GlesTexture>,
-    dirty: bool,
+    uploading: Option<Properties>,
     solid: bool,
     ready: Vec<WlCallback>,
 }
@@ -300,17 +305,22 @@ impl NestedCompositor {
             let mut n = local.borrow_mut();
             while n.cached.front().is_some_and(|u| u.serial <= through) {
                 let mut u = n.cached.pop_front().unwrap();
-                n.current = u.props;
                 n.ready.append(&mut u.frames);
-                if let Some(b) = u.attach {
-                    if b.is_none() {
+                // 上传前保留上一张完整图和配套属性，绝不组合旧尺寸和新输入区。
+                match u.attach {
+                    Some(Some(b)) => {
+                        n.image = Some(b);
+                        n.uploading = Some(u.props);
+                    }
+                    Some(None) => {
+                        n.image = None;
+                        n.texture = None;
+                        n.uploading = None;
+                        n.current = u.props;
                         invalid.push(s.clone());
                     }
-                    n.image = b;
-                    if n.image.is_none() {
-                        n.texture = None;
-                    }
-                    n.dirty = true;
+                    None if n.uploading.is_some() => n.uploading = Some(u.props),
+                    None => n.current = u.props,
                 }
                 applied = Some(u.serial);
             }
@@ -339,7 +349,7 @@ impl NestedCompositor {
         changed
     }
 
-    pub(super) fn detached_content(&mut self, s: &WlSurface) {
+    pub(super) fn detached_content(&mut self, s: &WlSurface, dying: bool) {
         let local = node(s);
         let mut n = local.borrow_mut();
         // 同父重建不能沿用旧图或抓取。已请求的回调归仍存活的 wl_surface。
@@ -355,7 +365,15 @@ impl NestedCompositor {
         };
         drop(n);
         self.needs_redraw = true;
-        self.content_changed(std::slice::from_ref(s));
+        self.before_drag_destroy(s.id());
+        self.revoke_content_press(&s.id());
+        self.revoke_stale_click(None);
+        // 同批依次销毁叶和父时，不应短暂 enter 另一个也将销毁的对象。
+        if dying {
+            self.retarget_after_dispatch = true;
+        } else {
+            self.content_changed(&[]);
+        }
     }
 }
 
@@ -395,7 +413,7 @@ impl Mapping {
     fn new(w: &ManagedWindow, origin: Pt) -> Option<Self> {
         let props = &w.content.accepted;
         let scale = f64::from(props.scale);
-        if scale <= 0. || w.last_buffer_error.is_some() {
+        if scale <= 0. {
             return None;
         }
         let size = w.texture.as_ref()?.size();
@@ -434,61 +452,69 @@ fn visit(s: &WlSurface, offset: Pt, visit_layer: &mut impl FnMut(&WlSurface, Pt)
     children.reverse();
     children.sort_by_key(|c| node(c).borrow().position.depth);
     let mid = children.partition_point(|c| node(c).borrow().position.depth <= 0);
-    let mut visit_child = |c: &WlSurface| {
-        let local = node(c);
-        let n = local.borrow();
-        if n.texture.is_none() || !c.is_alive() {
-            return false;
+    for i in 0..=children.len() {
+        if i == mid && visit_layer(s, offset) {
+            return true;
         }
-        let p = offset + n.position.offset.to_f64();
-        drop(n);
-        visit(c, p, visit_layer)
-    };
-    if children[..mid].iter().any(&mut visit_child) {
-        return true;
-    }
-    if visit_layer(s, offset) {
-        return true;
-    }
-    children[mid..].iter().any(|c| {
-        let local = node(c);
-        let n = local.borrow();
-        if n.texture.is_none() || !c.is_alive() {
-            return false;
+        if let Some(child) = children.get(i) {
+            let local = node(child);
+            let n = local.borrow();
+            if !n.mapped() || !child.is_alive() {
+                continue;
+            }
+            let p = offset + n.position.offset.to_f64();
+            drop(n);
+            if visit(child, p, visit_layer) {
+                return true;
+            }
         }
-        let p = offset + n.position.offset.to_f64();
-        drop(n);
-        visit(c, p, visit_layer)
-    })
+    }
+    false
 }
 
 /// 子树在同步状态生效后才可导入。只接受实际成功的 SHM 纹理，不用旧图抵新图。
-fn upload(root: &WlSurface, renderer: &mut GlesRenderer) {
+fn upload(root: &WlSurface, renderer: &mut GlesRenderer, changes: &mut InputChanges) {
     for child in get_children(root) {
         let local = node(&child);
         let mut n = local.borrow_mut();
-        if n.dirty {
-            n.texture = None;
-            n.dirty = false;
-        }
-        if n.texture.is_none()
-            && let Some(b) = n.image.as_ref()
-            && b.is_alive()
-        {
-            let solid = buffer_has_alpha(b) == Some(false);
-            match renderer.import_shm_buffer(b, None, &[]) {
-                Ok(texture) => {
-                    n.solid = solid;
-                    n.texture = Some(texture);
-                }
-                Err(e) => eprintln!("[Sky Mirror] 子面 SHM 导入失败 {e}"),
+        if let Some(props) = n.uploading.take() {
+            changes.refresh = true;
+            let texture = n.image.as_ref().filter(|b| b.is_alive()).and_then(|b| {
+                renderer
+                    .import_shm_buffer(b, None, &[])
+                    .map_err(|e| eprintln!("[Sky Mirror] 子面 SHM 导入失败 {e}"))
+                    .ok()
+            });
+            n.texture = texture;
+            if n.texture.is_some() {
+                n.current = props;
+                n.solid = n
+                    .image
+                    .as_ref()
+                    .is_some_and(|b| buffer_has_alpha(b) == Some(false));
+            } else {
+                n.image = None;
+                changes.invalid.push(child.clone());
             }
         }
-        if n.texture.is_some() {
+        if n.mapped() {
             drop(n);
-            upload(&child, renderer);
+            upload(&child, renderer, changes);
         }
     }
+}
+
+impl Node {
+    fn mapped(&self) -> bool {
+        self.texture.is_some()
+    }
+}
+
+/// 只在提交完成的边界通知 Seat。画图期间不调用输入、拖放或按钮接口。
+#[derive(Default)]
+pub(super) struct InputChanges {
+    pub(super) refresh: bool,
+    pub(super) invalid: Vec<WlSurface>,
 }
 
 /// GLES 纹理方向是子缓冲到逻辑域，再从根逻辑域到原根缓冲。反射不能只加角度。
@@ -612,6 +638,7 @@ pub(super) struct Scene {
     pub(super) cards: Vec<(i32, Card)>,
     layers: HashMap<Id, (Option<Recipient>, Vec<PixelRect>)>,
     pub(super) cover: Vec<PixelRect>,
+    pub(super) changes: InputChanges,
 }
 impl Scene {
     pub(super) fn append(
@@ -625,8 +652,9 @@ impl Scene {
         let root = w.toplevel.wl_surface();
         let dst = elem.geometry(1.0.into());
         let alpha = elem.alpha();
-        let Some(map) =
-            Mapping::new(w, (dst.loc.x as f64, dst.loc.y as f64).into()).filter(|_| track)
+        let Some(map) = track
+            .then(|| Mapping::new(w, (dst.loc.x as f64, dst.loc.y as f64).into()))
+            .flatten()
         else {
             self.cards.push((z, elem));
             return;
@@ -644,8 +672,12 @@ impl Scene {
                 ),
             ),
         );
+        if w.last_buffer_error.is_some() {
+            self.cards.push((z, elem));
+            return;
+        }
         let mut base = Some(elem);
-        upload(root, renderer);
+        upload(root, renderer, &mut self.changes);
         visit(root, Pt::default(), &mut |s, offset| {
             if s == root {
                 self.cards
@@ -677,6 +709,7 @@ impl Scene {
         output: PixelRect,
     ) -> FrameBatch {
         let mut batch = FrameBatch::from(roots);
+        batch.changes = self.changes;
         if self.layers.is_empty() {
             return batch;
         }
@@ -712,12 +745,14 @@ impl Scene {
 pub(super) struct FrameBatch {
     pub(super) roots: FrameRecipients,
     children: Vec<Recipient>,
+    pub(super) changes: InputChanges,
 }
 impl From<FrameRecipients> for FrameBatch {
     fn from(roots: FrameRecipients) -> Self {
         Self {
             roots,
             children: Vec::new(),
+            changes: InputChanges::default(),
         }
     }
 }
@@ -759,7 +794,7 @@ impl NestedCompositor {
     pub(super) fn child_owner(&self, s: &WlSurface) -> Option<WindowId> {
         let mut x = s.clone();
         while let Some(parent) = get_parent(&x) {
-            if !x.is_alive() || node(&x).borrow().image.is_none() {
+            if !x.is_alive() || !node(&x).borrow().mapped() {
                 return None;
             }
             x = parent;
@@ -776,14 +811,19 @@ impl NestedCompositor {
         origin: Pt,
     ) -> Option<PointerTarget> {
         let root = w.toplevel.wl_surface();
-        let plain = || Some((root.clone(), origin));
-        if get_children(root).is_empty() {
-            return plain();
+        // 是否过滤根输入区和根坐标仅由根的生效属性决定，与有无空角色无关。
+        if self.subsurface_roles == 0 && !w.content.custom_input() {
+            return Some((root.clone(), origin));
         }
-        let Some(map) = Mapping::new(w, origin) else {
-            return plain();
-        };
-        let in_root = map.local(pos);
+        let map = Mapping::new(w, origin);
+        let in_root = map.map_or(pos - origin, |m| m.local(pos));
+        if map.is_none()
+            || w.last_buffer_error.is_some()
+            || self.subsurface_roles == 0
+            || get_children(root).is_empty()
+        {
+            return accepts(&w.content.accepted, in_root).then(|| (root.clone(), pos - in_root));
+        }
         let mut hit = None;
         visit(root, Pt::default(), &mut |s, offset| {
             let local = in_root - offset;
@@ -813,12 +853,16 @@ impl NestedCompositor {
     /// ClickGrab 固定按下原点和当时的比例。真实指针始终保存在宿主坐标系。
     pub(super) fn press_map(&self, s: &WlSurface) -> Option<Mapping> {
         let win = self.pointer_window(self.content_root(s)?)?;
-        if get_children(win.toplevel.wl_surface()).is_empty() {
-            return None;
-        }
-        Mapping::new(win, Pt::default())
+        let m = Mapping::new(win, Pt::default())?;
+        (m.scale != 1. || m.transform != Transform::Normal || s != win.toplevel.wl_surface())
+            .then_some(m)
     }
 
+    pub(super) fn flush_content_pointer(&mut self) {
+        if std::mem::take(&mut self.retarget_after_dispatch) {
+            self.content_changed(&[]);
+        }
+    }
     pub(super) fn content_changed(&mut self, invalid: &[WlSurface]) {
         for s in invalid {
             self.before_drag_destroy(s.id());
@@ -833,6 +877,9 @@ impl NestedCompositor {
             if drag.target.is_none() {
                 return;
             }
+        }
+        if self.retarget_after_dispatch {
+            return;
         }
         let under = self.surface_under(self.pointer_location);
         if self.last_under != under {
