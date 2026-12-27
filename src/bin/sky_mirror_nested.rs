@@ -29,6 +29,8 @@ mod host;
 #[cfg(feature = "smithay-linux")]
 #[path = "sky_mirror_nested"]
 mod linux_nested {
+    mod content;
+    use content::FrameBatch;
     mod popups;
     mod runtime_socket;
     mod session_lifecycle;
@@ -56,7 +58,7 @@ mod linux_nested {
             renderer::{
                 Color32F, Frame, ImportMemWl, Renderer,
                 element::{Id, Kind, texture::TextureRenderElement},
-                gles::{GlesRenderer, GlesTexture},
+                gles::{GlesRenderer, GlesTarget, GlesTexture},
                 utils::draw_render_elements,
             },
             winit::{self, WinitEvent},
@@ -322,9 +324,8 @@ mod linux_nested {
     /// 为 client 排队 `wl_buffer.release`，并在受控 smoke 中记录 server 侧调用事实。
     /// 该标记携带 Core 窗口身份，便于多 client harness 逐窗口核对。
     /// 标记只表示 release event 已排队，不代表 client 已经消费事件。
-    fn release_buffer(window_id: WindowId, buffer: WlBuffer) {
-        buffer.release();
-        if smoke_evidence_enabled() {
+    fn release_buffer(window_id: WindowId, buffer: content::Lease) {
+        if buffer.release() && smoke_evidence_enabled() {
             println!("SKY_MIRROR_SMOKE_BUFFER_RELEASE_QUEUED window={window_id}");
         }
     }
@@ -399,7 +400,8 @@ mod linux_nested {
         window_id: WindowId,
         toplevel: ToplevelSurface,
         surface_id: ObjectId,
-        pending_buffer: Option<WlBuffer>,
+        pending_buffer: Option<content::Lease>,
+        content: content::Root,
         // 仅表示此前显式提交了空挂载，不能从纹理或待导入缓冲是否为空推断。
         explicitly_unmapped: bool,
         // A buffer commit arms one handshake for the next unmap cycle.
@@ -468,6 +470,11 @@ mod linux_nested {
         seat_state: SeatState<Self>,
         data_device_state: DataDeviceState,
         popups: popups::Popups,
+        buffers: content::Buffers,
+        content_serial: u64,
+        subsurface_roles: usize,
+        retarget_after_dispatch: bool,
+        refresh_after_submit: bool,
         _output_manager_state: OutputManagerState,
         seat: Seat<Self>,
         output: Output,
@@ -484,6 +491,8 @@ mod linux_nested {
         // 仅记录交给此 Seat、尚待配平的按键。焦点及抓取仍以 Smithay 为准。
         seat_buttons: SmallVec<[u32; 4]>,
         pointer_drag: Option<drag_lifetime::Drag>,
+        last_under: Option<PointerTarget>,
+        click_map: Option<content::Mapping>,
         // 仅在当前 StartDrag 委托期间有效。外层 None 表示未回调，Some(None) 是合法无源拖放。
         started_source: Option<Option<ObjectId>>,
         pending_spawn: Option<PendingSpawn>,
@@ -571,6 +580,11 @@ mod linux_nested {
                 seat_state,
                 data_device_state,
                 popups: popups::Popups::default(),
+                buffers: content::Buffers::default(),
+                content_serial: 0,
+                subsurface_roles: 0,
+                retarget_after_dispatch: false,
+                refresh_after_submit: false,
                 _output_manager_state: output_manager_state,
                 seat,
                 output,
@@ -583,6 +597,8 @@ mod linux_nested {
                 divider_drag_button: None,
                 seat_buttons: SmallVec::new(),
                 pointer_drag: None,
+                last_under: None,
+                click_map: None,
                 started_source: None,
                 pending_spawn: None,
                 config,
@@ -752,7 +768,10 @@ mod linux_nested {
             self.sync_keyboard_focus();
             // 布局会在静止指针下移动或隐藏窗口，下一次点击不会自带 motion。
             self.revoke_stale_click(Some(&placed_sizes));
-            self.retarget_pointer(pressed_on);
+            self.revoke_hidden_content(&placed_sizes);
+            if self.click_map.is_none() || self.click_start().is_none() {
+                self.retarget_pointer(pressed_on);
+            }
             self.needs_redraw = true;
         }
 
@@ -804,11 +823,20 @@ mod linux_nested {
             under: Option<(WlSurface, Point<f64, Logical>)>,
             time: u32,
         ) {
-            let location = self.pointer_location;
+            let mut location = self.pointer_location;
+            if let Some(start) = self.click_start() {
+                if let Some(map) = self.click_map {
+                    location = start.location + map.displacement(location - start.location);
+                }
+            } else {
+                self.last_under = under.clone();
+            }
             if let Some(pointer) = self.seat.get_pointer() {
                 let serial = SERIAL_COUNTER.next_serial();
                 if self.pointer_drag.is_some() {
-                    let target = under.as_ref().map(|(s, _)| (s.id(), self.click_owner(s)));
+                    let target = under
+                        .as_ref()
+                        .map(|(s, _)| (s.clone(), self.click_owner(s)));
                     if let Some(drag) = self.pointer_drag.as_mut() {
                         drag.target = target;
                     }
@@ -938,6 +966,9 @@ mod linux_nested {
         }
 
         fn remove_managed_window(&mut self, win_id: WindowId) {
+            if let Some(w) = self.windows.get(&win_id) {
+                self.before_drag_destroy(w.surface_id.clone());
+            }
             if let Some(managed) = self.windows.remove(&win_id) {
                 self.anim.forget_window_layout(win_id);
                 self.surface_to_window.remove(&managed.surface_id);
@@ -1365,6 +1396,8 @@ mod linux_nested {
                 location: self.pointer_location,
             };
             self.forget_press();
+            self.click_map = None;
+            self.last_under = None;
             pointer.set_grab(
                 self,
                 cancel_grab::Cancel(start, serial, time),
@@ -1462,6 +1495,9 @@ mod linux_nested {
 
             let serial = SERIAL_COUNTER.next_serial();
             if state == ButtonState::Pressed {
+                if click.is_none() {
+                    self.click_map = pointer.current_focus().and_then(|s| self.press_map(&s));
+                }
                 self.remember_press(serial, pointer.current_focus());
             }
             pointer.button(
@@ -1481,7 +1517,15 @@ mod linux_nested {
                 && !pointer.is_grabbed()
             {
                 let under = self.surface_under(self.pointer_location);
-                if under != start.focus {
+                let mut old = start.focus;
+                if let Some(map) = self.click_map.take()
+                    && let Some((_, origin)) = old.as_mut()
+                {
+                    let delta = self.pointer_location - start.location;
+                    *origin += delta - map.displacement(delta);
+                }
+                self.last_under = old.clone();
+                if under != old {
                     self.send_pointer_motion(under, time);
                 }
             }
@@ -1562,18 +1606,29 @@ mod linux_nested {
                     && let Some(managed) = self.pointer_window(win_id)
                 {
                     let origin = (rect.x as f64, rect.y as f64).into();
-                    return Some((slot, (managed.toplevel.wl_surface().clone(), origin)));
+                    if let Some(target) = self.content_under(managed, pos, origin) {
+                        return Some((slot, target));
+                    }
                 }
             }
             None
         }
 
         /// 将所有待导入的 SHM buffer 导入为 GLES texture 并立即释放 `wl_buffer`。
-        fn import_pending_buffers(&mut self, renderer: &mut GlesRenderer) {
+        fn import_pending_buffers(
+            &mut self,
+            renderer: &mut GlesRenderer,
+            changes: &mut content::InputChanges,
+        ) {
             for managed in self.windows.values_mut() {
                 let Some(buffer) = managed.pending_buffer.take() else {
                     continue;
                 };
+                let root = managed.toplevel.wl_surface();
+                let children = self.subsurface_roles > 0
+                    && !smithay::wayland::compositor::get_children(root).is_empty();
+                changes.refresh |= children || managed.content.custom_input();
+                let solid = smithay::backend::renderer::buffer_has_alpha(&buffer) == Some(false);
                 let import_result = renderer.import_shm_buffer(&buffer, None, &[]);
                 release_buffer(managed.window_id, buffer);
                 match import_result {
@@ -1584,12 +1639,16 @@ mod linux_nested {
                                 managed.window_id
                             );
                         }
+                        managed.content.uploaded(solid);
                         managed.texture = Some(texture);
                         managed.last_buffer_error = None;
                         self.needs_redraw = true;
                     }
                     Err(err) => {
                         // 单个坏 buffer 只丢弃该帧并保留错误证据，不能终止 compositor。
+                        if children {
+                            changes.invalid.push(root.clone());
+                        }
                         retain_buffer_import_error(
                             &mut managed.last_buffer_error,
                             managed.window_id,
@@ -1639,13 +1698,24 @@ mod linux_nested {
 
         fn complete_frame(
             &mut self,
-            recipients: FrameRecipients,
+            recipients: impl Into<FrameBatch>,
             submitted: Result<(), smithay::backend::SwapBuffersError>,
         ) -> Result<(), smithay::backend::SwapBuffersError> {
+            let batch = recipients.into();
+            // 导入失败已经使旧图失效。即便宿主拒收该帧，也要撤销旧授权。
+            // 新焦点和 frame.done 只在成功后发，受控重试可能不再有新导入。
+            self.refresh_after_submit |= batch.changes.refresh;
+            if !batch.changes.invalid.is_empty() {
+                self.revoke_invalid_content(&batch.changes.invalid);
+            }
             submitted?;
             self.send_popup_frames();
             let elapsed_ms = self.start_time.elapsed().as_millis() as u32;
-            for id in recipients {
+            if std::mem::take(&mut self.refresh_after_submit) {
+                self.content_changed(&[]);
+            }
+            batch.complete_children(elapsed_ms);
+            for id in batch.roots {
                 let Some(managed) = self.windows.get_mut(&id) else {
                     continue;
                 };
@@ -1676,203 +1746,200 @@ mod linux_nested {
         ) -> Result<(), Box<dyn std::error::Error>> {
             let output_phys = backend.window_size();
             let output_damage = Rectangle::from_size(output_phys);
-            let placements = self.current_placements();
-            let summaries = self.core.slot_stack_summaries();
-
             let recipients = {
                 let (renderer, mut framebuffer) = backend.bind()?;
-                self.import_pending_buffers(renderer);
-                let menus = self.popup_elements(renderer, &placements);
+                self.paint_scene(renderer, &mut framebuffer, output_phys)?
+            };
+            self.complete_frame(recipients, backend.submit(Some(&[output_damage])))?;
+            Ok(())
+        }
 
-                // 按 z_order 收集需要绘制的卡片纹理元素。
-                let mut draw_cards = Vec::new();
-                let recipients = self.visit_frame_cards(&placements, |card| {
-                    if let Some(managed) = self.windows.get(&card.window_id) {
-                        if let Some(tex) = managed.texture.clone() {
-                            let scaled_w = (card.rect.width * card.scale).max(1.0);
-                            let scaled_h = (card.rect.height * card.scale).max(1.0);
-                            let draw_x =
-                                card.rect.x + (card.rect.width - scaled_w) * 0.5 + card.offset_x;
-                            let draw_y =
-                                card.rect.y + (card.rect.height - scaled_h) * 0.5 + card.offset_y;
+        /// 生产与离屏共用到 finish 为止。只有宿主可在实际提交成功后兑现该批资格。
+        fn paint_scene(
+            &mut self,
+            renderer: &mut GlesRenderer,
+            target: &mut GlesTarget<'_>,
+            output_phys: Size<i32, Physical>,
+        ) -> Result<FrameBatch, Box<dyn std::error::Error>> {
+            let output_damage = Rectangle::from_size(output_phys);
+            let placements = self.current_placements();
+            let summaries = self.core.slot_stack_summaries();
+            let mut scene = content::Scene::default();
+            self.import_pending_buffers(renderer, &mut scene.changes);
+            let menus = self.popup_elements(renderer, &placements);
 
-                            let elem = TextureRenderElement::from_static_texture(
-                                Id::new(),
-                                renderer.context_id(),
-                                (draw_x as f64, draw_y as f64),
-                                tex,
-                                1,
-                                Transform::Normal,
-                                Some(card.opacity.clamp(0.0, 1.0)),
-                                None,
-                                Some(Size::from((
-                                    scaled_w.round() as i32,
-                                    scaled_h.round() as i32,
-                                ))),
-                                None,
-                                Kind::Unspecified,
-                            );
-                            draw_cards.push((card.z_order, elem));
-                        }
-                    }
-                });
-                // Smithay 按从前到后的列表计算遮挡，再反序绘制可见元素。
-                draw_cards.sort_by(|a, b| b.0.cmp(&a.0));
-                let elements: Vec<TextureRenderElement<GlesTexture>> =
-                    draw_cards.into_iter().map(|(_, e)| e).collect();
+            // 按 z_order 收集需要绘制的卡片纹理元素。
+            let track = self.subsurface_roles > 0;
+            let recipients = self.visit_frame_cards(&placements, |card| {
+                if let Some(managed) = self.windows.get(&card.window_id) {
+                    if let Some(tex) = managed.texture.clone() {
+                        let scaled_w = (card.rect.width * card.scale).max(1.0);
+                        let scaled_h = (card.rect.height * card.scale).max(1.0);
+                        let draw_x =
+                            card.rect.x + (card.rect.width - scaled_w) * 0.5 + card.offset_x;
+                        let draw_y =
+                            card.rect.y + (card.rect.height - scaled_h) * 0.5 + card.offset_y;
 
-                let bg = rgba_to_color32f(self.config.theme.background);
-                let focused_border = rgba_to_color32f(self.config.theme.focused_border);
-                let unfocused_border = rgba_to_color32f(self.config.theme.unfocused_border);
-                let dot_active = rgba_to_color32f(self.config.theme.dot_active);
-                let dot_inactive = rgba_to_color32f(self.config.theme.dot_inactive);
-                let glow_color = self.config.theme.focused_border;
-                let panel_color = self.config.theme.unfocused_border;
-                let bw = self.config.theme.border_width_px.max(1);
-
-                let mut frame =
-                    renderer.render(&mut framebuffer, output_phys, Transform::Flipped180)?;
-                frame.clear(bg, &[output_damage])?;
-
-                let focused_slot = focused_placement_slot(
-                    &placements,
-                    self.core.compositor.focus.window,
-                    self.core.compositor.focus.slot,
-                );
-                if placements.is_empty() {
-                    let panel = empty_desktop_panel(self.output_size);
-                    for (rect, alpha) in [
-                        (panel.panel, 0.94),
-                        (panel.title_bar, 0.90),
-                        (panel.body_bar, 0.72),
-                        (panel.keycap, 0.86),
-                    ] {
-                        if let Some(rect) = overlay_rectangle(rect, self.output_size) {
-                            frame.draw_solid(
-                                rect,
-                                &[output_damage],
-                                overlay_color(panel_color, alpha),
-                            )?;
-                        }
+                        let elem = TextureRenderElement::from_static_texture(
+                            Id::new(),
+                            renderer.context_id(),
+                            (draw_x as f64, draw_y as f64),
+                            tex,
+                            1,
+                            Transform::Normal,
+                            Some(card.opacity.clamp(0.0, 1.0)),
+                            None,
+                            Some(Size::from((
+                                scaled_w.round() as i32,
+                                scaled_h.round() as i32,
+                            ))),
+                            None,
+                            Kind::Unspecified,
+                        );
+                        scene.append(renderer, managed, card.z_order, elem, track);
                     }
                 }
+            });
+            // Smithay 按从前到后的列表计算遮挡，再反序绘制可见元素。
+            scene.cards.sort_by(|a, b| b.0.cmp(&a.0));
+            let elements: Vec<TextureRenderElement<GlesTexture>> = std::mem::take(&mut scene.cards)
+                .into_iter()
+                .map(|(_, e)| e)
+                .collect();
 
-                for (slot, _, rect) in &placements {
-                    let focused = focused_slot == Some(*slot);
-                    let layers = focus_glow_layers_rect(*rect, focused, 1.0, bw);
-                    for (edges, alpha) in layers.into_iter().zip([0.28, 0.20, 0.13]) {
-                        let color = overlay_color(glow_color, alpha);
-                        for edge in edges {
-                            if let Some(edge) = overlay_rectangle(edge, self.output_size) {
-                                frame.draw_solid(
-                                    edge,
-                                    &[Rectangle::from_size(edge.size)],
-                                    color,
-                                )?;
-                            }
-                        }
+            let bg = rgba_to_color32f(self.config.theme.background);
+            let focused_border = rgba_to_color32f(self.config.theme.focused_border);
+            let unfocused_border = rgba_to_color32f(self.config.theme.unfocused_border);
+            let dot_active = rgba_to_color32f(self.config.theme.dot_active);
+            let dot_inactive = rgba_to_color32f(self.config.theme.dot_inactive);
+            let glow_color = self.config.theme.focused_border;
+            let panel_color = self.config.theme.unfocused_border;
+            let bw = self.config.theme.border_width_px.max(1);
+
+            let mut frame = renderer.render(target, output_phys, Transform::Flipped180)?;
+            frame.clear(bg, &[output_damage])?;
+
+            let focused_slot = focused_placement_slot(
+                &placements,
+                self.core.compositor.focus.window,
+                self.core.compositor.focus.slot,
+            );
+            if placements.is_empty() {
+                let panel = empty_desktop_panel(self.output_size);
+                for (rect, alpha) in [
+                    (panel.panel, 0.94),
+                    (panel.title_bar, 0.90),
+                    (panel.body_bar, 0.72),
+                    (panel.keycap, 0.86),
+                ] {
+                    if let Some(rect) = overlay_rectangle(rect, self.output_size) {
+                        frame.draw_solid(
+                            rect,
+                            &[output_damage],
+                            overlay_color(panel_color, alpha),
+                        )?;
                     }
-                    let color = if focused {
-                        focused_border
-                    } else {
-                        unfocused_border
-                    };
-                    for edge in outer_frame_edges(rect_to_anim(*rect), 0.0, bw as f32) {
+                }
+            }
+
+            for (slot, _, rect) in &placements {
+                let focused = focused_slot == Some(*slot);
+                let layers = focus_glow_layers_rect(*rect, focused, 1.0, bw);
+                for (edges, alpha) in layers.into_iter().zip([0.28, 0.20, 0.13]) {
+                    let color = overlay_color(glow_color, alpha);
+                    for edge in edges {
                         if let Some(edge) = overlay_rectangle(edge, self.output_size) {
                             frame.draw_solid(edge, &[Rectangle::from_size(edge.size)], color)?;
                         }
                     }
                 }
-
-                // 客户端纹理盖在所有槽位装饰之上，包括跨槽移动的动画帧。
-                if !elements.is_empty() {
-                    draw_render_elements::<GlesRenderer, _, _>(
-                        &mut frame,
-                        1.0,
-                        &elements,
-                        &[output_damage],
-                    )?;
+                let color = if focused {
+                    focused_border
+                } else {
+                    unfocused_border
+                };
+                for edge in outer_frame_edges(rect_to_anim(*rect), 0.0, bw as f32) {
+                    if let Some(edge) = overlay_rectangle(edge, self.output_size) {
+                        frame.draw_solid(edge, &[Rectangle::from_size(edge.size)], color)?;
+                    }
                 }
+            }
 
-                if self.help_visible {
-                    let help = help_panel_geometry(self.output_size, true);
-                    if let Some(rect) = overlay_rectangle(help.panel, self.output_size) {
+            // 客户端纹理盖在所有槽位装饰之上，包括跨槽移动的动画帧。
+            if !elements.is_empty() {
+                draw_render_elements::<GlesRenderer, _, _>(
+                    &mut frame,
+                    1.0,
+                    &elements,
+                    &[output_damage],
+                )?;
+            }
+
+            if self.help_visible {
+                let help = help_panel_geometry(self.output_size, true);
+                if let Some(rect) = overlay_rectangle(help.panel, self.output_size) {
+                    frame.draw_solid(rect, &[output_damage], overlay_color(panel_color, 0.96))?;
+                }
+                if let Some(rect) = overlay_rectangle(help.title_bar, self.output_size) {
+                    frame.draw_solid(rect, &[output_damage], overlay_color(glow_color, 0.90))?;
+                }
+                for keycap in help.keys {
+                    if let Some(rect) = overlay_rectangle(keycap.key, self.output_size) {
                         frame.draw_solid(
                             rect,
                             &[output_damage],
-                            overlay_color(panel_color, 0.96),
+                            overlay_color(glow_color, 0.78),
                         )?;
                     }
-                    if let Some(rect) = overlay_rectangle(help.title_bar, self.output_size) {
+                    if let Some(rect) = overlay_rectangle(keycap.bar, self.output_size) {
                         frame.draw_solid(
                             rect,
                             &[output_damage],
-                            overlay_color(glow_color, 0.90),
+                            overlay_color(glow_color, 0.52),
                         )?;
                     }
-                    for keycap in help.keys {
-                        if let Some(rect) = overlay_rectangle(keycap.key, self.output_size) {
-                            frame.draw_solid(
-                                rect,
-                                &[output_damage],
-                                overlay_color(glow_color, 0.78),
-                            )?;
+                }
+            }
+
+            // 绘制 Z 轴叠层页码圆点（当某槽位叠层深度 > 1 时显示）。
+            for summary in &summaries {
+                if summary.total_windows <= 1 {
+                    continue;
+                }
+                if let Some((_, _, rect)) = placements.iter().find(|(s, _, _)| *s == summary.slot) {
+                    let dots = compute_stack_dots(
+                        rect_to_anim(*rect),
+                        summary.active_index,
+                        summary.total_windows,
+                    );
+                    for dot in dots {
+                        let d = (dot.radius * 2.0).round().max(4.0) as i32;
+                        let x = (dot.cx - dot.radius).round() as i32;
+                        let y = (dot.cy - dot.radius).round() as i32;
+                        let color = if dot.is_active {
+                            dot_active
+                        } else {
+                            dot_inactive
+                        };
+                        let box_rect = Rectangle::new((x, y).into(), (d, d).into());
+                        if track && color.is_opaque() {
+                            scene.cover.push(box_rect);
                         }
-                        if let Some(rect) = overlay_rectangle(keycap.bar, self.output_size) {
-                            frame.draw_solid(
-                                rect,
-                                &[output_damage],
-                                overlay_color(glow_color, 0.52),
-                            )?;
-                        }
+                        frame.draw_solid(box_rect, &[output_damage], color)?;
                     }
                 }
+            }
 
-                // 绘制 Z 轴叠层页码圆点（当某槽位叠层深度 > 1 时显示）。
-                for summary in &summaries {
-                    if summary.total_windows <= 1 {
-                        continue;
-                    }
-                    if let Some((_, _, rect)) =
-                        placements.iter().find(|(s, _, _)| *s == summary.slot)
-                    {
-                        let dots = compute_stack_dots(
-                            rect_to_anim(*rect),
-                            summary.active_index,
-                            summary.total_windows,
-                        );
-                        for dot in dots {
-                            let d = (dot.radius * 2.0).round().max(4.0) as i32;
-                            let x = (dot.cx - dot.radius).round() as i32;
-                            let y = (dot.cy - dot.radius).round() as i32;
-                            let color = if dot.is_active {
-                                dot_active
-                            } else {
-                                dot_inactive
-                            };
-                            frame.draw_solid(
-                                Rectangle::new((x, y).into(), (d, d).into()),
-                                &[output_damage],
-                                color,
-                            )?;
-                        }
-                    }
-                }
-
-                if !menus.is_empty() {
-                    draw_render_elements::<GlesRenderer, _, _>(
-                        &mut frame,
-                        1.0,
-                        &menus,
-                        &[output_damage],
-                    )?;
-                }
-                let _ = frame.finish()?;
-                recipients
-            };
-
-            self.complete_frame(recipients, backend.submit(Some(&[output_damage])))?;
-            Ok(())
+            if !menus.is_empty() {
+                draw_render_elements::<GlesRenderer, _, _>(
+                    &mut frame,
+                    1.0,
+                    &menus,
+                    &[output_damage],
+                )?;
+            }
+            let _ = frame.finish()?;
+            Ok(scene.finish(recipients, &elements, &menus, output_damage))
         }
     }
 
@@ -1905,10 +1972,27 @@ mod linux_nested {
                 .compositor_state
         }
 
+        fn new_subsurface(&mut self, _: &WlSurface, _: &WlSurface) {
+            self.subsurface_roles += 1;
+        }
+
         fn commit(&mut self, surface: &WlSurface) {
             let sid = surface.id();
             let Some(&win_id) = self.surface_to_window.get(&sid) else {
-                self.commit_popup(surface);
+                if self.content_root(surface).is_some() {
+                    with_states(surface, |st| {
+                        st.cached_state
+                            .get::<SurfaceAttributes>()
+                            .current()
+                            .damage
+                            .clear()
+                    });
+                    if !smithay::wayland::compositor::is_sync_subsurface(surface) {
+                        self.apply_content(surface, false);
+                    }
+                } else {
+                    self.commit_popup(surface);
+                }
                 return;
             };
             let Some(managed) = self.windows.get_mut(&win_id) else {
@@ -1916,6 +2000,7 @@ mod linux_nested {
             };
 
             let was_unmapped = managed.explicitly_unmapped;
+            let old_input = managed.content.custom_input();
             let configure_remap = with_states(surface, |states| {
                 let mut attrs = states.cached_state.get::<SurfaceAttributes>();
                 let current = attrs.current();
@@ -1928,7 +2013,9 @@ mod linux_nested {
                         BufferAssignment::NewBuffer(buf) => {
                             managed.remap_armed = true;
                             managed.explicitly_unmapped = false;
-                            if let Some(old) = managed.pending_buffer.replace(buf) {
+                            if let Some(old) =
+                                managed.pending_buffer.replace(self.buffers.acquire(buf))
+                            {
                                 release_buffer(managed.window_id, old);
                             }
                         }
@@ -1942,9 +2029,13 @@ mod linux_nested {
                         }
                     }
                 }
+                current.damage.clear();
+                managed
+                    .content
+                    .update(current, managed.pending_buffer.is_some());
                 managed
                     .pending_callbacks
-                    .extend(current.frame_callbacks.drain(..));
+                    .append(&mut current.frame_callbacks);
                 configure
             });
 
@@ -1956,6 +2047,15 @@ mod linux_nested {
 
             // 退出 with_states 再访问 Seat。解映时旧角色仍存活，重挂时可能没有新运动。
             let now_unmapped = managed.explicitly_unmapped;
+            let changed_input =
+                managed.pending_buffer.is_none() && (old_input || managed.content.custom_input());
+            if now_unmapped && !was_unmapped {
+                self.before_drag_destroy(surface.id());
+            }
+            self.apply_content(surface, false);
+            if changed_input && was_unmapped == now_unmapped {
+                self.content_changed(&[]);
+            }
             if now_unmapped != was_unmapped {
                 let menu = self.popup_owner();
                 self.reconcile_popups();
@@ -1969,14 +2069,7 @@ mod linux_nested {
                     && self.click_start().is_none()
                 {
                     if p.with_grab(|_, g| g.is::<DnDGrab<Self>>()) == Some(true) {
-                        // 静止时无关窗口的解映和重挂不推进协商。实际目标解映必须撤掉旧 offer。
-                        if now_unmapped
-                            && let Some(drag) = &self.pointer_drag
-                            && matches!(drag.target, Some((_, Some(owner))) if owner == win_id)
-                            && drag.can_clear_offer(&p)
-                        {
-                            self.send_pointer_motion(None, 0);
-                        }
+                        // 已在窗口失效边界撤回原 offer。无关窗口不得推进新协商。
                         self.needs_redraw = true;
                         return;
                     }
@@ -1994,6 +2087,7 @@ mod linux_nested {
 
     impl BufferHandler for NestedCompositor {
         fn buffer_destroyed(&mut self, buffer: &WlBuffer) {
+            self.buffers.forget(buffer);
             self.discard_destroyed_pending_buffer(buffer);
         }
     }
@@ -2051,6 +2145,7 @@ mod linux_nested {
                     toplevel: surface,
                     surface_id,
                     pending_buffer: None,
+                    content: content::Root::default(),
                     explicitly_unmapped: false,
                     remap_armed: false,
                     texture: None,
@@ -2188,7 +2283,7 @@ mod linux_nested {
     impl OutputHandler for NestedCompositor {}
 
     // Smithay 在自己的 destroyed 中先置死 tracker，常规 destroyed 回调已经太迟。
-    // 仅拦截拖放请求和两类资源的销毁，其他接口保留 0.7 的原始委托。
+    // 同时观察普通子面实际提交及角色撤销。所有请求仍向原实现委派一次。
     mod drag_lifetime {
         use super::*;
         use smithay::{
@@ -2200,7 +2295,8 @@ mod linux_nested {
                     wl_data_device_manager::WlDataDeviceManager,
                     wl_region::WlRegion,
                     wl_subcompositor::WlSubcompositor,
-                    wl_subsurface::WlSubsurface,
+                    wl_subsurface::{self, WlSubsurface},
+                    wl_surface,
                 },
             },
             utils::IsAlive,
@@ -2212,10 +2308,10 @@ mod linux_nested {
 
         pub(super) struct Drag {
             serial: Serial,
-            origin: ObjectId,
+            origin: WlSurface,
             source: Option<ObjectId>,
             // 只有真正送出 motion 才有目标。表面销毁看完整身份，顶层解映还需覆盖子弹窗。
-            pub(super) target: Option<(ObjectId, Option<WindowId>)>,
+            pub(super) target: Option<(WlSurface, Option<WindowId>)>,
         }
 
         impl Drag {
@@ -2241,7 +2337,44 @@ mod linux_nested {
         delegate_global_dispatch!(NestedCompositor: [WlSubcompositor: ()] => CompositorState);
         delegate_dispatch!(NestedCompositor: [WlCompositor: ()] => CompositorState);
         delegate_dispatch!(NestedCompositor: [WlSubcompositor: ()] => CompositorState);
-        delegate_dispatch!(NestedCompositor: [WlSubsurface: SubsurfaceUserData] => CompositorState);
+        impl Dispatch<WlSubsurface, SubsurfaceUserData> for NestedCompositor {
+            fn request(
+                state: &mut Self,
+                client: &Client,
+                role: &WlSubsurface,
+                request: wl_subsurface::Request,
+                data: &SubsurfaceUserData,
+                handle: &DisplayHandle,
+                init: &mut DataInit<'_, Self>,
+            ) {
+                let unlock = matches!(request, wl_subsurface::Request::SetDesync)
+                    && smithay::wayland::compositor::is_sync_subsurface(data.surface());
+                <CompositorState as Dispatch<_, _, Self>>::request(
+                    state, client, role, request, data, handle, init,
+                );
+                let s = data.surface();
+                if unlock
+                    && s.is_alive()
+                    && state.content_root(s).is_some()
+                    && !smithay::wayland::compositor::is_sync_subsurface(s)
+                {
+                    state.apply_content(s, true);
+                }
+            }
+            fn destroyed(
+                state: &mut Self,
+                client: WlClientId,
+                role: &WlSubsurface,
+                data: &SubsurfaceUserData,
+            ) {
+                let s = data.surface();
+                state.subsurface_roles = state.subsurface_roles.saturating_sub(1);
+                if s.is_alive() {
+                    state.detached_content(s, false);
+                }
+                <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client, role, data);
+            }
+        }
         delegate_dispatch!(NestedCompositor: [WlCallback: ()] => CompositorState);
         delegate_dispatch!(NestedCompositor: [WlRegion: RegionUserData] => CompositorState);
         delegate_global_dispatch!(NestedCompositor: [WlDataDeviceManager: ()] => DataDeviceState);
@@ -2266,7 +2399,7 @@ mod linux_nested {
                         ..
                     } => Some(Drag {
                         serial: (*serial).into(),
-                        origin: origin.id(),
+                        origin: origin.clone(),
                         source: source.as_ref().map(Resource::id),
                         target: None,
                     }),
@@ -2300,7 +2433,26 @@ mod linux_nested {
         }
 
         impl NestedCompositor {
-            fn before_drag_destroy(&mut self, id: ObjectId) {
+            pub(super) fn revoke_hidden_content(&mut self, placed: &[(WindowId, (i32, i32))]) {
+                let Some(drag) = self.pointer_drag.as_ref() else {
+                    return;
+                };
+                let hidden = |id: &WindowId| !placed.iter().any(|(w, _)| w == id);
+                let origin = self.drag_owner(&drag.origin);
+                let start = self
+                    .seat
+                    .get_pointer()
+                    .and_then(|p| p.grab_start_data())
+                    .and_then(|start| start.focus)
+                    .and_then(|(s, _)| self.drag_owner(&s));
+                let target = drag.target.as_ref().and_then(|v| v.1);
+                if let Some(id) = [origin, start, target].into_iter().flatten().find(hidden)
+                    && let Some(w) = self.windows.get(&id)
+                {
+                    self.before_drag_destroy(w.surface_id.clone());
+                }
+            }
+            pub(super) fn before_drag_destroy(&mut self, id: ObjectId) {
                 let Some(drag) = self.pointer_drag.as_ref() else {
                     return;
                 };
@@ -2318,15 +2470,18 @@ mod linux_nested {
                     return;
                 };
                 let root = self.surface_to_window.get(&id).copied();
-                let in_destroyed_tree = |s: &WlSurface| {
-                    s.id() == id || root.is_some_and(|owner| self.click_owner(s) == Some(owner))
+                let in_destroyed_tree = |state: &Self, s: &WlSurface| {
+                    content::descends_from(s, &id)
+                        || root.is_some_and(|owner| state.drag_owner(s) == Some(owner))
                 };
-                let cancel = id == drag.origin
+                let cancel = in_destroyed_tree(self, &drag.origin)
                     || drag.source.as_ref() == Some(&id)
-                    || start.as_ref().is_some_and(|(s, _)| in_destroyed_tree(s));
+                    || start
+                        .as_ref()
+                        .is_some_and(|(s, _)| in_destroyed_tree(self, s));
                 if !cancel
                     && !drag.target.as_ref().is_some_and(|(target, owner)| {
-                        *target == id || (root.is_some() && root == *owner)
+                        content::descends_from(target, &id) || (root.is_some() && root == *owner)
                     })
                 {
                     return;
@@ -2344,10 +2499,9 @@ mod linux_nested {
                 if p.with_grab(|s, g| s == serial && g.is::<DnDGrab<Self>>()) == Some(true) {
                     self.cancel_pointer_buttons(&p);
                     if self.host_focused {
-                        let under = self.surface_under(self.pointer_location).filter(|(s, _)| {
-                            s.id() != id
-                                && !root.is_some_and(|owner| self.click_owner(s) == Some(owner))
-                        });
+                        let under = self
+                            .surface_under(self.pointer_location)
+                            .filter(|(s, _)| !in_destroyed_tree(self, s));
                         self.send_pointer_motion(under, 0);
                     }
                 }
@@ -2384,7 +2538,49 @@ mod linux_nested {
                 }
             };
         }
-        dispatch_before_destroy!(WlSurface, SurfaceUserData, CompositorState);
+        impl Dispatch<WlSurface, SurfaceUserData> for NestedCompositor {
+            fn request(
+                state: &mut Self,
+                client: &Client,
+                s: &WlSurface,
+                request: wl_surface::Request,
+                data: &SurfaceUserData,
+                handle: &DisplayHandle,
+                init: &mut DataInit<'_, Self>,
+            ) {
+                if matches!(request, wl_surface::Request::Commit) {
+                    state.content_commit(s);
+                }
+                let pending = content::pending_request(&request);
+                <CompositorState as Dispatch<_, _, Self>>::request(
+                    state, client, s, request, data, handle, init,
+                );
+                if pending {
+                    state.content_pending(s);
+                }
+            }
+            fn destroyed(
+                state: &mut Self,
+                client: WlClientId,
+                s: &WlSurface,
+                data: &SurfaceUserData,
+            ) {
+                let ordinary = smithay::wayland::compositor::get_parent(s).is_some()
+                    && state.content_root(s).is_some();
+                if ordinary {
+                    state.detached_content(s, true);
+                } else {
+                    state.before_drag_destroy(s.id());
+                    state.revoke_content_press(&s.id());
+                }
+                content::forget_surface(s);
+                <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client, s, data);
+                if state.surface_to_window.contains_key(&s.id()) {
+                    state.revoke_stale_click(None);
+                    state.retarget_after_dispatch = true;
+                }
+            }
+        }
         dispatch_before_destroy!(WlDataSource, DataSourceUserData, DataDeviceState);
     }
 
@@ -2557,6 +2753,7 @@ mod linux_nested {
                 |_, display, state| {
                     // SAFETY: 仅分发协议请求，不移动、替换或释放已向 calloop 注册的 Display。
                     unsafe { display.get_mut() }.dispatch_clients(state)?;
+                    state.flush_content_pointer();
                     Ok(PostAction::Continue)
                 },
             )
@@ -2641,6 +2838,7 @@ mod linux_nested {
 
     #[cfg(test)]
     mod protocol_tests {
+        mod content_tests;
         use super::*;
         use crate::core::session::{SessionState, workspace_from_session};
         use std::io::{Read, Write};
@@ -3004,6 +3202,7 @@ mod linux_nested {
             ) {
                 self.conn.flush().unwrap();
                 display.dispatch_clients(state).unwrap();
+                state.flush_content_pointer();
                 // 逐客户端 flush 才能保留底层 socket 的写入错误。
                 display
                     .backend()
@@ -3341,6 +3540,7 @@ mod linux_nested {
                         connected = true;
                     }
                     display.dispatch_clients(&mut state).unwrap();
+                    state.flush_content_pointer();
                     display.flush_clients().unwrap();
                     if let Some(status) = child.0.try_wait().unwrap() {
                         assert!(status.success() && connected);
@@ -3898,6 +4098,7 @@ mod linux_nested {
             drop((w, c));
             for _ in 0..8 {
                 d.dispatch_clients(&mut s).unwrap();
+                s.flush_content_pointer();
                 s.prune_disconnected_windows();
                 if s.windows.is_empty() {
                     break;
@@ -4072,6 +4273,7 @@ mod linux_nested {
             drop((pixel, w, c));
             for _ in 0..8 {
                 d.dispatch_clients(&mut s).unwrap();
+                s.flush_content_pointer();
                 s.prune_disconnected_windows();
                 if !s.windows.contains_key(&id) {
                     break;
@@ -4967,14 +5169,49 @@ mod linux_nested {
                 source
             }
 
+            fn menu(
+                a: &mut TestClient,
+                parent: &xdg_surface::XdgSurface,
+                d: &mut Display<NestedCompositor>,
+                s: &mut NestedCompositor,
+            ) -> (wl_surface::WlSurface, Point<f64, Logical>) {
+                let qh = a.queue.handle();
+                let pos = a.events.shell.as_ref().unwrap().create_positioner(&qh, ());
+                pos.set_size(1, 1);
+                pos.set_anchor_rect(12, 13, 1, 1);
+                pos.set_anchor(xdg_positioner::Anchor::TopLeft);
+                pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+                let (popup, shell) = a.xdg_surface();
+                let _role = shell.get_popup(Some(parent), &pos, &qh, ());
+                popup.commit();
+                a.sync_frames(d, s);
+                popup.attach(Some(&a.test_pixel()), 0, 0);
+                popup.commit();
+                a.sync_frames(d, s);
+                let at = (20.5, 21.5).into();
+                assert!(s.popup_under(at).is_some());
+                (popup, at)
+            }
             impl Trial {
                 fn start() -> Self {
+                    Self::from_press(false)
+                }
+                fn from_press(on_popup: bool) -> Self {
                     let (mut d, mut s, [mut a, mut b], [origin, dest]) = split_pointer_windows();
                     b.events.accept_copy = true;
                     b.bind_data_device();
                     b.sync_frames(&mut d, &mut s);
                     let device = a.bind_data_device();
                     let source = copy_source(&a);
+                    let from = if on_popup {
+                        let (popup, at) = menu(&mut a, &origin.1, &mut d, &mut s);
+                        s.handle_pointer_motion(at, 1);
+                        a.sync_frames(&mut d, &mut s);
+                        a.events.pointer_events.clear();
+                        popup
+                    } else {
+                        origin.0.clone()
+                    };
                     s.handle_pointer_button(BTN_LEFT, ButtonState::Pressed, 2);
                     a.sync_frames(&mut d, &mut s);
                     let [
@@ -4984,7 +5221,7 @@ mod linux_nested {
                     else {
                         panic!("missing drag press")
                     };
-                    device.start_drag(Some(&source), &origin.0, None, serial);
+                    device.start_drag(Some(&source), &from, None, serial);
                     a.sync_frames(&mut d, &mut s);
                     assert!(s.pointer_drag.is_some());
                     Self {
@@ -5042,6 +5279,7 @@ mod linux_nested {
                 device.start_drag(Some(&source), &icon, Some(&icon), t.serial);
                 other.conn.flush().unwrap();
                 t.d.dispatch_clients(&mut t.s).unwrap();
+                t.s.flush_content_pointer();
                 let _ = other.conn.prepare_read().unwrap().read();
                 let err = other.conn.protocol_error().expect("role error");
                 assert_eq!(err.code, wl_data_device::Error::Role as u32);
@@ -5104,29 +5342,57 @@ mod linux_nested {
                 assert_eq!(t.b.events.drag_events, ["enter", "leave"]);
             }
 
+            // 模拟本帧导入失效和 submit 同时失败。输入撤权不能等下一次边沿。
+            #[test]
+            fn failed_submission_still_withdraws_invalid_offer() {
+                let mut t = Trial::accepted();
+                let target =
+                    t.s.pointer_drag
+                        .as_ref()
+                        .unwrap()
+                        .target
+                        .as_ref()
+                        .unwrap()
+                        .0
+                        .clone();
+                let mut batch = FrameBatch::from(FrameRecipients::new());
+                batch.changes.refresh = true;
+                batch.changes.invalid.push(target);
+                assert!(
+                    t.s.complete_frame(
+                        batch,
+                        Err(smithay::backend::SwapBuffersError::AlreadySwapped)
+                    )
+                    .is_err()
+                );
+                t.sync();
+                assert!(t.s.pointer_drag.as_ref().unwrap().target.is_none());
+                assert_eq!(t.b.events.drag_events, ["enter", "leave"]);
+                t.release();
+                assert_eq!(t.a.events.drag_events, ["copy", "cancelled"]);
+                assert_eq!(t.b.events.drag_events, ["enter", "leave"]);
+            }
+
+            #[test]
+            fn unmapping_root_cancels_drag_from_popup_before_release() {
+                let mut t = Trial::from_press(true);
+                t.s.handle_pointer_motion((600., 120.).into(), 3);
+                t.sync();
+                assert_eq!(t.a.events.drag_events, ["copy"]);
+                assert_eq!(t.b.events.drag_events, ["enter"]);
+                t.origin.0.attach(None, 0, 0);
+                t.origin.0.commit();
+                t.sync();
+                assert!(t.s.pointer_drag.is_none() && t.s.seat_buttons.is_empty());
+                assert!(!t.s.seat.get_pointer().unwrap().is_grabbed());
+                t.release();
+                assert_eq!(t.a.events.drag_events, ["copy", "cancelled"]);
+                assert_eq!(t.b.events.drag_events, ["enter", "leave"]);
+            }
             #[test]
             fn destroyed_origin_never_refocuses_its_popup() {
                 let mut t = Trial::start();
-                let qh = t.a.queue.handle();
-                let pos =
-                    t.a.events
-                        .shell
-                        .as_ref()
-                        .unwrap()
-                        .create_positioner(&qh, ());
-                pos.set_size(1, 1);
-                pos.set_anchor_rect(12, 13, 1, 1);
-                pos.set_anchor(xdg_positioner::Anchor::TopLeft);
-                pos.set_gravity(xdg_positioner::Gravity::BottomRight);
-                let (popup, shell) = t.a.xdg_surface();
-                let _role = shell.get_popup(Some(&t.origin.1), &pos, &qh, ());
-                popup.commit();
-                t.sync();
-                popup.attach(Some(&t.a.test_pixel()), 0, 0);
-                popup.commit();
-                t.sync();
-                let at = (20.5, 21.5).into();
-                assert!(t.s.popup_under(at).is_some());
+                let (_menu, at) = menu(&mut t.a, &t.origin.1, &mut t.d, &mut t.s);
                 t.s.handle_pointer_motion(at, 3);
                 t.origin.0.destroy();
                 t.sync();

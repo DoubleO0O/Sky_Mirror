@@ -26,6 +26,7 @@ pub(super) struct Popups {
     manager: PopupManager,
     active: Option<(WindowId, PopupGrab<NestedCompositor>)>,
     press: Option<(WindowId, Serial)>,
+    pressed_surface: Option<WlSurface>,
     drawn: Vec<WlSurface>,
     visible: HashSet<Id>,
 }
@@ -40,37 +41,54 @@ impl NestedCompositor {
         self.popups.active.as_ref()?.1.current_grab()
     }
 
+    /// 拖放撤销必须保留解映前的归属，即使该面当前已不能接收指针。
+    pub(super) fn drag_owner(&self, s: &WlSurface) -> Option<WindowId> {
+        let root = content::root_of(s);
+        if let Some(id) = self.surface_to_window.get(&root.id()) {
+            return Some(*id);
+        }
+        let popup = self.popups.manager.find_popup(&root)?;
+        let parent = find_popup_root_surface(&popup).ok()?;
+        self.surface_to_window.get(&parent.id()).copied()
+    }
+
     /// 隐式抓取跟随表面身份。弹窗移位或被覆盖后，按下时的坐标已不能证明归属。
     pub(super) fn click_owner(&self, surface: &WlSurface) -> Option<WindowId> {
         use smithay::backend::renderer::utils::with_renderer_surface_state;
         if !surface.is_alive() {
             return None;
         }
-        let id = self
-            .surface_to_window
-            .get(&surface.id())
-            .copied()
-            .or_else(|| {
-                let mut root = surface.clone();
-                loop {
-                    // 子面和弹窗都可能在保留角色时解映。顶层不使用 renderer 的缓冲状态。
-                    if !with_renderer_surface_state(&root, |state| state.view().is_some())? {
-                        return None;
-                    }
-                    let Some(parent) = get_parent(&root) else {
-                        break;
-                    };
-                    root = parent;
-                }
-                let popup = self.popups.manager.find_popup(&root)?;
-                let parent = find_popup_root_surface(&popup).ok()?;
-                self.surface_to_window.get(&parent.id()).copied()
-            })?;
+        if self.content_root(surface).is_some() {
+            return self.child_owner(surface);
+        }
+        // 弹窗树仍以 Smithay 的缓冲视图和父链为准。
+        let mut root = surface.clone();
+        loop {
+            if !with_renderer_surface_state(&root, |state| state.view().is_some())? {
+                return None;
+            }
+            let Some(parent) = get_parent(&root) else {
+                break;
+            };
+            root = parent;
+        }
+        let id = self.drag_owner(&root)?;
         self.pointer_window(id).map(|_| id)
     }
 
+    pub(super) fn revoke_content_press(&mut self, id: &ObjectId) {
+        if self
+            .popups
+            .pressed_surface
+            .as_ref()
+            .is_some_and(|s| content::descends_from(s, id))
+        {
+            self.forget_press();
+        }
+    }
     pub(super) fn forget_press(&mut self) {
         self.popups.press = None;
+        self.popups.pressed_surface = None;
     }
 
     pub(super) fn owns_popup_pointer(&self, pointer: &PointerHandle<Self>) -> bool {
@@ -82,16 +100,9 @@ impl NestedCompositor {
 
     /// GTK 可在按钮释放后才发出 grab，请求中仍携带按下时的 serial。
     pub(super) fn remember_press(&mut self, serial: Serial, target: Option<WlSurface>) {
+        self.popups.pressed_surface = target.clone();
         self.popups.press = target.and_then(|surface| {
-            let id = self
-                .surface_to_window
-                .get(&surface.id())
-                .copied()
-                .or_else(|| {
-                    let popup = self.popups.manager.find_popup(&surface)?;
-                    let root = find_popup_root_surface(&popup).ok()?;
-                    self.surface_to_window.get(&root.id()).copied()
-                })?;
+            let id = self.click_owner(&surface)?;
             (self.host_focused && self.core.compositor.focus.window == Some(id))
                 .then_some((id, serial))
         });
@@ -187,7 +198,7 @@ impl NestedCompositor {
         else {
             return;
         };
-        self.popups.press = None;
+        self.forget_press();
         // 旧指针抓取的 unset 会连带释放旧键盘抓取，必须先换指针再装子菜单键盘。
         if let Some(p) = pointer {
             p.set_grab(self, PopupPointerGrab::new(&grab), serial, Focus::Keep);
@@ -205,7 +216,7 @@ impl NestedCompositor {
             return;
         };
         let serial = grab.serial();
-        self.popups.press = None;
+        self.forget_press();
         if !grab.has_ended() {
             grab.ungrab(PopupUngrabStrategy::All);
         }
@@ -231,7 +242,7 @@ impl NestedCompositor {
             .window
             .filter(|id| self.host_focused && self.pointer_window(*id).is_some());
         if self.popups.press.is_some_and(|(id, _)| focused != Some(id)) {
-            self.popups.press = None;
+            self.forget_press();
         }
         if self.popup_owner().is_some_and(|id| focused != Some(id)) {
             self.finish_popup_grab();
