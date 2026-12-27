@@ -400,6 +400,8 @@ mod linux_nested {
         pending_buffer: Option<WlBuffer>,
         // 仅表示此前显式提交了空挂载，不能从纹理或待导入缓冲是否为空推断。
         explicitly_unmapped: bool,
+        // A buffer commit arms one handshake for the next unmap cycle.
+        remap_armed: bool,
         texture: Option<GlesTexture>,
         last_buffer_error: Option<String>,
         pending_callbacks: Vec<WlCallback>,
@@ -1658,12 +1660,17 @@ mod linux_nested {
                 return;
             };
 
-            with_states(surface, |states| {
+            let configure_remap = with_states(surface, |states| {
                 let mut attrs = states.cached_state.get::<SurfaceAttributes>();
                 let current = attrs.current();
-                if let Some(assignment) = current.buffer.take() {
+                let assignment = current.buffer.take();
+                let configure = assignment.is_none()
+                    && managed.explicitly_unmapped
+                    && std::mem::take(&mut managed.remap_armed);
+                if let Some(assignment) = assignment {
                     match assignment {
                         BufferAssignment::NewBuffer(buf) => {
+                            managed.remap_armed = true;
                             managed.explicitly_unmapped = false;
                             if let Some(old) = managed.pending_buffer.replace(buf) {
                                 release_buffer(managed.window_id, old);
@@ -1682,7 +1689,14 @@ mod linux_nested {
                 managed
                     .pending_callbacks
                     .extend(current.frame_callbacks.drain(..));
+                configure
             });
+
+            // Smithay re-enters surface state when resetting and sending configure.
+            if configure_remap && managed.toplevel.alive() && surface.is_alive() {
+                managed.toplevel.reset_initial_configure_sent();
+                managed.toplevel.send_configure();
+            }
 
             self.needs_redraw = true;
         }
@@ -1748,6 +1762,7 @@ mod linux_nested {
                     surface_id,
                     pending_buffer: None,
                     explicitly_unmapped: false,
+                    remap_armed: false,
                     texture: None,
                     last_buffer_error: None,
                     pending_callbacks: Vec::new(),
@@ -3101,6 +3116,139 @@ mod linux_nested {
             let layers = check(&mut s, 7, &[104, 105, 106, 107, 207]);
             assert_eq!(layers.len(), 2);
             assert!(layers.iter().all(|(_, alpha)| *alpha > 0.0));
+        }
+
+        #[test]
+        fn remap_configures_once_after_empty_commit_without_layout_change() {
+            let (mut d, mut s) = server();
+            s.config.animation.enabled = false;
+            let mut c = TestClient::connect(&mut d, &mut s);
+            let (surface, _xdg, _top) = c.frame_window(&mut d, &mut s);
+            let focus = s.core.compositor.focus;
+            let id = focus.window.unwrap();
+            let roots = s.surface_to_window.clone();
+            let roles = s.toplevel_to_window.clone();
+            let size = *c.events.sizes.last().unwrap();
+            let active = c.events.activated;
+            let initial = c.events.configures;
+            let mut serial = c.events.last_configure.unwrap();
+            let pixel = c.test_pixel();
+            surface.attach(Some(&pixel), 0, 0);
+            surface.commit();
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+
+            for round in 0..2 {
+                let before = initial + round;
+                assert!(s.windows[&id].pending_buffer.is_some());
+                for _ in 0..3 {
+                    surface.commit();
+                }
+                assert!(c.sync_frames(&mut d, &mut s).is_empty());
+                assert_eq!(c.events.configures, before);
+                // 首轮仅解映一次，第二轮在等待重映期间重复提交 null。
+                for _ in 0..=round {
+                    surface.attach(None, 0, 0);
+                    surface.commit();
+                    assert!(c.sync_frames(&mut d, &mut s).is_empty());
+                    assert_eq!(c.events.configures, before);
+                    assert!(s.windows[&id].explicitly_unmapped);
+                    assert!(s.windows[&id].pending_buffer.is_none());
+                }
+
+                if round == 0 {
+                    surface.commit();
+                } else {
+                    c.request_frames(&surface, &[20]);
+                }
+                assert!(c.sync_frames(&mut d, &mut s).is_empty());
+                assert_eq!(
+                    c.events.configures,
+                    before + 1,
+                    "missing or duplicate remap configure"
+                );
+                let next = c.events.last_configure.unwrap();
+                assert_ne!(next, serial);
+                serial = next;
+                assert_eq!(c.events.sizes.len(), before + 1);
+                assert_eq!(c.events.sizes.last(), Some(&size));
+                assert_eq!(c.events.activated, active);
+                // 分派 configure 时已排队 ACK，下一屏障确认服务端已处理。
+                for _ in 0..8 {
+                    assert!(c.sync_frames(&mut d, &mut s).is_empty());
+                }
+                if round == 1 {
+                    surface.attach(None, 0, 0);
+                    surface.commit();
+                }
+                surface.commit();
+                c.request_frames(&surface, &[21, 22]);
+                assert!(c.sync_frames(&mut d, &mut s).is_empty());
+                s.sync_layout_and_configure();
+                submitted_frame(&mut s);
+                assert!(c.sync_frames(&mut d, &mut s).is_empty());
+                assert!(s.windows[&id].explicitly_unmapped);
+                assert_eq!(c.events.configures, before + 1);
+
+                let next_pixel = c.test_pixel();
+                surface.attach(Some(&next_pixel), 0, 0);
+                surface.commit();
+                assert!(c.sync_frames(&mut d, &mut s).is_empty());
+                assert!(!s.windows[&id].explicitly_unmapped);
+                assert!(s.windows[&id].pending_buffer.is_some());
+                submitted_frame(&mut s);
+                let expected: &[u32] = if round == 0 { &[21, 22] } else { &[20, 21, 22] };
+                assert_eq!(c.sync_frames(&mut d, &mut s), expected);
+                submitted_frame(&mut s);
+                assert!(c.sync_frames(&mut d, &mut s).is_empty());
+                assert_eq!(c.events.configures, before + 1);
+                assert_eq!(s.core.compositor.focus, focus);
+                assert_eq!(s.surface_to_window, roots);
+                assert_eq!(s.toplevel_to_window, roles);
+                assert_eq!(
+                    s.core
+                        .compositor
+                        .current_workspace()
+                        .unwrap()
+                        .slot_window(focus.slot),
+                    Some(id)
+                );
+            }
+        }
+
+        #[test]
+        fn remap_disconnect_drops_pending_handshake_and_callbacks() {
+            let (mut d, mut s) = server();
+            let mut c = TestClient::connect(&mut d, &mut s);
+            let w = c.frame_window(&mut d, &mut s);
+            let id = s.core.compositor.focus.window.unwrap();
+            let pixel = c.test_pixel();
+            w.0.attach(Some(&pixel), 0, 0);
+            w.0.commit();
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            assert!(s.windows[&id].pending_buffer.is_some());
+            w.0.attach(None, 0, 0);
+            c.request_frames(&w.0, &[1]);
+            assert!(c.sync_frames(&mut d, &mut s).is_empty());
+            assert_eq!(s.windows[&id].pending_callbacks.len(), 1);
+            drop((pixel, w, c));
+            for _ in 0..8 {
+                d.dispatch_clients(&mut s).unwrap();
+                s.prune_disconnected_windows();
+                if !s.windows.contains_key(&id) {
+                    break;
+                }
+            }
+            assert!(!s.windows.contains_key(&id) && !s.core.registry.is_alive(id));
+            assert!(!s.surface_to_window.values().any(|v| *v == id));
+            assert!(!s.toplevel_to_window.values().any(|v| *v == id));
+            let mut other = TestClient::connect(&mut d, &mut s);
+            let replacement = other.frame_window(&mut d, &mut s);
+            assert_ne!(s.core.compositor.focus.window, Some(id));
+            other.request_frames(&replacement.0, &[2]);
+            assert!(other.sync_frames(&mut d, &mut s).is_empty());
+            assert_eq!(other.events.configures, 1);
+            submitted_frame(&mut s);
+            assert_eq!(other.sync_frames(&mut d, &mut s), [2]);
         }
 
         #[test]
