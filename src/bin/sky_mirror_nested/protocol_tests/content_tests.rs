@@ -488,6 +488,34 @@ fn popup_reuses_a_busy_buffer_without_retaining_each_replacement() {
 }
 
 #[test]
+fn subsurface_role_rejects_xdg_wrapper_at_creation() {
+    for removed in [false, true] {
+        let mut t = Tree::new();
+        if removed {
+            t.role.destroy();
+            t.sync();
+        }
+        let q = t.c.queue.handle();
+        let shell = t.c.events.shell.as_ref().unwrap();
+        let wm_id = wayland_client::Proxy::id(shell).protocol_id();
+        // 不请求 toplevel 或 popup。单独的包装请求就应在原 wm_base 上报错。
+        let _invalid = shell.get_xdg_surface(&t.x, &q, ());
+        t.c.conn.display().sync(&q, CallbackTag::Barrier(0));
+        t.c.conn.flush().unwrap();
+        t.d.dispatch_clients(&mut t.s).unwrap();
+        t.s.flush_content_pointer();
+        let _ = t.d.backend().flush(Some(t.c.server_id.clone()));
+        let _ = t.c.conn.prepare_read().unwrap().read();
+        let err = t.c.conn.protocol_error().expect("expected role error");
+        assert_eq!(err.code, 0);
+        assert_eq!(err.object_interface, "xdg_wm_base");
+        assert_eq!(err.object_id, wm_id);
+        let mut other = TestClient::connect(&mut t.d, &mut t.s);
+        let _ok = other.frame_window(&mut t.d, &mut t.s);
+    }
+}
+
+#[test]
 fn shared_buffer_waits_for_final_user() {
     let mut t = Tree::new();
     let (b, releases) = t.pixels(40, 24, 0x00ff00);

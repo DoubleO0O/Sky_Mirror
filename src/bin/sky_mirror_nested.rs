@@ -2596,7 +2596,69 @@ mod linux_nested {
     }
 
     smithay::delegate_shm!(NestedCompositor);
-    smithay::delegate_xdg_shell!(NestedCompositor);
+    // Smithay 0.7 直到具体赋角时才检查冲突。子面角色随 wl_surface 存续，
+    // 即使父关系已解除，也必须在请求 XDG 包装时向原 wm_base 报错。
+    mod xdg_roles {
+        use super::*;
+        use smithay::{
+            reexports::{
+                wayland_protocols::xdg::shell::server::{
+                    xdg_popup::XdgPopup,
+                    xdg_positioner::XdgPositioner,
+                    xdg_surface::XdgSurface,
+                    xdg_toplevel::XdgToplevel,
+                    xdg_wm_base::{self, XdgWmBase},
+                },
+                wayland_server::{DataInit, Dispatch, delegate_dispatch, delegate_global_dispatch},
+            },
+            wayland::{
+                compositor::{SUBSURFACE_ROLE, get_role},
+                shell::xdg::{
+                    XdgPositionerUserData, XdgShellSurfaceUserData, XdgSurfaceUserData,
+                    XdgWmBaseUserData,
+                },
+            },
+        };
+
+        delegate_global_dispatch!(NestedCompositor: [XdgWmBase: ()] => XdgShellState);
+        delegate_dispatch!(NestedCompositor: [XdgPositioner: XdgPositionerUserData] => XdgShellState);
+        delegate_dispatch!(NestedCompositor: [XdgSurface: XdgSurfaceUserData] => XdgShellState);
+        delegate_dispatch!(NestedCompositor: [XdgPopup: XdgShellSurfaceUserData] => XdgShellState);
+        delegate_dispatch!(NestedCompositor: [XdgToplevel: XdgShellSurfaceUserData] => XdgShellState);
+
+        impl Dispatch<XdgWmBase, XdgWmBaseUserData> for NestedCompositor {
+            fn request(
+                state: &mut Self,
+                client: &Client,
+                wm: &XdgWmBase,
+                request: xdg_wm_base::Request,
+                data: &XdgWmBaseUserData,
+                handle: &DisplayHandle,
+                init: &mut DataInit<'_, Self>,
+            ) {
+                let conflict = matches!(&request, xdg_wm_base::Request::GetXdgSurface { surface, .. }
+                    if get_role(surface) == Some(SUBSURFACE_ROLE));
+                // New 必须初始化一次。此版本仅登记弱引用，不会创窗或发送 configure。
+                <XdgShellState as Dispatch<_, _, Self>>::request(
+                    state, client, wm, request, data, handle, init,
+                );
+                if conflict {
+                    wm.post_error(
+                        xdg_wm_base::Error::Role,
+                        "surface already has a subsurface role",
+                    );
+                }
+            }
+            fn destroyed(
+                state: &mut Self,
+                client: WlClientId,
+                wm: &XdgWmBase,
+                data: &XdgWmBaseUserData,
+            ) {
+                <XdgShellState as Dispatch<_, _, Self>>::destroyed(state, client, wm, data);
+            }
+        }
+    }
     smithay::delegate_xdg_decoration!(NestedCompositor);
     smithay::delegate_seat!(NestedCompositor);
     smithay::delegate_output!(NestedCompositor);
