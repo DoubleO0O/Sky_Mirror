@@ -211,3 +211,67 @@ fn repeated_unlatched_images_release_superseded_shm() {
     );
     assert_eq!(counts[15].0.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn superseding_a_parent_retires_only_unreachable_descendant_images() {
+    // R 暂停，P 与可选的 M 每轮都提交，合并被替代的依赖，所有帧请求仍有序。
+    for (extra, frames) in [(false, true), (true, false), (true, true)] {
+        let mut t = Tree::new();
+        let q = t.c.queue.handle();
+        let make = || {
+            t.c.events
+                .compositor
+                .as_ref()
+                .unwrap()
+                .create_surface(&q, ())
+        };
+        let mid = make();
+        let leaf = make();
+        let _m = t.sub.get_subsurface(&mid, &t.x, &q, TestPixel);
+        let _l = t
+            .sub
+            .get_subsurface(&leaf, if extra { &mid } else { &t.x }, &q, TestPixel);
+        let mut counts = Vec::new();
+        for i in 0..64 {
+            let (b, r) = t.pixels(4, 4, i);
+            leaf.attach(Some(&b), 0, 0);
+            if frames {
+                leaf.frame(&q, CallbackTag::Frame(i + 1));
+            }
+            leaf.commit();
+            if extra {
+                mid.commit();
+            }
+            t.x.commit();
+            assert!(t.sync().is_empty());
+            counts.push(r);
+        }
+        assert_eq!(
+            counts
+                .iter()
+                .map(|r| r.0.load(Ordering::Relaxed))
+                .sum::<usize>(),
+            63
+        );
+        assert_eq!(counts.last().unwrap().0.load(Ordering::Relaxed), 0);
+        t.root.commit();
+        assert!(t.sync().is_empty());
+        let root = t.s.windows.values().next().unwrap().toplevel.wl_surface();
+        let child = |s: &WlSurface| smithay::wayland::compositor::get_children(s).pop().unwrap();
+        let x = child(root);
+        let leaf = if extra { child(&child(&x)) } else { child(&x) };
+        let requests = content::ready_frames(&leaf);
+        assert_eq!(requests.len(), if frames { 64 } else { 0 });
+        for cb in requests {
+            cb.done(42);
+        }
+        assert_eq!(
+            t.sync(),
+            if frames {
+                (1..=64).collect()
+            } else {
+                Vec::new()
+            }
+        );
+    }
+}

@@ -126,6 +126,44 @@ pub(super) fn root_of(s: &WlSurface) -> WlSurface {
     root
 }
 
+impl Update {
+    // 保留后一次状态和先前尚未被替换的图。合并时旧回调必须在前。
+    fn inherit(&mut self, mut old: Self) {
+        self.attach = self.attach.take().or(old.attach);
+        old.frames.append(&mut self.frames);
+        self.frames = old.frames;
+    }
+}
+
+/// 父更新被合并后，相邻两次父提交之间不再存在可见边界。只有两段各自
+/// 采纳了不同子更新时才向下合并。更早的父、尚未被采纳的后续子提交均不动。
+fn fold_dependency(s: &WlSurface, old: u64, new: u64) {
+    let local = node(s);
+    let mut n = local.borrow_mut();
+    let Some(index) = n.queued_position.iter().position(|(i, _)| *i == old) else {
+        return;
+    };
+    let prior = index
+        .checked_sub(1)
+        .map(|i| n.queued_position[i].0)
+        .unwrap_or(0);
+    n.queued_position.remove(index);
+    let Some(i) = n.cached.partition_point(|u| u.serial <= old).checked_sub(1) else {
+        return;
+    };
+    if n.cached[i].serial <= prior || n.cached.get(i + 1).is_none_or(|u| u.serial > new) {
+        return;
+    }
+    let dropped = n.cached.remove(i).unwrap();
+    let old = dropped.serial;
+    let new = n.cached[i].serial;
+    n.cached[i].inherit(dropped);
+    drop(n);
+    for child in get_children(s) {
+        fold_dependency(&child, old, new);
+    }
+}
+
 /// 0.7 的 place_above/below 直接改变树序，position 又可能先随 desync 子提交更新。
 /// 仅在直接父真的 commit 时取一次带父占位的顺序。同步父还要等祖先生效。
 fn latch_children(parent: &WlSurface, serial: u64, replaced: Option<u64>) {
@@ -158,13 +196,11 @@ fn latch_children(parent: &WlSurface, serial: u64, replaced: Option<u64>) {
     };
     for (i, (s, offset)) in layers.into_iter().enumerate() {
         if s != *parent {
+            if let Some(old) = replaced {
+                fold_dependency(&s, old, serial);
+            }
             let local = node(&s);
             let mut n = local.borrow_mut();
-            if let Some(seq) = replaced
-                && n.queued_position.back().is_some_and(|(old, _)| *old == seq)
-            {
-                n.queued_position.pop_back();
-            }
             if let Some(u) = n.cached.back_mut() {
                 u.locked = true;
             }
@@ -232,11 +268,9 @@ impl NestedCompositor {
         };
         let mut replaced = None;
         if n.cached.back().is_some_and(|old| !old.locked) {
-            let mut old = n.cached.pop_back().unwrap();
+            let old = n.cached.pop_back().unwrap();
             replaced = Some(old.serial);
-            u.attach = u.attach.or(old.attach);
-            old.frames.append(&mut u.frames);
-            u.frames = old.frames;
+            u.inherit(old);
         }
         n.cached.push_back(u);
         latch_children(s, self.content_serial, replaced);
@@ -811,4 +845,9 @@ impl Mapping {
     pub(super) fn displacement(self, delta: Pt) -> Pt {
         self.local(delta) - self.local(Pt::default())
     }
+}
+
+#[cfg(test)]
+pub(super) fn ready_frames(s: &WlSurface) -> Vec<WlCallback> {
+    std::mem::take(&mut node(s).borrow_mut().ready)
 }
