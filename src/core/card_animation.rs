@@ -287,14 +287,15 @@ impl SlotAnimation {
     }
 
     fn sample_layers(self) -> [LayerSnapshot; 2] {
+        let progress = self.progress();
         [
             LayerSnapshot {
                 window_id: self.from_window,
-                values: self.from.sample(self.progress()),
+                values: self.from.sample(progress),
             },
             LayerSnapshot {
                 window_id: self.to_window,
-                values: self.to.sample(self.progress()),
+                values: self.to.sample(progress),
             },
         ]
     }
@@ -728,34 +729,67 @@ impl CardAnimationEngine {
         fallback_window: u64,
         target_rect: AnimRect,
     ) -> Vec<CardLayerTransform> {
-        let target_rect = sanitize_rect(target_rect);
+        let (first, second) = self.slot_layers(slot, fallback_window, |id| {
+            self.sample_window_rect(id, target_rect)
+        });
+        match second {
+            Some(second) => vec![first, second],
+            None => vec![first],
+        }
+    }
+
+    /// 帧内按槽采样，直接迭代一或两层。未知离场窗跟随活动窗的当前矩形。
+    pub(crate) fn sample_frame_slot(
+        &self,
+        slot: u8,
+        active: u64,
+        target_rect: AnimRect,
+    ) -> impl Iterator<Item = CardLayerTransform> {
+        let active_rect = self.sample_window_rect(active, target_rect);
+        let (first, second) = self.slot_layers(slot, active, |id| {
+            if id == active {
+                active_rect
+            } else {
+                self.sample_window_rect(id, active_rect)
+            }
+        });
+        std::iter::once(first).chain(second)
+    }
+
+    // 两个入口共享变换与层序，分别决定没有布局记录时使用哪个回退矩形。
+    fn slot_layers(
+        &self,
+        slot: u8,
+        fallback_window: u64,
+        rect_for: impl Fn(u64) -> AnimRect,
+    ) -> (CardLayerTransform, Option<CardLayerTransform>) {
         let Some(animation) = self.slot_animations.get(&slot).copied() else {
-            return vec![CardLayerTransform {
+            let card = CardLayerTransform {
                 window_id: fallback_window,
-                rect: self.sample_window_rect(fallback_window, target_rect),
+                rect: rect_for(fallback_window),
                 offset_x: 0.0,
                 offset_y: 0.0,
                 scale: 1.0,
                 opacity: 1.0,
                 z_order: 0,
-            }];
+            };
+            return (card, None);
         };
 
-        let mut layers = animation
-            .sample_layers()
-            .into_iter()
-            .map(|layer| CardLayerTransform {
-                window_id: layer.window_id,
-                rect: self.sample_window_rect(layer.window_id, target_rect),
-                offset_x: layer.values.offset_x,
-                offset_y: layer.values.offset_y,
-                scale: layer.values.scale,
-                opacity: layer.values.opacity,
-                z_order: layer.values.z_order,
-            })
-            .collect::<Vec<_>>();
-        layers.sort_by_key(|layer| layer.z_order);
-        layers
+        let [a, b] = animation.sample_layers().map(|layer| CardLayerTransform {
+            window_id: layer.window_id,
+            rect: rect_for(layer.window_id),
+            offset_x: layer.values.offset_x,
+            offset_y: layer.values.offset_y,
+            scale: layer.values.scale,
+            opacity: layer.values.opacity,
+            z_order: layer.values.z_order,
+        });
+        if a.z_order > b.z_order {
+            (b, Some(a))
+        } else {
+            (a, Some(b))
+        }
     }
 
     /// 返回窗口当前帧的布局矩形。
@@ -1039,6 +1073,25 @@ mod tests {
         assert!(transform.offset_y.is_finite());
         assert!(transform.scale.is_finite());
         assert!(transform.opacity.is_finite());
+    }
+
+    #[test]
+    fn frame_sampling_resolves_both_flip_ids_and_keeps_equal_z_order() {
+        let mut engine = CardAnimationEngine::new();
+        for id in [1, 2, 9] {
+            let x = id as f32;
+            engine.set_layout_target(id, AnimRect { x, ..TARGET_RECT });
+        }
+        engine.trigger_card_flip(0, 1, 2, CardFlipDirection::Next, TARGET_RECT);
+
+        // 活动窗不属于翻卡的任一端。两端都应沿用自己的矩形，等高时保留原序。
+        for (z, expected) in [(1, [(1, 1.0), (2, 2.0)]), (2, [(2, 2.0), (1, 1.0)])] {
+            let flip = engine.slot_animations.get_mut(&0).unwrap();
+            flip.from.start.z_order = z;
+            let layers = engine.sample_frame_slot(0, 9, TARGET_RECT);
+            let positions = layers.map(|card| (card.window_id, card.rect.x));
+            assert!(positions.eq(expected));
+        }
     }
 
     #[test]

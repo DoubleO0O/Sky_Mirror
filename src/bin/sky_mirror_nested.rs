@@ -1627,8 +1627,7 @@ mod linux_nested {
                     });
                     continue;
                 }
-                let target_rect = self.anim.sample_window_rect(*active_win, rect);
-                for card in self.anim.sample_slot_cards(*slot, *active_win, target_rect) {
+                for card in self.anim.sample_frame_slot(*slot, *active_win, rect) {
                     if card.opacity > 0.0 {
                         include(card.window_id);
                     }
@@ -4154,6 +4153,41 @@ mod linux_nested {
             assert_eq!(c.sync_frames(&mut d, &mut s), [301]);
             submitted_frame(&mut s);
             assert!(c.sync_frames(&mut d, &mut s).is_empty());
+        }
+
+        #[test]
+        fn frame_sampling_uses_active_layout_only_for_missing_rects() {
+            let (_display, mut s) = server();
+            s.config.animation.enabled = true;
+            let raw = Rect {
+                x: 128,
+                y: 0,
+                width: 300,
+                height: 200,
+            };
+            let goal = rect_to_anim(raw);
+            for (outgoing, expected_x) in [(None, 112.0), (Some(16.0), 16.0), (Some(80.0), 72.0)] {
+                s.anim = CardAnimationEngine::new();
+                s.anim.set_layout_target(2, AnimRect { x: 0.0, ..goal });
+                s.anim.set_layout_target(2, goal);
+                if let Some(x) = outgoing {
+                    s.anim.set_layout_target(1, AnimRect { x: 16.0, ..goal });
+                    s.anim.set_layout_target(1, AnimRect { x, ..goal });
+                }
+                s.anim
+                    .trigger_card_flip(0, 1, 2, CardFlipDirection::Next, goal);
+                s.anim.tick(0.1);
+
+                // 帧内缺失的离场矩形跟随活动窗插值，公开接口仍按调用方指定的原始矩形回退。
+                let mut layers = Vec::new();
+                let ids =
+                    s.visit_frame_cards(&[(0, 2, raw)], |c| layers.push((c.window_id, c.rect.x)));
+                assert_eq!(ids.as_slice(), &[2, 1]);
+                assert_eq!(layers, [(1, expected_x), (2, 112.0)]);
+                let public = s.anim.sample_slot_cards(0, 2, goal);
+                assert_eq!(public[0].rect.x, outgoing.map_or(128.0, |_| expected_x));
+                assert_eq!(public[1].rect.x, 112.0);
+            }
         }
 
         #[test]
