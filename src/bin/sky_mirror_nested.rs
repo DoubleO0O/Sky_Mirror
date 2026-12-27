@@ -804,7 +804,9 @@ mod linux_nested {
 
         fn sync_pointer_focus(&mut self) {
             self.revoke_stale_click(None);
-            self.retarget_pointer(None);
+            if !self.retarget_after_dispatch {
+                self.retarget_pointer(None);
+            }
         }
 
         fn retarget_pointer(&mut self, pressed_on: Option<PointerTarget>) {
@@ -1972,8 +1974,9 @@ mod linux_nested {
                 .compositor_state
         }
 
-        fn new_subsurface(&mut self, _: &WlSurface, _: &WlSurface) {
+        fn new_subsurface(&mut self, surface: &WlSurface, _: &WlSurface) {
             self.subsurface_roles += 1;
+            self.adopt_content(surface);
         }
 
         fn commit(&mut self, surface: &WlSurface) {
@@ -2347,12 +2350,22 @@ mod linux_nested {
                 handle: &DisplayHandle,
                 init: &mut DataInit<'_, Self>,
             ) {
-                let unlock = matches!(request, wl_subsurface::Request::SetDesync)
+                let desync = match request {
+                    wl_subsurface::Request::SetDesync => Some(true),
+                    wl_subsurface::Request::SetSync => Some(false),
+                    _ => None,
+                };
+                let unlock = desync == Some(true)
                     && smithay::wayland::compositor::is_sync_subsurface(data.surface());
                 <CompositorState as Dispatch<_, _, Self>>::request(
                     state, client, role, request, data, handle, init,
                 );
                 let s = data.surface();
+                if let Some(mode) = desync
+                    && s.is_alive()
+                {
+                    state.content_mode(s, mode);
+                }
                 if unlock
                     && s.is_alive()
                     && state.content_root(s).is_some()
@@ -2370,7 +2383,7 @@ mod linux_nested {
                 let s = data.surface();
                 state.subsurface_roles = state.subsurface_roles.saturating_sub(1);
                 if s.is_alive() {
-                    state.detached_content(s, false);
+                    state.detached_content(s);
                 }
                 <CompositorState as Dispatch<_, _, Self>>::destroyed(state, client, role, data);
             }
@@ -2498,7 +2511,7 @@ mod linux_nested {
                 }
                 if p.with_grab(|s, g| s == serial && g.is::<DnDGrab<Self>>()) == Some(true) {
                     self.cancel_pointer_buttons(&p);
-                    if self.host_focused {
+                    if self.host_focused && !self.retarget_after_dispatch {
                         let under = self
                             .surface_under(self.pointer_location)
                             .filter(|(s, _)| !in_destroyed_tree(self, s));
@@ -2565,10 +2578,10 @@ mod linux_nested {
                 s: &WlSurface,
                 data: &SurfaceUserData,
             ) {
-                let ordinary = smithay::wayland::compositor::get_parent(s).is_some()
-                    && state.content_root(s).is_some();
-                if ordinary {
-                    state.detached_content(s, true);
+                if smithay::wayland::compositor::get_parent(s).is_some()
+                    && state.drag_owner(s).is_some()
+                {
+                    state.detached_content(s);
                 } else {
                     state.before_drag_destroy(s.id());
                     state.revoke_content_press(&s.id());
@@ -2585,7 +2598,69 @@ mod linux_nested {
     }
 
     smithay::delegate_shm!(NestedCompositor);
-    smithay::delegate_xdg_shell!(NestedCompositor);
+    // Smithay 0.7 直到具体赋角时才检查冲突。子面角色随 wl_surface 存续，
+    // 即使父关系已解除，也必须在请求 XDG 包装时向原 wm_base 报错。
+    mod xdg_roles {
+        use super::*;
+        use smithay::{
+            reexports::{
+                wayland_protocols::xdg::shell::server::{
+                    xdg_popup::XdgPopup,
+                    xdg_positioner::XdgPositioner,
+                    xdg_surface::XdgSurface,
+                    xdg_toplevel::XdgToplevel,
+                    xdg_wm_base::{self, XdgWmBase},
+                },
+                wayland_server::{DataInit, Dispatch, delegate_dispatch, delegate_global_dispatch},
+            },
+            wayland::{
+                compositor::{SUBSURFACE_ROLE, get_role},
+                shell::xdg::{
+                    XdgPositionerUserData, XdgShellSurfaceUserData, XdgSurfaceUserData,
+                    XdgWmBaseUserData,
+                },
+            },
+        };
+
+        delegate_global_dispatch!(NestedCompositor: [XdgWmBase: ()] => XdgShellState);
+        delegate_dispatch!(NestedCompositor: [XdgPositioner: XdgPositionerUserData] => XdgShellState);
+        delegate_dispatch!(NestedCompositor: [XdgSurface: XdgSurfaceUserData] => XdgShellState);
+        delegate_dispatch!(NestedCompositor: [XdgPopup: XdgShellSurfaceUserData] => XdgShellState);
+        delegate_dispatch!(NestedCompositor: [XdgToplevel: XdgShellSurfaceUserData] => XdgShellState);
+
+        impl Dispatch<XdgWmBase, XdgWmBaseUserData> for NestedCompositor {
+            fn request(
+                state: &mut Self,
+                client: &Client,
+                wm: &XdgWmBase,
+                request: xdg_wm_base::Request,
+                data: &XdgWmBaseUserData,
+                handle: &DisplayHandle,
+                init: &mut DataInit<'_, Self>,
+            ) {
+                let conflict = matches!(&request, xdg_wm_base::Request::GetXdgSurface { surface, .. }
+                    if get_role(surface) == Some(SUBSURFACE_ROLE));
+                // New 必须初始化一次。此版本仅登记弱引用，不会创窗或发送 configure。
+                <XdgShellState as Dispatch<_, _, Self>>::request(
+                    state, client, wm, request, data, handle, init,
+                );
+                if conflict {
+                    wm.post_error(
+                        xdg_wm_base::Error::Role,
+                        "surface already has a subsurface role",
+                    );
+                }
+            }
+            fn destroyed(
+                state: &mut Self,
+                client: WlClientId,
+                wm: &XdgWmBase,
+                data: &XdgWmBaseUserData,
+            ) {
+                <XdgShellState as Dispatch<_, _, Self>>::destroyed(state, client, wm, data);
+            }
+        }
+    }
     smithay::delegate_xdg_decoration!(NestedCompositor);
     smithay::delegate_seat!(NestedCompositor);
     smithay::delegate_output!(NestedCompositor);
