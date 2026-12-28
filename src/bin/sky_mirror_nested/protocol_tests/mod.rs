@@ -2052,6 +2052,53 @@ mod keyboard_balance {
         );
     }
 
+    #[test]
+    fn layout_and_slot_shortcuts_balance_repeats_and_empty_slots() {
+        use LayoutMode::{Fullscreen, Grid, Split};
+
+        // 仅第一格有窗口。空槽、同槽和重复设定布局也要消费快捷键并同步一次。
+        let (mut d, mut s) = server();
+        let mut c = TestClient::connect(&mut d, &mut s);
+        let k = bind(&mut c);
+        let root = c.frame_window(&mut d, &mut s);
+        let id = s.core.compositor.focus.window.unwrap();
+        for (key, expected) in [
+            (XKB_KEY_F, Fullscreen),
+            (XKB_KEY_SPACE, Split),
+            (XKB_KEY_SPACE, Grid),
+            (XKB_KEY_SPACE, Fullscreen),
+            (XKB_KEY_L, Split),
+            (XKB_KEY_L, Grid),
+            (XKB_KEY_L, Fullscreen),
+            (XKB_KEY_S, Split),
+            (XKB_KEY_S, Split),
+            (XKB_KEY_G, Grid),
+            (XKB_KEY_G, Grid),
+            (XKB_KEY_1, Grid),
+            (XKB_KEY_2, Grid),
+            (XKB_KEY_3, Grid),
+            (XKB_KEY_4, Grid),
+        ] {
+            s.needs_redraw = false;
+            input(&mut s, &[(XKB_KEY_ALT_L, D), (key, D)]);
+            assert!(s.needs_redraw);
+            assert_eq!(s.consumed_shortcuts, HashSet::from([key]));
+
+            // 重复按下不能再切布局。先松 Alt 再松快捷键也不能漏放给客户端。
+            s.needs_redraw = false;
+            input(&mut s, &[(key, D), (XKB_KEY_ALT_L, U), (key, U)]);
+            assert!(!s.needs_redraw && s.consumed_shortcuts.is_empty());
+            let core = &s.core.compositor;
+            assert_eq!(core.current_workspace().unwrap().layout, expected);
+            assert_eq!((core.focus.slot, core.focus.window), (0, Some(id)));
+            c.sync_frames(&mut d, &mut s);
+            assert_eq!(keys(&c, &k).target.as_ref(), Some(&root.0));
+            assert!(keys(&c, &k).held.is_empty());
+            assert_eq!(c.events.key_edges, [(56, Down), (56, Up)]);
+            c.events.key_edges.clear();
+        }
+    }
+
     // 移窗成功与否都归合成器消费。用重绘标志区分首次同步和被过滤的重复按下。
     fn move_with_repeated_digit(s: &mut NestedCompositor, digit: u32) {
         input(s, &[(XKB_KEY_ALT_L, D), (XKB_KEY_SHIFT_L, D)]);
@@ -3484,6 +3531,62 @@ fn click_grab_keeps_chord_and_retargets_only_after_last_release() {
             "{b:?}"
         );
     }
+}
+
+#[test]
+fn cross_slot_right_click_preserves_the_pointer_origin() {
+    use wayland_client::WEnum::Value;
+    use wl_pointer::Event::{Button, Enter, Frame};
+
+    // 从左格移到右格，单纯悬停不切换键盘焦点。
+    let (mut d, mut s, mut clients, windows) = split_pointer_windows();
+    s.handle_pointer_motion((600., 120.).into(), 2);
+    let target = s.surface_under(s.pointer_location).unwrap();
+    assert_eq!((target.1.x, target.1.y), (408., 8.));
+    assert_eq!(s.core.compositor.focus.slot, 0);
+    for c in &mut clients {
+        c.sync_frames(&mut d, &mut s);
+    }
+    clients[0].events.pointer_events.clear();
+
+    // 切换焦点时命中原点不变，按下前不能额外插入 Motion 和 Frame。
+    s.handle_pointer_button(273, ButtonState::Pressed, 3);
+    assert_eq!(s.core.compositor.focus.slot, 1);
+    assert_eq!(s.click_start().unwrap().focus, Some(target));
+    s.handle_pointer_button(273, ButtonState::Released, 4);
+    assert!(s.click_start().is_none());
+    assert_key_target(&mut d, &mut s, &mut clients, Some(1));
+    assert!(clients[0].events.pointer_events.is_empty());
+    let events = &clients[1].events.pointer_events;
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                Enter {
+                    surface,
+                    surface_x: 192.,
+                    surface_y: 112.,
+                    ..
+                },
+                Frame,
+                Button {
+                    button: 273,
+                    state: Value(wl_pointer::ButtonState::Pressed),
+                    time: 3,
+                    ..
+                },
+                Frame,
+                Button {
+                    button: 273,
+                    state: Value(wl_pointer::ButtonState::Released),
+                    time: 4,
+                    ..
+                },
+                Frame
+            ] if surface == &windows[1].0
+        ),
+        "{events:?}"
+    );
 }
 
 #[test]
