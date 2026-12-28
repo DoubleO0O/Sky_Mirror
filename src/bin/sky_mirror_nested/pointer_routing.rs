@@ -219,8 +219,14 @@ impl NestedCompositor {
     }
 
     pub(super) fn handle_pointer_button(&mut self, button: u32, state: ButtonState, time: u32) {
+        let left_press = button == BTN_LEFT && state == ButtonState::Pressed;
+        let after_menu = left_press && self.take_popup_left_release();
         if self.revoke_stale_click(None) {
             self.retarget_pointer(None);
+        }
+        // 在旧债配平之后、任何早退或正常放键出账之前观察本次宿主边沿。
+        if button == BTN_LEFT && state == ButtonState::Released {
+            self.observe_popup_left_release();
         }
         let Some(pointer) = self.seat.get_pointer() else {
             return;
@@ -237,7 +243,7 @@ impl NestedCompositor {
             if (!pointer.is_grabbed() || self.owns_popup_pointer(&pointer))
                 && self.popup_under(self.pointer_location).is_none()
             {
-                if self.popup_owner().is_none() && self.begin_divider_drag(button) {
+                if self.begin_divider_drag(button, after_menu, &pointer) {
                     return;
                 }
                 if let Some((slot, target)) = self.toplevel_under(self.pointer_location)
@@ -270,6 +276,11 @@ impl NestedCompositor {
             }
             self.remember_press(serial, pointer.current_focus());
         }
+        let menu = if left_press {
+            self.popup_left_press(&pointer)
+        } else {
+            None
+        };
         pointer.button(
             self,
             &ButtonEvent {
@@ -280,6 +291,9 @@ impl NestedCompositor {
             },
         );
         pointer.frame(self);
+        if let Some(serial) = menu {
+            self.observe_popup_dismissal(&pointer, serial);
+        }
 
         // 正常末放先投原目标，再更新静止命中。同一点不额外发送 motion。
         if state == ButtonState::Released
@@ -326,8 +340,14 @@ impl NestedCompositor {
     }
 
     /// 若指针位于 Split 分割线抓取区内，进入拖拽状态。
-    fn begin_divider_drag(&mut self, button: u32) -> bool {
-        if !divider_press_allowed(button) || !self.is_split_layout() {
+    fn begin_divider_drag(
+        &mut self,
+        button: u32,
+        after_menu: bool,
+        pointer: &PointerHandle<Self>,
+    ) -> bool {
+        let menu = self.popup_owner().is_some();
+        if (menu && !after_menu) || !divider_press_allowed(button) || !self.is_split_layout() {
             return false;
         }
         let hit = hit_divider(
@@ -337,6 +357,10 @@ impl NestedCompositor {
             self.current_split_ratio(),
             DIVIDER_GRAB_WIDTH,
         );
+        // 只在此次按下确实命中时清退已结束的菜单，不提前触发整轮焦点同步。
+        if menu && (!hit || !self.finish_popup_for_divider(pointer)) {
+            return false;
+        }
         self.dragging_divider = hit;
         self.divider_drag_button = hit.then_some(button);
         hit

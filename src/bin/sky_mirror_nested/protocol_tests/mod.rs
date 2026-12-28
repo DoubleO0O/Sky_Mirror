@@ -2901,6 +2901,258 @@ fn pointer_cancel_menu_switch_balances_only_the_previous_owner() {
     );
 }
 
+// 在真实协议连接上以右键原号抓菜单，移到空白。保留未销毁的菜单角色，
+// 将同一轮内的后续宿主输入和显式 prune 分开控制。
+fn menu_over_gap(
+    d: &mut Display<NestedCompositor>,
+    s: &mut NestedCompositor,
+    a: &mut TestClient,
+    parent: &xdg_surface::XdgSurface,
+) {
+    use wl_pointer::Event::{Button, Frame, Leave};
+
+    s.handle_pointer_motion((100., 120.).into(), 1);
+    a.sync_frames(d, s);
+    a.events.pointer_events.clear();
+    s.handle_pointer_button(273, ButtonState::Pressed, 2);
+    a.sync_frames(d, s);
+    let [
+        Button {
+            serial,
+            button: 273,
+            ..
+        },
+        Frame,
+    ] = a.events.pointer_events[..]
+    else {
+        panic!("missing menu press")
+    };
+    let q = a.queue.handle();
+    let pos = a.events.shell.as_ref().unwrap().create_positioner(&q, ());
+    pos.set_size(64, 24);
+    pos.set_anchor_rect(4, 4, 20, 12);
+    let (surface, shell) = a.xdg_surface();
+    let popup = shell.get_popup(Some(parent), &pos, &q, ());
+    popup.grab(a.events.seat.as_ref().unwrap(), serial);
+    surface.commit();
+    a.sync_frames(d, s);
+    let p = s.seat.get_pointer().unwrap();
+    assert!(s.owns_popup_pointer(&p) && p.has_grab(serial.into()));
+    assert!(s.seat.get_keyboard().unwrap().has_grab(serial.into()));
+    a.events.pointer_events.clear();
+    s.handle_pointer_motion((1., 120.).into(), 3);
+    a.sync_frames(d, s);
+    assert!(matches!(
+        a.events.pointer_events.as_slice(),
+        [Leave { .. }, Frame]
+    ));
+    a.events.pointer_events.clear();
+}
+
+#[test]
+fn divider_after_ended_menu_matches_pruned_drag() {
+    use ButtonState::{Pressed, Released};
+    use wl_pointer::Event::{Button, Enter, Frame};
+    for prune in [true, false] {
+        for sync in [false, true] {
+            let (mut d, mut s, mut clients, (_, parent, _)) = split_pointer_pair();
+            menu_over_gap(&mut d, &mut s, &mut clients[0], &parent);
+            let p = s.seat.get_pointer().unwrap();
+            let k = s.seat.get_keyboard().unwrap();
+            s.handle_pointer_button(BTN_LEFT, Pressed, 4);
+            assert!(s.popup_owner().is_some() && !p.is_grabbed() && !k.is_grabbed());
+            if prune {
+                s.prune_disconnected_windows();
+            }
+            if sync {
+                for c in &mut clients {
+                    c.sync_frames(&mut d, &mut s);
+                }
+            }
+            s.handle_pointer_button(BTN_LEFT, Released, 5);
+            s.handle_pointer_motion((400., 120.).into(), 6);
+            assert!(s.seat_buttons.is_empty() && !p.is_grabbed());
+            assert_eq!(s.popup_owner().is_none(), prune);
+            assert_eq!(s.current_split_ratio(), 0.5);
+            // 原来同批这里会变成空起点 ClickGrab，分隔条没有收到新左按。
+            s.handle_pointer_button(BTN_LEFT, Pressed, 7);
+            assert_eq!(
+                s.divider_drag_button,
+                Some(BTN_LEFT),
+                "prune={prune} sync={sync}"
+            );
+            assert!(s.popup_owner().is_none() && !p.is_grabbed() && s.seat_buttons.is_empty());
+            if sync {
+                s.handle_pointer_button(273, Released, 8);
+                s.handle_pointer_button(BTN_LEFT, Pressed, 9);
+            }
+            s.handle_pointer_motion((420., 120.).into(), 10);
+            assert!(s.dragging_divider && s.seat_buttons.is_empty());
+            assert_eq!(s.current_split_ratio(), 0.525);
+            s.handle_pointer_button(BTN_LEFT, Released, 11);
+            if !sync {
+                s.handle_pointer_button(273, Released, 12);
+            }
+            assert!(!s.dragging_divider && s.divider_drag_button.is_none());
+            s.prune_disconnected_windows();
+            for c in &mut clients {
+                c.sync_frames(&mut d, &mut s);
+                assert!(c.events.pointer_events.is_empty());
+            }
+            assert_eq!(clients[0].events.popup_done, 1);
+            assert_eq!(clients[0].events.sizes.last(), Some(&(403, 584)));
+            assert_eq!(clients[1].events.sizes.last(), Some(&(365, 584)));
+            // 后续两个活端都能收新点击和键盘。旧右放不得混入。
+            for (i, x) in [200., 600.].into_iter().enumerate() {
+                s.handle_pointer_motion((x, 120.).into(), 13);
+                s.handle_pointer_button(BTN_LEFT, Pressed, 14);
+                s.handle_pointer_button(BTN_LEFT, Released, 15);
+                assert_key_target(&mut d, &mut s, &mut clients, Some(i));
+                assert!(matches!(
+                    clients[i].events.pointer_events.as_slice(),
+                    [
+                        Enter { .. },
+                        Frame,
+                        Button {
+                            button: BTN_LEFT,
+                            time: 14,
+                            ..
+                        },
+                        Frame,
+                        Button {
+                            button: BTN_LEFT,
+                            time: 15,
+                            ..
+                        },
+                        Frame
+                    ]
+                ));
+            }
+            assert_eq!(clients[0].events.popup_done, 1);
+        }
+    }
+}
+
+#[test]
+fn divider_requires_host_release_even_when_motion_drains_the_seat() {
+    use ButtonState::{Pressed, Released};
+    for (release, button, expected) in [
+        (false, BTN_LEFT, false),
+        (true, 274, false),
+        (true, BTN_LEFT, true),
+    ] {
+        let (mut d, mut s, [mut a, _b], (_, parent, _)) = split_pointer_pair();
+        menu_over_gap(&mut d, &mut s, &mut a, &parent);
+        s.handle_pointer_button(BTN_LEFT, Pressed, 4);
+        s.handle_pointer_motion((400., 120.).into(), 5);
+        assert!(s.seat_buttons.is_empty() && s.popup_owner().is_some());
+        // motion 已经内部配平，两条路径只区别是否收到真实宿主左放。
+        if release {
+            s.handle_pointer_button(BTN_LEFT, Released, 6);
+        }
+        s.handle_pointer_button(button, Pressed, 7);
+        assert_eq!(s.dragging_divider, expected);
+        assert_eq!(s.popup_owner().is_none(), expected);
+        s.handle_pointer_button(button, Released, 8);
+        s.handle_pointer_button(273, Released, 9);
+        s.prune_disconnected_windows();
+        a.sync_frames(&mut d, &mut s);
+        assert_eq!(a.events.popup_done, 1);
+    }
+}
+
+#[test]
+fn divider_rejects_second_release_after_an_intervening_click() {
+    use ButtonState::{Pressed, Released};
+    for (other, repeat) in [(273, false), (274, false), (273, true), (274, true)] {
+        let (mut d, mut s, [mut a, _b], (_, parent, _)) = split_pointer_pair();
+        menu_over_gap(&mut d, &mut s, &mut a, &parent);
+        s.handle_pointer_button(BTN_LEFT, Pressed, 4);
+        s.handle_pointer_button(273, Released, 5);
+        assert!(s.seat_buttons.is_empty() && s.popup_owner().is_some());
+
+        // 首次真实左放遇到另一把隐式抓。不得打断它，也不能再用孤立左放补领资格。
+        s.handle_pointer_button(other, Pressed, 6);
+        s.handle_pointer_button(BTN_LEFT, Released, 7);
+        assert_eq!(s.seat_buttons.as_slice(), &[other]);
+        assert_eq!(s.click_start().unwrap().button, other);
+        s.handle_pointer_button(other, Released, 8);
+        assert!(s.click_start().is_none() && s.seat_buttons.is_empty());
+        if repeat {
+            s.handle_pointer_button(BTN_LEFT, Released, 9);
+        }
+        s.handle_pointer_motion((400., 120.).into(), 10);
+        s.handle_pointer_button(BTN_LEFT, Pressed, 11);
+        assert!(!s.dragging_divider, "orphan release after {other}");
+        assert!(s.popup_owner().is_some() && s.click_start().is_some());
+        s.handle_pointer_button(BTN_LEFT, Released, 12);
+        s.prune_disconnected_windows();
+        a.sync_frames(&mut d, &mut s);
+        assert_eq!(a.events.popup_done, 1);
+        assert!(a.events.pointer_events.is_empty());
+    }
+}
+
+#[test]
+fn divider_does_not_borrow_a_menu_release() {
+    use ButtonState::{Pressed, Released};
+    #[derive(Debug)]
+    enum Case {
+        Active,
+        Held,
+        Miss,
+        Orphan,
+        Replaced,
+    }
+    use Case::*;
+    for case in [Active, Held, Miss, Orphan, Replaced] {
+        let (mut d, mut s, [mut a, mut b], (_, parent, _)) = split_pointer_pair();
+        menu_over_gap(&mut d, &mut s, &mut a, &parent);
+        if !matches!(case, Active | Orphan) {
+            s.handle_pointer_button(BTN_LEFT, Pressed, 4);
+            if !matches!(case, Held) {
+                s.handle_pointer_button(BTN_LEFT, Released, 5);
+            }
+        }
+        if matches!(case, Miss) {
+            // 下一次真实按下未命中，不得再借这次资格。
+            s.handle_pointer_button(BTN_LEFT, Pressed, 6);
+            assert!(s.click_start().is_some() && s.popup_owner().is_some());
+            s.handle_pointer_button(BTN_LEFT, Released, 7);
+        }
+        if matches!(case, Replaced) {
+            s.clear_host_focus();
+            s.restore_host_focus();
+            assert!(s.popup_owner().is_none());
+            menu_over_gap(&mut d, &mut s, &mut a, &parent);
+        }
+        if matches!(case, Orphan | Replaced) {
+            // 中键撤菜单，孤立的左放不能证明本代有左按。
+            s.handle_pointer_button(274, Pressed, 8);
+            s.handle_pointer_button(BTN_LEFT, Released, 9);
+        }
+        s.handle_pointer_motion((400., 120.).into(), 10);
+        assert!(s.popup_owner().is_some());
+        s.handle_pointer_button(BTN_LEFT, Pressed, 11);
+        assert!(
+            !s.dragging_divider && s.divider_drag_button.is_none(),
+            "{case:?}"
+        );
+        s.handle_pointer_motion((420., 120.).into(), 12);
+        assert_eq!(s.current_split_ratio(), 0.5);
+        s.handle_pointer_button(BTN_LEFT, Released, 13);
+        s.handle_pointer_button(273, Released, 14);
+        s.prune_disconnected_windows();
+        b.sync_frames(&mut d, &mut s);
+        assert!(
+            !b.events
+                .pointer_events
+                .iter()
+                .any(|e| matches!(e, wl_pointer::Event::Button { .. }))
+        );
+    }
+}
+
 #[test]
 fn pointer_cancel_does_not_take_over_an_active_drag() {
     use wl_pointer::Event::{Button, Frame};
