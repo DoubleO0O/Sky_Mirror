@@ -201,20 +201,17 @@ impl CompositorState {
             .or_else(|| visible.next())
     }
 
-    /// 仅预选具有固定可见槽范围的布局。全屏依赖焦点，留给正式布局。
-    /// 此处只读，写入仍经 FocusSlot 命令，不能代替完整布局或计算目标矩形。
-    pub(crate) fn tiled_visible_target(
-        &self,
-        previous: Option<WindowId>,
-    ) -> Option<(u8, WindowId)> {
+    /// 键焦已撤空时按正式布局的优先级只读解析后继，只为命中槽计算几何。
+    /// 不改焦点，也不能跳过仍占据可见槽的待删窗口。
+    pub(crate) fn visible_successor(&self) -> Option<WindowPlacement> {
         let ws = self.current_workspace()?;
-        let count: u8 = match ws.layout {
-            LayoutMode::Grid => 4,
-            LayoutMode::Split => 2,
-            LayoutMode::Fullscreen => return None,
-        };
-        let visible = (0..count).filter_map(|slot| ws.slot_window(slot).map(|id| (slot, id)));
-        self.visible_target(visible, previous)
+        let visible = LayoutEngine::visible_windows(ws, Some(self.focus.slot));
+        let target = self.visible_target(visible, None)?;
+        Some(LayoutEngine::placement(
+            ws,
+            self.current_output_size(),
+            target,
+        ))
     }
 
     /// 为当前 workspace 构建 SceneFrame。

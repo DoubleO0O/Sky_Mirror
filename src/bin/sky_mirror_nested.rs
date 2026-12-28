@@ -437,50 +437,32 @@ mod linux_nested {
         WithMenu(ObjectId, Serial),
     }
 
-    /// 仅记录上次完整配置中实际可见、单占且几何不依赖其他槽的窗口。
-    /// Grid / Split 的目标矩形完全由工作区、槽、输出、比例及内缩量决定。
+    /// 完整同步后的几何依据。关闭窗口会重算焦点，必须在关闭前拦截未同步的漂移。
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct PlacementStamp {
-        placed: WindowPlacement,
+    struct LayoutStamp {
+        focus: crate::core::focus::FocusState,
         layout: LayoutMode,
         output: OutputSize,
         gap: u32,
         split_ratio: Option<u32>,
+        slots: [crate::core::workspace::SlotStackSummary; 4],
     }
 
-    impl PlacementStamp {
-        fn capture(
-            ws: &crate::core::workspace::Workspace,
-            placed: WindowPlacement,
-            output: OutputSize,
-            gap: u32,
-        ) -> Option<Self> {
-            use crate::core::workspace::SlotContent;
-            let slot = ws.slots.get(placed.slot as usize)?;
-            if ws.id != placed.workspace
-                || slot.id != placed.slot
-                || !matches!(slot.content, SlotContent::Single(id) if id == placed.window)
-            {
-                return None;
-            }
-            let split_ratio = match ws.layout {
-                LayoutMode::Grid => None,
-                LayoutMode::Split if placed.slot < 2 => Some(ws.effective_split_ratio().to_bits()),
-                _ => return None,
-            };
-            Some(Self {
-                placed,
-                layout: ws.layout,
-                output,
-                gap,
-                split_ratio,
-            })
-        }
+    /// 可见单窗必须匹配原矩形。遮挡窗保留实际旧配置，揭示时尺寸允许合法变化。
+    #[derive(Clone, Copy)]
+    enum PlacementStamp {
+        Visible(WindowPlacement),
+        Hidden {
+            size: (i32, i32),
+            // 目标槽、遮挡槽及遮挡根。仅全屏允许跨槽遮挡。
+            cover: Option<(u8, u8, WindowId)>,
+        },
     }
 
     /// 提前发布机会和同代尾窗集合独立。只有最后一根通过身份复核后才允许结算。
     enum EarlyFocus {
-        Pending,
+        // 仅认可完整同步时可见、且经首删身份核验属于本批的遮挡根。
+        Pending { covers: [Option<WindowId>; 4] },
         Deferred,
         Published(ObjectId),
     }
@@ -558,6 +540,7 @@ mod linux_nested {
         toplevel_to_window: HashMap<ObjectId, WindowId>,
         cut_gate: Option<CutGate>,
         tail: Option<RemovalTail>,
+        layout_stamp: Option<LayoutStamp>,
 
         output_size: OutputSize,
         pointer_location: Point<f64, Logical>,
@@ -669,6 +652,7 @@ mod linux_nested {
                 toplevel_to_window: HashMap::new(),
                 cut_gate: None,
                 tail: None,
+                layout_stamp: None,
                 output_size: initial_size,
                 pointer_location: (0.0, 0.0).into(),
                 modifiers: ModifierState::default(),
@@ -792,7 +776,9 @@ mod linux_nested {
                 placed_sizes.push((win_id, Self::placement_size(rect)));
             }
 
+            self.layout_stamp = self.capture_layout();
             for (&win_id, managed) in &mut self.windows {
+                managed.placement_stamp = None;
                 if managed.window_id != win_id
                     || self.surface_to_window.get(&managed.surface_id) != Some(&win_id)
                     || self
@@ -805,14 +791,7 @@ mod linux_nested {
                 }
                 let placement = placements.iter().find(|p| p.window == win_id);
                 let placement_size = placement.map(|p| Self::placement_size(p.rect));
-                managed.placement_stamp = placement.and_then(|p| {
-                    PlacementStamp::capture(
-                        self.core.compositor.current_workspace()?,
-                        *p,
-                        size,
-                        self.config.theme.slot_gap_px,
-                    )
-                });
+
                 let is_focused = self.host_focused && focused_win == Some(win_id);
 
                 let decision = if let Some(bounds) = resized_bounds {
@@ -831,6 +810,28 @@ mod linux_nested {
                 if let Some(decision) = decision {
                     Self::publish_configuration(managed, decision);
                 }
+                if self.layout_stamp.is_none() {
+                    continue;
+                }
+                // 只有通过本轮角色与双向登记校验的窗可以留证。输出变化也会配置隐藏窗，
+                // 因此必须在配置之后记录旧尺寸，不能拿揭示目标的尺寸作历史凭据。
+                if let Some(&p) = placement {
+                    use crate::core::workspace::SlotContent;
+                    if let Some(ws) = self.core.compositor.current_workspace()
+                        && let Some(slot) = ws.slots.get(p.slot as usize)
+                        && slot.id == p.slot
+                        && matches!(slot.content, SlotContent::Single(id) if id == win_id)
+                    {
+                        managed.placement_stamp = Some(PlacementStamp::Visible(p));
+                    }
+                } else if let Some(size) = managed.last_configured_size
+                    && managed.last_configured_activated == Some(false)
+                {
+                    managed.placement_stamp = Some(PlacementStamp::Hidden { size, cover: None });
+                }
+            }
+            if self.layout_stamp.is_some() {
+                self.remember_covered(&placements);
             }
             self.reconcile_popups();
             self.sync_keyboard_focus();
@@ -882,36 +883,99 @@ mod linux_nested {
             managed.last_configured_activated = Some(decision.activated);
         }
 
-        // 仅在已撤空键焦、没有菜单和抓取时寻找目标，此时 previous 必为空。
-        // 按 Core 可见焦点规则先找可见请求，再取首个可见槽。隐藏槽不参与。
-        // 只读固定槽，无需执行完整布局或提前写 Core 焦点。
-        fn early_successor(&self) -> Option<(u8, WindowId, (i32, i32))> {
+        fn capture_layout(&self) -> Option<LayoutStamp> {
             let core = &self.core.compositor;
             let ws = core.current_workspace()?;
+            if core.focus.workspace != ws.id || self.output_size != core.current_output_size() {
+                return None;
+            }
+            // 摘要按数组顺序生成，遮挡根按槽号复核。两者错位时不能提前交接。
+            if ws
+                .slots
+                .iter()
+                .enumerate()
+                .any(|(i, slot)| slot.id as usize != i)
+            {
+                return None;
+            }
+            Some(LayoutStamp {
+                focus: core.focus,
+                layout: ws.layout,
+                output: self.output_size,
+                gap: self.config.theme.slot_gap_px,
+                split_ratio: (ws.layout == LayoutMode::Split)
+                    .then(|| ws.effective_split_ratio().to_bits()),
+                slots: ws.fixed_slot_stack_summaries(None),
+            })
+        }
+
+        // 全屏只认实际占屏根，其他布局只认同槽的可见栈顶。
+        // 按槽遍历成员一次，避免为每扇隐藏窗反复搜索深栈。
+        fn remember_covered(&mut self, placements: &[WindowPlacement]) {
+            use crate::core::workspace::SlotContent;
+            let Some(ws) = self.core.compositor.current_workspace() else {
+                return;
+            };
+            for slot in &ws.slots {
+                let cover = if ws.layout == LayoutMode::Fullscreen {
+                    placements.first()
+                } else {
+                    placements.iter().find(|p| p.slot == slot.id)
+                };
+                let Some(cover) = cover else { continue };
+                let members = match &slot.content {
+                    SlotContent::Empty => continue,
+                    SlotContent::Single(id) => std::slice::from_ref(id),
+                    SlotContent::Stack(stack) => stack.windows.as_slice(),
+                };
+                for &id in members {
+                    if id != cover.window
+                        && let Some(w) = self.windows.get_mut(&id)
+                        && let Some(PlacementStamp::Hidden { cover: witness, .. }) =
+                            &mut w.placement_stamp
+                    {
+                        *witness = Some((slot.id, cover.slot, cover.window));
+                    }
+                }
+            }
+        }
+
+        // 这里的可见目标已由 Core 在本次关闭后解析，不能再跳过无资格的槽顶去找下一窗。
+        fn early_successor(
+            &self,
+            mut placed: WindowPlacement,
+            covers: &[Option<WindowId>; 4],
+        ) -> Option<(i32, i32)> {
+            let id = placed.window;
+            let layout = self.layout_stamp.as_ref()?.layout;
             let keyboard = self.seat.get_keyboard()?;
             if !self.host_focused
                 || self.popup_owner().is_some()
                 || keyboard.is_grabbed()
                 || keyboard.current_focus().is_some()
-                || core.focus.workspace != ws.id
-                || self.output_size != core.current_output_size()
+                || self.layout_stamp != self.capture_layout()
             {
                 return None;
             }
-            let (slot, id) = core.tiled_visible_target(None)?;
             let w = self.pointer_window(id)?;
-            let stamp = w.placement_stamp?;
-            let placed = stamp.placed;
+            placed.rect = self.inset_rect(placed.rect);
             let size = Self::placement_size(placed.rect);
-            if placed.slot != slot
-                || placed.window != id
-                || PlacementStamp::capture(
-                    ws,
-                    placed,
-                    self.output_size,
-                    self.config.theme.slot_gap_px,
-                ) != Some(stamp)
-                || w.last_configured_size != Some(size)
+            let old_size = match w.placement_stamp? {
+                PlacementStamp::Visible(old) if old == placed => size,
+                PlacementStamp::Hidden {
+                    size,
+                    cover: Some((target_slot, cover_slot, by)),
+                } if target_slot == placed.slot
+                    && covers.get(cover_slot as usize) == Some(&Some(by))
+                    && (layout == LayoutMode::Fullscreen || target_slot == cover_slot)
+                    && !self.core.registry.is_alive(by)
+                    && !self.windows.contains_key(&by) =>
+                {
+                    size
+                }
+                _ => return None,
+            };
+            if w.last_configured_size != Some(old_size)
                 || w.last_configured_activated != Some(false)
                 || !w.remap_armed
                 || w.last_buffer_error.is_some()
@@ -923,34 +987,34 @@ mod linux_nested {
             {
                 return None;
             }
-            Some((slot, id, size))
+            Some(size)
         }
 
         fn publish_successor(&mut self) {
             let Some(tail) = &self.tail else { return };
-            if tail.remaining.is_empty() || !matches!(tail.early, EarlyFocus::Pending) {
+            let EarlyFocus::Pending { covers } = &tail.early else {
+                return;
+            };
+            if tail.remaining.is_empty() {
                 return;
             }
-            let target = self.early_successor();
+            // 原始焦点可能指向 Split 隐藏槽。只有解析出的可见根仍待删才保留重选机会。
+            let target = self.core.compositor.visible_successor();
+            if target.is_some_and(|p| tail.remaining.contains_key(&p.window)) {
+                return;
+            }
+            let eligible = target.and_then(|p| {
+                self.early_successor(p, covers)
+                    .map(|size| (p.slot, p.window, size))
+            });
             let Some(tail) = self.tail.as_mut() else {
                 return;
             };
-            let Some((slot, id, size)) = target else {
-                // 仍选中同代待删根时可等待下一个后继。活目标失去资格后只等尾部同步。
-                if self
-                    .core
-                    .compositor
-                    .focus
-                    .window
-                    .is_none_or(|id| !tail.remaining.contains_key(&id))
-                {
-                    tail.early = EarlyFocus::Deferred;
-                }
+            tail.early = EarlyFocus::Deferred;
+            let Some((slot, id, size)) = eligible else {
                 return;
             };
-            // 删除可使焦点落到 Split 隐藏槽。命令执行后再核目标，随后才允许
-            // 同一批内的 Seat、数据源和后续关闭请求观察到新的可见后继。
-            tail.early = EarlyFocus::Deferred;
+            // 先经 Core 命令校正并复核目标，成功后才允许配置、键焦和数据焦点对外生效。
             if self.core.compositor.focus.window != Some(id)
                 || self.core.compositor.focus.slot != slot
             {
@@ -1382,13 +1446,18 @@ mod linux_nested {
                             .is_some_and(|s| !s.id().is_null() && s.id().same_client_as(&cut.sid));
                         next = Some(RemovalTail {
                             owner: cut.client.clone(),
-                            remaining,
                             kind: cut.kind.clone(),
-                            early: if lost_key {
-                                EarlyFocus::Pending
+                            early: if lost_key && let Some(stamp) = self.layout_stamp {
+                                let covers = stamp.slots.map(|s| {
+                                    s.active_window.filter(|id| {
+                                        *id == cut.window || remaining.contains_key(id)
+                                    })
+                                });
+                                EarlyFocus::Pending { covers }
                             } else {
                                 EarlyFocus::Deferred
                             },
+                            remaining,
                         });
                     }
                 }
@@ -1557,7 +1626,22 @@ mod linux_nested {
                     println!("SKY_MIRROR_SMOKE_WINDOW_CLEANED window={win_id}");
                 }
             }
+            // 只允许本批经身份核验的 close 推进快照。外部漂移只取消早授，不消费余根。
+            let pending = self
+                .tail
+                .as_ref()
+                .is_some_and(|t| matches!(t.early, EarlyFocus::Pending { .. }));
+            let unchanged = pending
+                && self.layout_stamp.is_some()
+                && self.layout_stamp == self.capture_layout();
             self.core.close_window(win_id);
+            if pending {
+                self.layout_stamp = if unchanged {
+                    self.capture_layout()
+                } else {
+                    None
+                };
+            }
             self.needs_redraw = true;
         }
 
