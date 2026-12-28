@@ -36,6 +36,8 @@ pub mod integration_contract;
 pub mod keybinding;
 /// Workspace 到窗口矩形 placement 的纯布局计算。
 pub mod layout;
+/// 仅在启动时应用有存活窗口约束的会话快照。
+mod live_session;
 /// 当前输出尺寸及 resize 状态。
 pub mod output;
 /// SceneFrame 到 RenderFrame 的规划与 MockRenderer。
