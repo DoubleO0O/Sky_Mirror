@@ -2052,6 +2052,97 @@ mod keyboard_balance {
         );
     }
 
+    /// 四个比例键各自消费按放，重复按下不重排，端点上的新按下仍触发布局同步。
+    #[test]
+    fn relative_split_shortcuts_keep_physical_key_ownership() {
+        let (mut d, mut s) = server();
+        let mut c = TestClient::connect(&mut d, &mut s);
+        let k = bind(&mut c);
+        let _root = c.frame_window(&mut d, &mut s);
+
+        for (alt, first, second, step, endpoint) in [
+            (
+                XKB_KEY_ALT_L,
+                XKB_KEY_LEFT_BRACE,
+                XKB_KEY_MINUS,
+                -0.05_f32,
+                0.25,
+            ),
+            (
+                XKB_KEY_ALT_R,
+                XKB_KEY_RIGHT_BRACE,
+                XKB_KEY_EQUAL,
+                0.05,
+                0.75,
+            ),
+        ] {
+            // 同方向的两个物理键可以同时按住，先释放 Alt 也不能向客户端转发孤立释放。
+            s.core.adjust_split_ratio(0.5);
+            input(&mut s, &[(alt, D), (first, D)]);
+            let once = 0.5 + step;
+            assert_eq!(s.current_split_ratio().to_bits(), once.to_bits());
+            s.needs_redraw = false;
+            input(&mut s, &[(first, D)]);
+            assert!(!s.needs_redraw);
+            input(&mut s, &[(second, D)]);
+            assert_eq!(s.current_split_ratio().to_bits(), (once + step).to_bits());
+            assert_eq!(s.consumed_shortcuts, HashSet::from([first, second]));
+            input(&mut s, &[(alt, U), (first, U), (second, U)]);
+            assert!(s.consumed_shortcuts.is_empty());
+
+            s.core.adjust_split_ratio(endpoint);
+            s.needs_redraw = false;
+            input(&mut s, &[(alt, D), (second, D), (second, U), (alt, U)]);
+            assert!(s.needs_redraw);
+            assert_eq!(s.current_split_ratio(), endpoint);
+            c.sync_frames(&mut d, &mut s);
+            let modifier = alt - 8;
+            assert_eq!(
+                c.events.key_edges,
+                [
+                    (modifier, Down),
+                    (modifier, Up),
+                    (modifier, Down),
+                    (modifier, Up)
+                ]
+            );
+            c.events.key_edges.clear();
+            assert!(keys(&c, &k).held.is_empty());
+        }
+
+        // 普通按键已转发后补按 Alt，重复边沿不得夺走客户端的释放。
+        input(
+            &mut s,
+            &[
+                (XKB_KEY_MINUS, D),
+                (XKB_KEY_ALT_L, D),
+                (XKB_KEY_MINUS, D),
+                (XKB_KEY_MINUS, U),
+                (XKB_KEY_ALT_L, U),
+                (X, D),
+                (X, U),
+            ],
+        );
+        c.sync_frames(&mut d, &mut s);
+        assert_eq!(
+            c.events.key_edges,
+            [
+                (12, Down),
+                (56, Down),
+                (12, Up),
+                (56, Up),
+                (45, Down),
+                (45, Up)
+            ]
+        );
+        assert!(keys(&c, &k).held.is_empty());
+        assert_eq!(s.current_split_ratio(), 0.75);
+        s.clear_host_focus();
+        input(&mut s, &[(XKB_KEY_ALT_L, D), (XKB_KEY_MINUS, D)]);
+        assert_eq!(s.current_split_ratio(), 0.75);
+        assert!(s.consumed_shortcuts.is_empty());
+    }
+
     #[test]
     fn shortcut_switch_and_late_bind_inherit_only_forwarded_keys() {
         let (mut d, mut s) = server();

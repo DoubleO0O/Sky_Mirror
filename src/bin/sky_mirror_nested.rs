@@ -1013,32 +1013,13 @@ mod linux_nested {
                     self.needs_redraw = true;
                     true
                 }
-                XKB_KEY_LEFT_BRACE | XKB_KEY_MINUS => {
-                    let cur = self
-                        .core
-                        .compositor
-                        .current_workspace()
-                        .map(|w| w.effective_split_ratio())
-                        .unwrap_or(0.5);
-                    let next = (cur - 0.05).clamp(0.25, 0.75);
-                    self.core.adjust_split_ratio(next);
-                    println!(
-                        "[Sky Mirror] Split 比例: {:.0}% / {:.0}%",
-                        next * 100.0,
-                        (1.0 - next) * 100.0
-                    );
-                    self.sync_layout_and_configure();
-                    true
-                }
-                XKB_KEY_RIGHT_BRACE | XKB_KEY_EQUAL => {
-                    let cur = self
-                        .core
-                        .compositor
-                        .current_workspace()
-                        .map(|w| w.effective_split_ratio())
-                        .unwrap_or(0.5);
-                    let next = (cur + 0.05).clamp(0.25, 0.75);
-                    self.core.adjust_split_ratio(next);
+                XKB_KEY_LEFT_BRACE | XKB_KEY_MINUS | XKB_KEY_RIGHT_BRACE | XKB_KEY_EQUAL => {
+                    let delta = if matches!(keycode, XKB_KEY_LEFT_BRACE | XKB_KEY_MINUS) {
+                        -0.05
+                    } else {
+                        0.05
+                    };
+                    let next = self.core.adjust_split_ratio_by(delta);
                     println!(
                         "[Sky Mirror] Split 比例: {:.0}% / {:.0}%",
                         next * 100.0,

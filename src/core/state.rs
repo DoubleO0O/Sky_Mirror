@@ -29,7 +29,7 @@ use crate::{
         surface::{SurfaceId, SurfaceRegistry, SurfaceRole},
         validator::{StateValidator, ValidationReport},
         window::{WindowKind, WindowRegistry},
-        workspace::{DEFAULT_SPLIT_RATIO, LayoutMode, WindowId, Workspace},
+        workspace::{DEFAULT_SPLIT_RATIO, LayoutMode, WindowId, Workspace, clamp_split_ratio},
     },
 };
 
@@ -1261,6 +1261,16 @@ impl State {
         self.compositor.adjust_split_ratio(ratio);
     }
 
+    /// 从当前工作区的有效比例相对调节，返回用于显示的目标比例。
+    /// 工作区缺失时仍从默认比例计算目标，但不创建或修改任何工作区。
+    pub(crate) fn adjust_split_ratio_by(&mut self, delta: f32) -> f32 {
+        let Some(workspace) = self.compositor.current_workspace_mut() else {
+            return clamp_split_ratio(DEFAULT_SPLIT_RATIO + delta);
+        };
+        workspace.set_split_ratio(workspace.effective_split_ratio() + delta);
+        workspace.split_ratio
+    }
+
     /// 将当前 workspace 的 Split 比例恢复为默认值。
     pub fn reset_split_ratio(&mut self) {
         self.compositor.reset_split_ratio();
@@ -1521,6 +1531,78 @@ mod tests {
         assert_eq!(
             state.compositor.current_workspace().unwrap().split_ratio,
             0.5
+        );
+    }
+
+    /// 应先规范化原值，再逐次加减。用手定边界和旧快捷键表达式核对每一步的位值。
+    #[test]
+    fn relative_split_ratio_normalizes_before_each_step() {
+        let mut state = State::new();
+        for (raw, delta, expected) in [
+            (0.1, 0.05, 0.30_f32),
+            (0.9, -0.05, 0.70),
+            (0.25, -0.05, 0.25),
+            (0.75, 0.05, 0.75),
+            (f32::NAN, -0.05, 0.45),
+            (f32::NEG_INFINITY, 0.05, 0.55),
+            (f32::INFINITY, -0.05, 0.45),
+        ] {
+            state.compositor.workspaces[0].split_ratio = raw;
+            assert_eq!(
+                state.adjust_split_ratio_by(delta).to_bits(),
+                expected.to_bits()
+            );
+            assert_eq!(
+                state.compositor.workspaces[0].split_ratio.to_bits(),
+                expected.to_bits()
+            );
+        }
+
+        let mut expected = 0.523_f32;
+        state.adjust_split_ratio(expected);
+        for delta in [-0.05, -0.05, 0.05, 0.05, 0.05] {
+            expected = if delta < 0.0 {
+                (expected - 0.05).clamp(0.25, 0.75)
+            } else {
+                (expected + 0.05).clamp(0.25, 0.75)
+            };
+            assert_eq!(
+                state.adjust_split_ratio_by(delta).to_bits(),
+                expected.to_bits()
+            );
+        }
+    }
+
+    /// 稳定 ID 与下标无关。只改首个同 ID 工作区，非分屏也保留比例，缺区不写。
+    #[test]
+    fn relative_split_ratio_isolates_the_current_workspace() {
+        let mut state = State::new();
+        state.compositor.workspaces[1].id = 17;
+        state.compositor.workspaces[2].id = 17;
+        state.switch_workspace(17);
+        let focus = state.compositor.focus;
+        for layout in [LayoutMode::Fullscreen, LayoutMode::Grid, LayoutMode::Split] {
+            state.compositor.workspaces[1].layout = layout;
+            state.dispatch_action(Action::AdjustSplitRatio(0.5));
+            assert_eq!(state.adjust_split_ratio_by(0.05), 0.55);
+            assert_eq!(state.compositor.workspaces[1].split_ratio, 0.55);
+            assert_eq!(state.compositor.workspaces[1].layout, layout);
+            assert_eq!(state.compositor.focus, focus);
+        }
+        state.switch_workspace(0);
+        assert_eq!(state.adjust_split_ratio_by(-0.05), 0.45);
+        state.compositor.current_workspace = 99;
+        assert_eq!(state.adjust_split_ratio_by(-0.05), 0.45);
+        assert_eq!(state.adjust_split_ratio_by(0.05), 0.55);
+        assert_eq!(state.compositor.current_workspace, 99);
+        assert_eq!(
+            state
+                .compositor
+                .workspaces
+                .iter()
+                .map(|w| (w.id, w.split_ratio))
+                .collect::<Vec<_>>(),
+            [(0, 0.45), (17, 0.55), (17, 0.5)]
         );
     }
 
