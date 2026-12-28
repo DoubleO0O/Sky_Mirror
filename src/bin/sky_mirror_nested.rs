@@ -41,7 +41,7 @@ mod linux_nested {
     use runtime_socket::{Runtime, bind_wayland_socket};
     use std::{
         collections::{HashMap, HashSet},
-        io::ErrorKind,
+        io::{self, ErrorKind, Write},
         path::{Path, PathBuf},
         sync::Arc,
         time::{Duration, Instant},
@@ -2342,10 +2342,27 @@ mod linux_nested {
         watcher: &mut ConfigFileWatcher,
         last_state: &mut Option<ConfigFileState>,
     ) -> Option<SkyMirrorConfig> {
+        process_config_poll_with_diagnostics(
+            config_path,
+            watcher,
+            last_state,
+            io::stdout(),
+            io::stderr(),
+        )
+    }
+
+    /// 诊断写失败不能阻止交付已加载的配置，也不能打断文件状态的去重和恢复。
+    fn process_config_poll_with_diagnostics(
+        config_path: &Path,
+        watcher: &mut ConfigFileWatcher,
+        last_state: &mut Option<ConfigFileState>,
+        mut stdout: impl Write,
+        mut stderr: impl Write,
+    ) -> Option<SkyMirrorConfig> {
         let reload = watcher.poll();
         match &reload.state {
             ConfigFileState::Reloaded => {
-                println!("[Config] 已热重载配置: {}", config_path.display());
+                let _ = writeln!(stdout, "[Config] 已热重载配置: {}", config_path.display());
                 *last_state = Some(ConfigFileState::Reloaded);
                 Some(reload.config)
             }
@@ -2358,14 +2375,19 @@ mod linux_nested {
                             | ConfigFileState::ReadError { .. }
                     )
                 ) {
-                    println!("[Config] 配置文件已恢复有效内容: {}", config_path.display());
+                    let _ = writeln!(
+                        stdout,
+                        "[Config] 配置文件已恢复有效内容: {}",
+                        config_path.display()
+                    );
                 }
                 *last_state = Some(ConfigFileState::Unchanged);
                 None
             }
             ConfigFileState::Invalid { error } => {
                 if last_state.as_ref() != Some(&reload.state) {
-                    eprintln!(
+                    let _ = writeln!(
+                        stderr,
                         "[Config] 配置文件无效 ({}): {error}；保留旧配置",
                         config_path.display()
                     );
@@ -2375,7 +2397,8 @@ mod linux_nested {
             }
             ConfigFileState::Missing => {
                 if last_state.as_ref() != Some(&reload.state) {
-                    eprintln!(
+                    let _ = writeln!(
+                        stderr,
                         "[Config] 配置文件不存在 ({})；保留当前配置",
                         config_path.display()
                     );
@@ -2385,7 +2408,8 @@ mod linux_nested {
             }
             ConfigFileState::ReadError { error } => {
                 if last_state.as_ref() != Some(&reload.state) {
-                    eprintln!(
+                    let _ = writeln!(
+                        stderr,
                         "[Config] 读取配置文件失败 ({}): {error}；保留旧配置",
                         config_path.display()
                     );
@@ -2825,6 +2849,130 @@ mod linux_nested {
             assert!(process_config_poll(path, &mut watcher, &mut last_state).is_none());
             assert!(matches!(last_state, Some(ConfigFileState::Invalid { .. })));
             assert!((watcher.config().default_split_ratio - 0.62).abs() < 1e-6);
+        }
+
+        /// 使用真实断管，记录写入失败次数，避免跳过诊断也能通过测试。
+        struct BrokenDiagnostic {
+            pipe: io::PipeWriter,
+            failures: usize,
+        }
+
+        impl BrokenDiagnostic {
+            fn new() -> Self {
+                let (reader, pipe) = io::pipe().unwrap();
+                drop(reader);
+                Self { pipe, failures: 0 }
+            }
+        }
+
+        impl Write for BrokenDiagnostic {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let error = self.pipe.write(bytes).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+                self.failures += 1;
+                Err(error)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.pipe.flush()
+            }
+        }
+
+        fn check_config_diagnostics(broken: bool) {
+            use ConfigFileState::{Invalid, Missing, ReadError, Reloaded, Unchanged};
+            use std::fs;
+
+            let guard = TempFileGuard::new("poll");
+            let path = &guard.0;
+            let name = path.display();
+            fs::write(path, r#"{"default_width":701}"#).unwrap();
+            let mut watcher = ConfigFileWatcher::load(path);
+            assert_eq!(watcher.config().default_width, 701);
+            let mut last = None;
+            let valid = r#"{"default_width":923}"#;
+            let updated = SkyMirrorConfig::load_from_str(valid).unwrap();
+
+            // 每次检查两个流。无论诊断是否成功，返回值、配置及去重状态都应一致。
+            let mut poll = |state: ConfigFileState, out: &str, err: &str| {
+                let result = if broken {
+                    let mut stdout = BrokenDiagnostic::new();
+                    let mut stderr = BrokenDiagnostic::new();
+                    let result = process_config_poll_with_diagnostics(
+                        path,
+                        &mut watcher,
+                        &mut last,
+                        &mut stdout,
+                        &mut stderr,
+                    );
+                    assert_eq!(stdout.failures, usize::from(!out.is_empty()));
+                    assert_eq!(stderr.failures, usize::from(!err.is_empty()));
+                    result
+                } else {
+                    let mut stdout = Vec::new();
+                    let mut stderr = Vec::new();
+                    let result = process_config_poll_with_diagnostics(
+                        path,
+                        &mut watcher,
+                        &mut last,
+                        &mut stdout,
+                        &mut stderr,
+                    );
+                    assert_eq!(stdout, out.as_bytes());
+                    assert_eq!(stderr, err.as_bytes());
+                    result
+                };
+                assert_eq!(result.as_ref(), (state == Reloaded).then_some(&updated));
+                assert_eq!(watcher.config(), &updated);
+                assert_eq!(last.as_ref(), Some(&state));
+            };
+
+            fs::write(path, valid).unwrap();
+            poll(Reloaded, &format!("[Config] 已热重载配置: {name}\n"), "");
+            poll(Unchanged, "", "");
+            poll(Unchanged, "", "");
+
+            // 连续同错只报一次。恢复原字节只清错误，再次出错仍应报告。
+            let restored = format!("[Config] 配置文件已恢复有效内容: {name}\n");
+            for _ in 0..2 {
+                fs::remove_file(path).unwrap();
+                poll(
+                    Missing,
+                    "",
+                    &format!("[Config] 配置文件不存在 ({name})；保留当前配置\n"),
+                );
+                poll(Missing, "", "");
+                fs::write(path, valid).unwrap();
+                poll(Unchanged, &restored, "");
+                poll(Unchanged, "", "");
+
+                fs::write(path, "{").unwrap();
+                let error = SkyMirrorConfig::load_from_str("{").unwrap_err().to_string();
+                let message = format!("[Config] 配置文件无效 ({name}): {error}；保留旧配置\n");
+                let invalid = Invalid { error };
+                poll(invalid.clone(), "", &message);
+                poll(invalid, "", "");
+                fs::write(path, valid).unwrap();
+                poll(Unchanged, &restored, "");
+
+                fs::write(path, [0xff]).unwrap();
+                let error = fs::read_to_string(path).unwrap_err().to_string();
+                let message = format!("[Config] 读取配置文件失败 ({name}): {error}；保留旧配置\n");
+                let unreadable = ReadError { error };
+                poll(unreadable.clone(), "", &message);
+                poll(unreadable, "", "");
+                fs::write(path, valid).unwrap();
+                poll(Unchanged, &restored, "");
+            }
+        }
+
+        #[test]
+        fn config_poll_reports_each_transition_once() {
+            check_config_diagnostics(false);
+        }
+
+        #[test]
+        fn config_poll_preserves_transitions_on_broken_pipes() {
+            check_config_diagnostics(true);
         }
 
         #[test]
