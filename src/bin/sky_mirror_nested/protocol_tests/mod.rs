@@ -3205,6 +3205,142 @@ fn menu_over_gap(
     a.events.pointer_events.clear();
 }
 
+/// 左按只看当次活动区。末区 ID 不等于下标，首区仍保持默认比例。
+#[test]
+fn divider_press_uses_the_current_split_and_half_open_band() {
+    use ButtonState::{Pressed, Released};
+    for (id, layout, x, y, hit) in [
+        (17, LayoutMode::Split, 292., 120., false),
+        (17, LayoutMode::Split, 293., 0., true),
+        (17, LayoutMode::Split, 306., 599., true),
+        (17, LayoutMode::Split, 307., 120., false),
+        (17, LayoutMode::Split, 300., 600., false),
+        (17, LayoutMode::Grid, 300., 120., false),
+        (99, LayoutMode::Split, 400., 120., false),
+    ] {
+        let (_display, mut s) = server();
+        let last = s.core.compositor.workspaces.last_mut().unwrap();
+        last.id = 17;
+        last.layout = layout;
+        last.set_split_ratio(0.375);
+        s.core.compositor.current_workspace = id;
+        s.handle_pointer_motion((x, y).into(), 1);
+        s.handle_pointer_button(BTN_LEFT, Pressed, 2);
+        assert_eq!(s.dragging_divider, hit, "id={id} {layout:?} ({x},{y})");
+        assert_eq!(s.divider_drag_button, hit.then_some(BTN_LEFT));
+        assert_eq!(s.seat_buttons.is_empty(), hit);
+        s.handle_pointer_button(BTN_LEFT, Released, 3);
+        assert!(!s.dragging_divider && s.divider_drag_button.is_none());
+        assert!(s.seat_buttons.is_empty() && s.click_start().is_none());
+    }
+}
+
+/// 从 0.375 双向取相邻的 67108 和 67109 个 2^-25。判断依据是坐标换算后的真实位值。
+#[test]
+fn divider_drag_threshold_controls_redraw_and_both_configures() {
+    use crate::core::pointer_geometry::ratio_from_drag_x;
+    use ButtonState::{Pressed, Released};
+    for (bits, changed, widths) in [
+        (0x3ebe_f9db, true, [282, 486]),
+        (0x3ebe_f9dc, false, [284, 484]),
+        (0x3ec1_0624, false, [284, 484]),
+        (0x3ec1_0625, true, [285, 483]),
+    ] {
+        let (mut d, mut s, mut clients, _) = split_pointer_pair();
+        s.core.adjust_split_ratio(0.375);
+        s.sync_layout_and_configure();
+        s.handle_pointer_motion((300., 120.).into(), 2);
+        let before = clients.each_mut().map(|c| {
+            c.sync_frames(&mut d, &mut s);
+            c.events.pointer_events.clear();
+            c.events.configures
+        });
+        s.handle_pointer_button(BTN_LEFT, Pressed, 3);
+        assert!(s.dragging_divider && s.seat_buttons.is_empty());
+        let x = 800. * f64::from(f32::from_bits(bits));
+        assert_eq!(ratio_from_drag_x(x, s.output_size).to_bits(), bits);
+        s.needs_redraw = false;
+        s.handle_pointer_motion((x, 120.).into(), 4);
+        assert_eq!(s.needs_redraw, changed, "{bits:x}");
+        assert_eq!(
+            s.current_split_ratio().to_bits(),
+            if changed { bits } else { 0x3ec0_0000 }
+        );
+        s.handle_pointer_button(BTN_LEFT, Released, 5);
+        assert!(!s.dragging_divider && s.divider_drag_button.is_none());
+        for (i, client) in clients.iter_mut().enumerate() {
+            client.sync_frames(&mut d, &mut s);
+            assert_eq!(client.events.configures, before[i] + usize::from(changed));
+            assert_eq!(client.events.sizes.last(), Some(&(widths[i], 584)));
+            assert!(client.events.pointer_events.is_empty());
+        }
+    }
+}
+
+/// 真实左按后切走工作区及布局，后续运动仍更新当次工作区。缺区越阈也须同步可见焦点。
+#[test]
+fn divider_drag_rechecks_workspace_without_a_second_layout_gate() {
+    use ButtonState::{Pressed, Released};
+    let (_display, mut s) = server();
+    alt(&mut s, XKB_KEY_S);
+    s.handle_pointer_motion((400., 120.).into(), 1);
+    s.handle_pointer_button(BTN_LEFT, Pressed, 2);
+    assert!(s.dragging_divider);
+    s.core.compositor.workspaces[2].id = 17;
+    s.core.switch_workspace(17);
+    alt(&mut s, XKB_KEY_G);
+    for (x, expected) in [
+        (-1., 0.25_f32),
+        (f64::NAN, 0.5),
+        (801., 0.75),
+        (f64::INFINITY, 0.5),
+        (200., 0.25),
+        (f64::NEG_INFINITY, 0.5),
+        (600., 0.75),
+    ] {
+        s.needs_redraw = false;
+        s.handle_pointer_motion((x, 120.).into(), 3);
+        assert!(s.dragging_divider && s.needs_redraw);
+        assert_eq!(s.current_split_ratio().to_bits(), expected.to_bits());
+        assert_eq!(s.core.compositor.workspaces[0].split_ratio, 0.5);
+    }
+    // 零宽为受控异常输入，下一次布局同步会恢复 Core 的实际输出宽度。
+    s.output_size.width = 0;
+    s.handle_pointer_motion((200., 120.).into(), 4);
+    assert_eq!(s.output_size.width, 800);
+    assert_eq!(s.current_split_ratio(), 0.5);
+    assert_eq!(s.core.compositor.workspaces[2].layout, LayoutMode::Grid);
+    // 未过阈不能顺便修复原始越界值。绝对设置相同有效值则必须写回。
+    s.core.compositor.workspaces[2].split_ratio = 0.9;
+    s.needs_redraw = false;
+    s.handle_pointer_motion((600., 120.).into(), 5);
+    assert!(!s.needs_redraw);
+    assert_eq!(
+        s.core.compositor.workspaces[2].split_ratio.to_bits(),
+        0.9_f32.to_bits()
+    );
+    s.core.adjust_split_ratio(0.75);
+    assert_eq!(s.core.compositor.workspaces[2].split_ratio, 0.75);
+    s.core.reset_split_ratio();
+    s.core.compositor.current_workspace = 99;
+    s.needs_redraw = false;
+    s.handle_pointer_motion((400., 120.).into(), 6);
+    assert!(!s.needs_redraw);
+    assert_eq!(s.core.compositor.focus.workspace, 17);
+    s.handle_pointer_motion((420., 120.).into(), 7);
+    assert!(s.needs_redraw);
+    assert_eq!(s.core.compositor.focus.workspace, 99);
+    assert!(
+        s.core
+            .compositor
+            .workspaces
+            .iter()
+            .all(|w| w.split_ratio == 0.5)
+    );
+    s.handle_pointer_button(BTN_LEFT, Released, 8);
+    assert!(!s.dragging_divider && s.divider_drag_button.is_none() && s.seat_buttons.is_empty());
+}
+
 #[test]
 fn divider_after_ended_menu_matches_pruned_drag() {
     use ButtonState::{Pressed, Released};
