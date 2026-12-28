@@ -1,4 +1,5 @@
 mod content_tests;
+mod selection_disconnect;
 use super::*;
 use crate::core::session::{SessionState, workspace_from_session};
 use std::io::{Read, Write};
@@ -42,6 +43,8 @@ struct ClientEvents {
     seat: Option<wl_seat::WlSeat>,
     manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     selection: Option<wl_data_offer::WlDataOffer>,
+    // 仅选择源回归需要在同一连接上跨接口核对事件次序。
+    selection_trace: Option<selection_disconnect::Trace>,
     keyboards: HashMap<wl_keyboard::WlKeyboard, keyboard_balance::Keys>,
     enter_serial: Option<u32>,
     pressed: Vec<u32>,
@@ -128,7 +131,6 @@ wayland_client::delegate_noop!(ClientEvents: ignore wl_surface::WlSurface);
 wayland_client::delegate_noop!(ClientEvents: ignore xdg_wm_base::XdgWmBase);
 wayland_client::delegate_noop!(ClientEvents: ignore wl_seat::WlSeat);
 wayland_client::delegate_noop!(ClientEvents: ignore wl_data_device_manager::WlDataDeviceManager);
-wayland_client::delegate_noop!(ClientEvents: ignore wl_data_offer::WlDataOffer);
 
 wayland_client::delegate_noop!(ClientEvents: ignore zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
 wayland_client::delegate_noop!(ClientEvents: ignore xdg_positioner::XdgPositioner);
@@ -181,6 +183,9 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for ClientEvents {
         _: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
+            if let Some(trace) = &mut state.selection_trace {
+                trace.configure(surface, serial);
+            }
             state.configures += 1;
             state.last_configure = Some(serial);
             surface.ack_configure(serial);
@@ -191,7 +196,7 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for ClientEvents {
 impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientEvents {
     fn event(
         state: &mut Self,
-        _: &xdg_toplevel::XdgToplevel,
+        top: &xdg_toplevel::XdgToplevel,
         event: xdg_toplevel::Event,
         _: &(),
         _: &Connection,
@@ -208,6 +213,9 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientEvents {
                 state.activated = states
                     .chunks_exact(4)
                     .any(|bytes| bytes == (xdg_toplevel::State::Activated as u32).to_ne_bytes());
+                if let Some(trace) = &mut state.selection_trace {
+                    trace.toplevel(top, (width, height), state.activated);
+                }
             }
             _ => {}
         }
@@ -225,6 +233,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for ClientEvents {
     ) {
         if let Some(log) = state.keyboards.get_mut(keyboard) {
             log.observe(&event);
+        }
+        if let Some(trace) = &mut state.selection_trace {
+            trace.keyboard(&event);
         }
         match event {
             wl_keyboard::Event::Enter { serial, .. } => state.enter_serial = Some(serial),
@@ -244,6 +255,23 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for ClientEvents {
     }
 }
 
+impl Dispatch<wl_data_offer::WlDataOffer, ()> for ClientEvents {
+    fn event(
+        state: &mut Self,
+        offer: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let Some(trace) = &mut state.selection_trace
+            && let wl_data_offer::Event::Offer { mime_type } = event
+        {
+            trace.mime(offer, mime_type);
+        }
+    }
+}
+
 impl Dispatch<wl_data_device::WlDataDevice, ()> for ClientEvents {
     wayland_client::event_created_child!(ClientEvents, wl_data_device::WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ())
@@ -256,6 +284,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for ClientEvents {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let Some(trace) = &mut state.selection_trace {
+            trace.device(&event);
+        }
         if state.accept_copy {
             use wl_data_device::Event;
             use wl_data_device_manager::DndAction;
@@ -353,6 +384,26 @@ impl TestClient {
         display.dispatch_clients(state).unwrap();
         state.flush_content_pointer();
         // 逐客户端 flush 才能保留底层 socket 的写入错误。
+        display
+            .backend()
+            .flush(Some(self.server_id.clone()))
+            .unwrap();
+        self.receive_pending();
+    }
+
+    // 对端整条连接关闭后只派发一轮，按本版本的事件循环结算。不发 sync，
+    // 以免补泵掩盖本轮漏发的事件。派发请求数为零也可能已经处理了 EOF。
+    fn receive_peer_eof(
+        &mut self,
+        display: &mut Display<NestedCompositor>,
+        state: &mut NestedCompositor,
+        peer: &WlClientId,
+    ) {
+        display.dispatch_clients(state).unwrap();
+        let handle = display.handle().backend_handle();
+        assert!(handle.get_client_data(peer.clone()).is_err());
+        assert!(handle.get_client_data(self.server_id.clone()).is_ok());
+        state.flush_content_pointer();
         display
             .backend()
             .flush(Some(self.server_id.clone()))
