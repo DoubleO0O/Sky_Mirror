@@ -124,7 +124,7 @@ mod linux_nested {
             compute_stack_dots,
         },
         config::{ConfigFileState, ConfigFileWatcher, RgbaColor, SkyMirrorConfig, ThemeConfig},
-        layout::{OutputSize, Rect},
+        layout::{OutputSize, Rect, WindowPlacement},
         state::State,
         theme_presets::ThemePreset,
         visual_overlay::{
@@ -604,9 +604,11 @@ mod linux_nested {
 
         /// 计算当前工作区全部可见槽位布局。
         fn current_placements(&self) -> Vec<(u8, WindowId, Rect)> {
-            self.core
-                .compositor
-                .current_layout(self.output_size)
+            self.inset_placements(self.core.compositor.current_layout(self.output_size))
+        }
+
+        fn inset_placements(&self, layout: Vec<WindowPlacement>) -> Vec<(u8, WindowId, Rect)> {
+            layout
                 .into_iter()
                 .map(|p| (p.slot, p.window, self.inset_rect(p.rect)))
                 .collect()
@@ -1380,8 +1382,8 @@ mod linux_nested {
             output_phys: Size<i32, Physical>,
         ) -> Result<FrameBatch, Box<dyn std::error::Error>> {
             let output_damage = Rectangle::from_size(output_phys);
-            let placements = self.current_placements();
-            let summaries = self.core.fixed_slot_stack_summaries();
+            let (layout, summaries) = self.core.layout_and_stack_summaries(self.output_size);
+            let placements = self.inset_placements(layout);
             let mut scene = content::Scene::default();
             self.import_pending_buffers(renderer, &mut scene.changes);
             let menus = self.popup_elements(renderer, &placements);

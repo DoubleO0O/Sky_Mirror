@@ -129,9 +129,13 @@ impl CompositorState {
 
     /// 区分当前工作区缺失与存在但四槽全空，仅在焦点记录含窗口 ID 时标记槽位。
     fn fixed_slot_stack_summaries(&self) -> Option<[SlotStackSummary; 4]> {
-        let focused_slot = self.focus.window.is_some().then_some(self.focus.slot);
         self.current_workspace()
-            .map(|workspace| workspace.fixed_slot_stack_summaries(focused_slot))
+            .map(|workspace| self.summaries_for_workspace(workspace))
+    }
+
+    fn summaries_for_workspace(&self, workspace: &Workspace) -> [SlotStackSummary; 4] {
+        let focused_slot = self.focus.window.is_some().then_some(self.focus.slot);
+        workspace.fixed_slot_stack_summaries(focused_slot)
     }
 
     /// 读取最近一次成功的 stack 循环切换结果。
@@ -167,12 +171,17 @@ impl CompositorState {
     /// LayoutEngine 会回退到第一个 occupied slot。current_workspace ID 无效时返回空列表。
     pub fn current_layout(&self, output: OutputSize) -> Vec<WindowPlacement> {
         self.current_workspace()
-            .map(|workspace| {
-                // State 是同时拥有 workspace 与 FocusState 的最小 seam，因此由这里传递焦点。
-                // LayoutEngine 仍只消费纯数据，不读取或修改全局 compositor 状态。
-                LayoutEngine::compute_workspace_with_focus(workspace, Some(self.focus.slot), output)
-            })
+            .map(|workspace| self.layout_for_workspace(workspace, output))
             .unwrap_or_default()
+    }
+
+    fn layout_for_workspace(
+        &self,
+        workspace: &Workspace,
+        output: OutputSize,
+    ) -> Vec<WindowPlacement> {
+        // 即使焦点窗口为空，全屏布局仍优先尝试焦点槽。
+        LayoutEngine::compute_workspace_with_focus(workspace, Some(self.focus.slot), output)
     }
 
     /// 在向客户端同步布局前，以本次实际显示的窗口校准焦点。
@@ -1214,6 +1223,19 @@ impl State {
         self.compositor.fixed_slot_stack_summaries()
     }
 
+    /// 绘制前只查找一次当前工作区，返回独立的可见布局和含隐藏槽的摘要。
+    pub(crate) fn layout_and_stack_summaries(
+        &self,
+        output: OutputSize,
+    ) -> (Vec<WindowPlacement>, Option<[SlotStackSummary; 4]>) {
+        let Some(workspace) = self.compositor.current_workspace() else {
+            return (Vec::new(), None);
+        };
+        let layout = self.compositor.layout_for_workspace(workspace, output);
+        let summaries = self.compositor.summaries_for_workspace(workspace);
+        (layout, Some(summaries))
+    }
+
     /// 读取最近一次成功的 stack 循环切换结果。
     pub fn last_stack_cycle_outcome(&self) -> Option<StackCycleOutcome> {
         self.compositor.last_stack_cycle_outcome()
@@ -1461,7 +1483,7 @@ impl State {
 mod tests {
     use std::fs;
 
-    use super::{CompositorState, DetachWindowFromSurfaceError, State};
+    use super::{CompositorState, DetachWindowFromSurfaceError, SlotStackSummary, State};
     use crate::core::session::{
         SessionFocus, SessionLayoutMode, SessionSlot, SessionSlotContent, SessionState,
         SessionWorkspace,
@@ -1469,7 +1491,7 @@ mod tests {
     use crate::core::{
         action::Action,
         command::{CommandResult, CoreCommand},
-        layout::OutputSize,
+        layout::{OutputSize, WindowPlacement},
         render::RenderCommand,
         surface::SurfaceRole,
         validator::ValidationIssueKind,
@@ -1604,6 +1626,127 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(0, 0.45), (17, 0.55), (17, 0.5)]
         );
+    }
+
+    fn checked_paint_query(
+        state: &State,
+        output: OutputSize,
+    ) -> (Vec<WindowPlacement>, Option<[SlotStackSummary; 4]>) {
+        let result = state.layout_and_stack_summaries(output);
+        assert_eq!(result.0, state.compositor.current_layout(output));
+        assert_eq!(result.1, state.fixed_slot_stack_summaries());
+        result
+    }
+
+    /// 缺区与空区返回不同摘要，切区和改写原槽不影响已取得的结果。
+    #[test]
+    fn paint_query_owns_first_matching_workspace_results() {
+        let mut state = State::new();
+        let output = OutputSize {
+            width: 17,
+            height: 9,
+        };
+        state.compositor.current_workspace = 99;
+        assert_eq!(checked_paint_query(&state, output), (Vec::new(), None));
+
+        state.switch_workspace(1);
+        let (layout, summaries) = checked_paint_query(&state, output);
+        assert!(layout.is_empty());
+        let empty = summaries.unwrap();
+        assert_eq!(empty.map(|s| s.slot), [0, 1, 2, 3]);
+        assert!(empty.iter().all(|s| s.total_windows == 0 && !s.is_focused));
+
+        for (index, window) in [(1, 41), (2, 42)] {
+            let workspace = &mut state.compositor.workspaces[index];
+            workspace.id = 17;
+            workspace.slots[0].content = SlotContent::Single(window);
+        }
+        state.switch_workspace(17);
+        let (before, old) = checked_paint_query(&state, output);
+        state.compositor.workspaces[1].slots[0].content = SlotContent::Single(43);
+        let (after, new) = checked_paint_query(&state, output);
+        assert_eq!(after[0].window, 43);
+        assert_eq!(new.unwrap()[0].active_window, Some(43));
+        state.switch_workspace(0);
+        assert_eq!(checked_paint_query(&state, output).0[0].window, 1);
+        assert_eq!((before[0].workspace, before[0].window), (17, 41));
+        assert_eq!(old.unwrap()[0].active_window, Some(41));
+    }
+
+    /// 布局使用槽号，摘要还要求焦点窗口存在。全屏回退不能改写焦点。
+    #[test]
+    fn paint_query_keeps_fullscreen_slot_and_summary_focus_distinct() {
+        let mut state = State::new();
+        let output = OutputSize {
+            width: 17,
+            height: 9,
+        };
+        let ws = &mut state.compositor.workspaces[0];
+        ws.layout = LayoutMode::Fullscreen;
+        ws.slots.swap(0, 2);
+        state.compositor.focus.slot = 0;
+        state.compositor.focus.window = None;
+        let (layout, summaries) = checked_paint_query(&state, output);
+        assert_eq!(layout.len(), 1);
+        assert_eq!((layout[0].slot, layout[0].window), (0, 1));
+        let summaries = summaries.unwrap();
+        assert_eq!(summaries.map(|s| s.slot), [2, 1, 0, 3]);
+        assert!(summaries.iter().all(|s| !s.is_focused));
+
+        state.compositor.focus.slot = 3;
+        let (fallback, _) = checked_paint_query(&state, output);
+        assert_eq!((fallback[0].slot, fallback[0].window), (2, 3));
+        assert_eq!(state.compositor.focus.slot, 3);
+        assert_eq!(state.compositor.focus.window, None);
+    }
+
+    /// 隐藏栈仍按有效索引进入摘要。几何使用调用方尺寸，保留奇数余量与零宽。
+    #[test]
+    fn paint_query_preserves_hidden_stack_and_output_geometry() {
+        use crate::core::workspace::Stack;
+
+        let mut state = State::new();
+        let output = OutputSize {
+            width: 17,
+            height: 9,
+        };
+        let ws = &mut state.compositor.workspaces[0];
+        ws.layout = LayoutMode::Split;
+        ws.slots[3].content = SlotContent::Stack(Stack {
+            windows: vec![10, 11, 12],
+            active: 7,
+        });
+        state.compositor.focus.slot = 3;
+        state.compositor.focus.window = Some(11);
+        let (split, summaries) = checked_paint_query(&state, output);
+        assert_eq!(
+            split
+                .iter()
+                .map(|p| (p.slot, p.rect.width))
+                .collect::<Vec<_>>(),
+            [(0, 8), (1, 9)]
+        );
+        assert_eq!(
+            summaries.unwrap()[3],
+            SlotStackSummary {
+                slot: 3,
+                active_index: 1,
+                total_windows: 3,
+                active_window: Some(11),
+                is_focused: true,
+            }
+        );
+        let (zero, _) = checked_paint_query(&state, OutputSize { width: 0, ..output });
+        assert_eq!(zero.len(), 2);
+        assert!(zero.iter().all(|p| p.rect.width == 0));
+
+        state.compositor.workspaces[0].layout = LayoutMode::Grid;
+        let (grid, visible) = checked_paint_query(&state, output);
+        assert_eq!(visible, summaries);
+        assert_eq!(grid.len(), 4);
+        assert_eq!((grid[3].slot, grid[3].window), (3, 11));
+        let rect = grid[3].rect;
+        assert_eq!((rect.x, rect.y, rect.width, rect.height), (8, 4, 9, 5));
     }
 
     /// 验证 State 摘要会标记当前焦点 stack，并暴露 active window 与总数。
