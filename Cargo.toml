@@ -12,6 +12,7 @@ smithay-linux = [
     "smithay/renderer_test",
     "smithay/backend_winit",
     "smithay/desktop",
+    "smithay/wayland-backend",
     "dep:wayland-client",
     "dep:wayland-protocols",
 ]
@@ -26,3 +27,6 @@ serde_json = "1"
 smithay = { version = "0.7", optional = true, default-features = false, features = ["wayland_frontend"] }
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", features = ["client"], optional = true }
+
+[patch.crates-io]
+smithay = { path = "third_party/smithay-0.7.0" }

@@ -1177,3 +1177,134 @@ impl AxisFrame {
         self
     }
 }
+
+#[cfg(feature = "wayland_frontend")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+/// 指针清理在写入前被拒绝的原因。仅临时占用允许重新核实身份后再试。
+pub enum FocusRefusal {
+    /// 服务端对象无法在断连后可靠地标识原连接代。
+    UnsupportedBackend,
+    /// 连接锚点、当前焦点或待恢复焦点含空对象标识。
+    NullId,
+    /// 当前焦点已空却仍有进入序号，无法判断序号归属。
+    EnterWithoutFocus,
+    /// try_lock 在写入前发现临时占用，调用者可受限重验。
+    Busy,
+    /// 已有持锁 panic，禁止重试或取回受保护状态。
+    Poisoned,
+}
+
+#[cfg(feature = "wayland_frontend")]
+fn focus_lock_error<T>(error: std::sync::TryLockError<T>) -> FocusRefusal {
+    match error {
+        std::sync::TryLockError::WouldBlock => FocusRefusal::Busy,
+        std::sync::TryLockError::Poisoned(_) => FocusRefusal::Poisoned,
+    }
+}
+
+#[cfg(feature = "wayland_frontend")]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+/// 本次确实清除的指针状态。三个字段均为假表示该代已无需要撤销的引用。
+pub struct FocusRemoval {
+    /// 清除了当前指针目标。
+    pub current: bool,
+    /// 清除了抓取结束时可能恢复的目标。
+    pub pending: bool,
+    /// 随当前目标清除了原有的进入序号。
+    pub enter: bool,
+}
+
+/// 检查实际合并后的服务端类型。系统服务端在对象死亡后无法再比对连接代。
+/// 未启用可选的 wayland-backend 类型检查时也明确拒绝，客户端后端不受限制。
+#[cfg(feature = "wayland_frontend")]
+pub fn supports_disconnected_focus() -> bool {
+    #[cfg(feature = "wayland-backend")]
+    {
+        use std::any::TypeId;
+        TypeId::of::<crate::reexports::wayland_server::backend::ObjectId>()
+            == TypeId::of::<wayland_backend::rs::server::ObjectId>()
+    }
+    #[cfg(not(feature = "wayland-backend"))]
+    {
+        false
+    }
+}
+
+#[cfg(feature = "wayland_frontend")]
+impl<D> PointerHandle<D>
+where
+    D: SeatHandler<
+        PointerFocus = crate::reexports::wayland_server::protocol::wl_surface::WlSurface,
+    >,
+{
+    /// 只清除已离表连接代的指针引用。调用者须在锁外确认锚点和焦点均归属
+    /// 同一 Display，且锚点的完整连接代已离表。跨 Display 的标识不可比较。
+    /// 不进入抓回调，不消耗序号，且在全部检查通过后才改写状态。
+    pub fn invalidate_disconnected_focus(
+        &self,
+        anchor: &crate::reexports::wayland_server::backend::ObjectId,
+    ) -> Result<FocusRemoval, FocusRefusal> {
+        use crate::reexports::wayland_server::{protocol::wl_surface::WlSurface, Resource};
+        if !supports_disconnected_focus() {
+            return Err(FocusRefusal::UnsupportedBackend);
+        }
+        let mut inner = self.inner.try_lock().map_err(focus_lock_error)?;
+        let mut enter = self
+            .wl_pointer
+            .last_enter
+            .try_lock()
+            .map_err(focus_lock_error)?;
+        if anchor.is_null() {
+            return Err(FocusRefusal::NullId);
+        }
+        if inner.focus.is_none() && enter.is_some() {
+            return Err(FocusRefusal::EnterWithoutFocus);
+        }
+        let belongs = |s: &WlSurface| {
+            let id = s.id();
+            if id.is_null() {
+                return Err(FocusRefusal::NullId);
+            }
+            Ok(id.same_client_as(anchor))
+        };
+        let current = inner
+            .focus
+            .as_ref()
+            .map(|(s, _)| belongs(s))
+            .transpose()?
+            .unwrap_or(false);
+        let pending = inner
+            .pending_focus
+            .as_ref()
+            .map(|(s, _)| belongs(s))
+            .transpose()?
+            .unwrap_or(false);
+        let removed = FocusRemoval {
+            current,
+            pending,
+            enter: current && enter.is_some(),
+        };
+        let old_current = current.then(|| inner.focus.take());
+        let old_pending = pending.then(|| inner.pending_focus.take());
+        if current {
+            *enter = None;
+        }
+        drop(enter);
+        drop(inner);
+        drop((old_current, old_pending));
+        Ok(removed)
+    }
+}
+
+#[cfg(feature = "wayland_frontend")]
+impl<D: SeatHandler + 'static> PointerHandle<D> {
+    /// 非阻塞核实当前抓取的类型和序号，不执行抓取回调。
+    /// 锁占用与中毒分别返回错误，不能把无法核实当作不匹配。
+    pub fn try_matches_grab<G: PointerGrab<D> + 'static>(
+        &self,
+        serial: Serial,
+    ) -> Result<bool, FocusRefusal> {
+        let inner = self.inner.try_lock().map_err(focus_lock_error)?;
+        Ok(matches!(&inner.grab, GrabStatus::Active(s,g) if *s == serial && g.is::<G>()))
+    }
+}
