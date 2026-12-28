@@ -1,21 +1,16 @@
 //! Nested 会话的路径、恢复与保存策略。运行资源和清理次序由调用方管理。
 
 use std::{
-    collections::HashSet,
     ffi::OsStr,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
 
 use crate::core::{
-    focus::FocusState,
-    session::{SessionState, workspace_from_session, workspace_to_session},
+    session::{SessionState, workspace_to_session},
     state::State,
-    workspace::{SlotContent, Stack, WindowId, Workspace},
+    workspace::WindowId,
 };
-
-/// 会话恢复允许继承的最大 next_window_id 上限，远离 u64::MAX 以保障运行期充裕分配空间。
-const MAX_RESTORED_NEXT_WINDOW_ID: WindowId = WindowId::MAX / 2;
 
 /// 按 HOME/XDG 规范解析会话文件路径（默认 `~/.config/sky-mirror/session.json`）。
 pub(super) fn default_session_path_from_env(
@@ -60,22 +55,11 @@ pub(super) fn restore(
         }
     };
 
-    let Some(sanitized) = sanitize_session_for_live_windows(&session, is_live) else {
+    let Some(sanitized) = core.restore_live_session(&session, is_live) else {
         let message = format!("历史会话 {} 不包含有效工作区，停止保存会话", path.display());
         eprintln!("[Session] {message}，保留空布局与默认焦点");
         return Err(message.into());
     };
-
-    core.compositor.replace_session_state(
-        sanitized.current_workspace,
-        sanitized.focus,
-        sanitized.workspaces,
-    );
-    let next_id = sanitized
-        .next_window_id
-        .min(MAX_RESTORED_NEXT_WINDOW_ID)
-        .max(core.registry.next_id());
-    core.registry.set_next_id(next_id);
 
     if sanitized.dropped_windows > 0 {
         println!(
@@ -126,114 +110,6 @@ pub(super) fn finish(
     Ok(())
 }
 
-struct SanitizedSession {
-    current_workspace: u32,
-    focus: FocusState,
-    workspaces: Vec<Workspace>,
-    next_window_id: WindowId,
-    kept_windows: usize,
-    dropped_windows: usize,
-}
-
-/// 过滤历史会话中的 WindowId，仅保留当前真实存在的窗口引用，避免伪造客户端或幽灵槽位。
-fn sanitize_session_for_live_windows(
-    session: &SessionState,
-    is_live: impl Fn(WindowId) -> bool,
-) -> Option<SanitizedSession> {
-    if session.workspaces.is_empty() {
-        return None;
-    }
-
-    let mut seen_workspace_ids = HashSet::new();
-    let mut seen_window_ids = HashSet::new();
-    let mut workspaces = Vec::with_capacity(session.workspaces.len());
-    let mut kept_windows = 0usize;
-    let mut dropped_windows = 0usize;
-
-    for session_ws in &session.workspaces {
-        if !seen_workspace_ids.insert(session_ws.id) {
-            continue;
-        }
-        let mut ws = workspace_from_session(session_ws);
-        for slot in &mut ws.slots {
-            match &slot.content {
-                SlotContent::Empty => {}
-                SlotContent::Single(id) => {
-                    if is_live(*id) && seen_window_ids.insert(*id) {
-                        kept_windows += 1;
-                    } else {
-                        dropped_windows += 1;
-                        slot.content = SlotContent::Empty;
-                    }
-                }
-                SlotContent::Stack(stack) => {
-                    let old_active = stack.active_window();
-                    let mut kept = Vec::with_capacity(stack.windows.len());
-                    for &id in &stack.windows {
-                        if is_live(id) && seen_window_ids.insert(id) {
-                            kept.push(id);
-                            kept_windows += 1;
-                        } else {
-                            dropped_windows += 1;
-                        }
-                    }
-                    slot.content = match kept.len() {
-                        0 => SlotContent::Empty,
-                        1 => SlotContent::Single(kept[0]),
-                        _ => {
-                            let active = old_active
-                                .and_then(|win| kept.iter().position(|&id| id == win))
-                                .unwrap_or(0);
-                            SlotContent::Stack(Stack {
-                                windows: kept,
-                                active,
-                            })
-                        }
-                    };
-                }
-            }
-        }
-        workspaces.push(ws);
-    }
-
-    if workspaces.is_empty() {
-        return None;
-    }
-
-    let current_workspace = if workspaces.iter().any(|w| w.id == session.current_workspace) {
-        session.current_workspace
-    } else {
-        workspaces[0].id
-    };
-
-    let mut focus: FocusState = session.focus.into();
-    focus.workspace = current_workspace;
-    focus.slot = focus.slot.min(3);
-    if let Some(current_ws) = workspaces.iter().find(|w| w.id == current_workspace) {
-        if let Some(win) = current_ws.slot_window(focus.slot) {
-            focus.window = Some(win);
-        } else if let Some(next_slot) = current_ws.next_occupied_slot(focus.slot) {
-            focus.slot = next_slot;
-            focus.window = current_ws.slot_window(next_slot);
-        } else {
-            focus.slot = 0;
-            focus.window = None;
-        }
-    } else {
-        focus.slot = 0;
-        focus.window = None;
-    }
-
-    Some(SanitizedSession {
-        current_workspace,
-        focus,
-        workspaces,
-        next_window_id: session.next_window_id.min(MAX_RESTORED_NEXT_WINDOW_ID),
-        kept_windows,
-        dropped_windows,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,6 +141,55 @@ mod tests {
         assert_eq!(
             default_session_path_from_env(None, None, None),
             PathBuf::from(".config/sky-mirror/session.json")
+        );
+    }
+
+    #[test]
+    fn cold_start_preserves_layout_without_restoring_historical_window_ids() {
+        use super::super::tests::TempFileGuard;
+        use crate::core::layout::OutputSize;
+
+        // 用独立文件走启动和保存两条路径。冷启动没有存活窗口，旧栈不能占槽。
+        let file = TempFileGuard::new("cold-start");
+        let mut state = State::new_empty(OutputSize {
+            width: 800,
+            height: 600,
+        });
+        assert!(!restore(&file.0, &mut state, |_| panic!("首次启动不查窗口")).unwrap());
+        std::fs::write(
+            &file.0,
+            r#"{
+                "current_workspace": 5,
+                "focus": {"workspace": 5, "slot": 2, "window": 19},
+                "workspaces": [{"id": 5, "layout": "Split", "split_ratio": 0.625,
+                    "slots": [{"id": 2, "content": {"Stack": {"windows": [17, 19], "active": 1}}}]
+                }],
+                "next_window_id": 20
+            }"#,
+        )
+        .unwrap();
+        assert!(restore(&file.0, &mut state, |_| false).unwrap());
+        assert!(state.registry.records().is_empty());
+        save(&file.0, &state).unwrap();
+
+        let saved = SessionState::load_from_path(&file.0).unwrap();
+        assert_eq!(saved.next_window_id, 20);
+        assert_eq!(saved.current_workspace, 5);
+        assert_eq!(
+            (saved.focus.workspace, saved.focus.slot, saved.focus.window),
+            (5, 0, None)
+        );
+        assert_eq!(saved.workspaces.len(), 1);
+        let workspace = &saved.workspaces[0];
+        assert_eq!(workspace.id, 5);
+        assert!(matches!(workspace.layout, SessionLayoutMode::Split));
+        assert_eq!(workspace.split_ratio, 0.625);
+        assert_eq!(workspace.slots.len(), 4);
+        assert!(
+            workspace
+                .slots
+                .iter()
+                .all(|slot| matches!(slot.content, SessionSlotContent::Empty))
         );
     }
 
@@ -309,25 +234,28 @@ mod tests {
             next_window_id: 100,
         };
 
-        let sanitized = sanitize_session_for_live_windows(&session, |_| false)
+        let mut state = State::new();
+        let sanitized = state
+            .restore_live_session(&session, |_| false)
             .expect("non-empty workspaces should sanitize");
         assert_eq!(sanitized.current_workspace, 1);
-        assert_eq!(sanitized.focus.window, None);
+        assert_eq!(state.compositor.focus.window, None);
         assert_eq!(sanitized.kept_windows, 0);
         assert_eq!(sanitized.dropped_windows, 5);
-        assert_eq!(sanitized.workspaces.len(), 2);
-        assert_eq!(sanitized.workspaces[0].layout, LayoutMode::Split);
-        assert!((sanitized.workspaces[0].effective_split_ratio() - 0.65).abs() < 1e-6);
-        assert_eq!(sanitized.workspaces[1].layout, LayoutMode::Grid);
-        assert!(sanitized.workspaces[0].window_ids().is_empty());
-        assert!(sanitized.workspaces[1].window_ids().is_empty());
+        assert_eq!(state.compositor.workspaces.len(), 2);
+        assert_eq!(state.compositor.workspaces[0].layout, LayoutMode::Split);
+        assert!((state.compositor.workspaces[0].effective_split_ratio() - 0.65).abs() < 1e-6);
+        assert_eq!(state.compositor.workspaces[1].layout, LayoutMode::Grid);
+        assert!(state.compositor.workspaces[0].window_ids().is_empty());
+        assert!(state.compositor.workspaces[1].window_ids().is_empty());
 
         // Verify partial live window filtering preserves live stack members cleanly.
-        let partial = sanitize_session_for_live_windows(&session, |id| id == 11 || id == 13)
+        let partial = state
+            .restore_live_session(&session, |id| id == 11 || id == 13)
             .expect("partial live windows");
         assert_eq!(partial.kept_windows, 2);
         assert_eq!(partial.dropped_windows, 3);
-        assert_eq!(partial.workspaces[0].window_ids(), vec![11, 13]);
+        assert_eq!(state.compositor.workspaces[0].window_ids(), vec![11, 13]);
     }
 
     #[test]
@@ -349,17 +277,15 @@ mod tests {
                 next_window_id: near_max,
             };
 
-            let sanitized = sanitize_session_for_live_windows(&session, |_| false)
+            let mut state = State::new();
+            state
+                .restore_live_session(&session, |_| false)
                 .expect("valid workspace should sanitize");
             assert!(
-                sanitized.next_window_id <= WindowId::MAX - 2,
+                state.registry.next_id() <= WindowId::MAX - 2,
                 "restored next_window_id {} must leave room for multiple allocations",
-                sanitized.next_window_id
+                state.registry.next_id()
             );
-
-            let mut state = State::new();
-            let resolved_next = sanitized.next_window_id.max(state.registry.next_id());
-            state.registry.set_next_id(resolved_next);
 
             // Two consecutive real allocations (both try_create_mock and create_mock)
             // must succeed without overflow or panic.
@@ -387,13 +313,12 @@ mod tests {
             }],
             next_window_id: 2,
         };
-        let smaller_sanitized = sanitize_session_for_live_windows(&smaller_session, |_| false)
-            .expect("valid workspace should sanitize");
         let mut high_state = State::new();
         high_state.registry.set_next_id(50);
-        let preserved_next = smaller_sanitized
-            .next_window_id
-            .max(high_state.registry.next_id());
+        high_state
+            .restore_live_session(&smaller_session, |_| false)
+            .expect("valid workspace should sanitize");
+        let preserved_next = high_state.registry.next_id();
         assert_eq!(preserved_next, 50);
     }
 
@@ -444,12 +369,14 @@ mod tests {
             next_window_id: 20,
         };
 
-        let sanitized = sanitize_session_for_live_windows(&session, |id| id == 10 || id == 11)
+        let mut state = State::new();
+        let sanitized = state
+            .restore_live_session(&session, |id| id == 10 || id == 11)
             .expect("non-empty workspaces should sanitize");
         assert_eq!(sanitized.kept_windows, 2);
         assert_eq!(sanitized.dropped_windows, 4);
-        assert_eq!(sanitized.workspaces[0].window_ids(), vec![10, 11]);
-        assert!(sanitized.workspaces[1].window_ids().is_empty());
-        assert_eq!(sanitized.focus.window, None);
+        assert_eq!(state.compositor.workspaces[0].window_ids(), vec![10, 11]);
+        assert!(state.compositor.workspaces[1].window_ids().is_empty());
+        assert_eq!(state.compositor.focus.window, None);
     }
 }
