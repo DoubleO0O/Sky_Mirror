@@ -572,32 +572,37 @@ impl Workspace {
         &self,
         focused_slot: Option<u8>,
     ) -> Vec<SlotStackSummary> {
-        self.slots
-            .iter()
-            .map(|slot| {
-                let (active_index, total_windows, active_window) = match &slot.content {
-                    SlotContent::Empty => (0, 0, None),
-                    SlotContent::Single(window) => (0, 1, Some(*window)),
-                    SlotContent::Stack(stack) => {
-                        let total_windows = stack.windows.len();
-                        let active_index = if total_windows == 0 {
-                            0
-                        } else {
-                            stack.active % total_windows
-                        };
-                        (active_index, total_windows, stack.active_window())
-                    }
-                };
+        self.fixed_slot_stack_summaries(focused_slot).into()
+    }
 
-                SlotStackSummary {
-                    slot: slot.id,
-                    active_index,
-                    total_windows,
-                    active_window,
-                    is_focused: focused_slot == Some(slot.id),
+    /// 按槽位的存储顺序生成四项摘要，隐藏槽位也保留，焦点按稳定 ID 标记。
+    pub(crate) fn fixed_slot_stack_summaries(
+        &self,
+        focused_slot: Option<u8>,
+    ) -> [SlotStackSummary; 4] {
+        self.slots.each_ref().map(|slot| {
+            let (active_index, total_windows, active_window) = match &slot.content {
+                SlotContent::Empty => (0, 0, None),
+                SlotContent::Single(window) => (0, 1, Some(*window)),
+                SlotContent::Stack(stack) => {
+                    let total_windows = stack.windows.len();
+                    let active_index = if total_windows == 0 {
+                        0
+                    } else {
+                        stack.active % total_windows
+                    };
+                    (active_index, total_windows, stack.active_window())
                 }
-            })
-            .collect()
+            };
+
+            SlotStackSummary {
+                slot: slot.id,
+                active_index,
+                total_windows,
+                active_window,
+                is_focused: focused_slot == Some(slot.id),
+            }
+        })
     }
 
     /// 仅从一个源 slot 中移除窗口，并把剩余内容规范化回 SlotContent 不变量。
@@ -869,6 +874,51 @@ mod tests {
         assert!(summaries[0].is_focused);
         assert_eq!(summaries[1].total_windows, 1);
         assert!(!summaries[1].is_focused);
+    }
+
+    /// 打乱槽序并保留未规范化的栈，按手定值核对五个字段，防止按 ID 排序或截断索引。
+    #[test]
+    fn fixed_slot_stack_summaries_keep_order_and_normalize_indices() {
+        let mut workspace = Workspace::new(7);
+        workspace.slots[0].content = SlotContent::Single(8);
+        workspace.slots[1].content = SlotContent::Stack(Stack {
+            windows: vec![],
+            active: usize::MAX,
+        });
+        workspace.slots[2].content = SlotContent::Stack(Stack {
+            windows: vec![20],
+            active: 3,
+        });
+        workspace.slots[3].content = SlotContent::Stack(Stack {
+            windows: vec![30, 31, 32],
+            active: usize::MAX,
+        });
+        workspace.slots.swap(0, 3);
+
+        let summaries = workspace.fixed_slot_stack_summaries(Some(3));
+        assert_eq!(
+            summaries.map(|s| (
+                s.slot,
+                s.active_index,
+                s.total_windows,
+                s.active_window,
+                s.is_focused
+            )),
+            [
+                (3, 0, 3, Some(30), true),
+                (1, 0, 0, None, false),
+                (2, 0, 1, Some(20), false),
+                (0, 0, 1, Some(8), false),
+            ]
+        );
+        assert_eq!(
+            workspace.slot_stack_summaries_with_focus(Some(3)),
+            summaries
+        );
+        assert_eq!(
+            workspace.slot_stack_summaries(),
+            workspace.fixed_slot_stack_summaries(None)
+        );
     }
 
     /// 验证跨 slot 移动会修正源 stack，并把窗口压入目标 stack 顶部。

@@ -122,10 +122,16 @@ impl CompositorState {
 
     /// 返回当前 workspace 的全部叠层视觉提示摘要。
     pub fn slot_stack_summaries(&self) -> Vec<SlotStackSummary> {
+        self.fixed_slot_stack_summaries()
+            .map(Vec::from)
+            .unwrap_or_default()
+    }
+
+    /// 区分当前工作区缺失与存在但四槽全空，仅在焦点记录含窗口 ID 时标记槽位。
+    fn fixed_slot_stack_summaries(&self) -> Option<[SlotStackSummary; 4]> {
         let focused_slot = self.focus.window.is_some().then_some(self.focus.slot);
         self.current_workspace()
-            .map(|workspace| workspace.slot_stack_summaries_with_focus(focused_slot))
-            .unwrap_or_default()
+            .map(|workspace| workspace.fixed_slot_stack_summaries(focused_slot))
     }
 
     /// 读取最近一次成功的 stack 循环切换结果。
@@ -1203,6 +1209,11 @@ impl State {
         self.compositor.slot_stack_summaries()
     }
 
+    /// 为本帧返回独立的四槽摘要，后续导入缓冲时无需继续借用状态。
+    pub(crate) fn fixed_slot_stack_summaries(&self) -> Option<[SlotStackSummary; 4]> {
+        self.compositor.fixed_slot_stack_summaries()
+    }
+
     /// 读取最近一次成功的 stack 循环切换结果。
     pub fn last_stack_cycle_outcome(&self) -> Option<StackCycleOutcome> {
         self.compositor.last_stack_cycle_outcome()
@@ -1527,6 +1538,72 @@ mod tests {
         assert_eq!(summaries[0].active_window, Some(5));
         assert!(summaries[0].is_focused);
         assert!(!summaries[1].is_focused);
+    }
+
+    /// 缺区没有摘要，空区保留四项。仅有焦点槽号时，不应把任一槽标成有焦点。
+    #[test]
+    fn fixed_slot_stack_summaries_distinguish_missing_and_empty_workspace() {
+        let mut state = State::new();
+        state.compositor.current_workspace = 99;
+        assert_eq!(state.fixed_slot_stack_summaries(), None);
+        assert!(state.slot_stack_summaries().is_empty());
+
+        state.switch_workspace(1);
+        let empty = state.fixed_slot_stack_summaries().unwrap();
+        assert_eq!(empty.map(|s| s.slot), [0, 1, 2, 3]);
+        for s in &empty {
+            assert_eq!(
+                (s.active_index, s.total_windows, s.active_window),
+                (0, 0, None)
+            );
+            assert!(!s.is_focused);
+        }
+        assert_eq!(state.slot_stack_summaries(), empty);
+    }
+
+    /// 切区与连续翻卡应只影响新帧，Fullscreen 下未显示的栈也必须进入摘要。
+    #[test]
+    fn fixed_slot_stack_summaries_survive_switch_and_repeated_cycles() {
+        use crate::core::workspace::Stack;
+
+        let mut state = State::new();
+        let workspace = &mut state.compositor.workspaces[1];
+        workspace.id = 17;
+        workspace.slots[0].content = SlotContent::Stack(Stack::new(10, 11));
+        workspace.slots[3].content = SlotContent::Stack(Stack {
+            windows: vec![30, 31, 32],
+            active: 7,
+        });
+        state.switch_workspace(17);
+        let before = state.fixed_slot_stack_summaries().unwrap();
+        assert_eq!(before[3].active_index, 1);
+        assert_eq!(before[3].active_window, Some(31));
+        assert!(!before[3].is_focused);
+
+        // 摘要只读现有焦点记录，不根据窗口内容补焦或校验窗口 ID。
+        state.compositor.focus.set_window(None);
+        assert!(!state.fixed_slot_stack_summaries().unwrap()[0].is_focused);
+        state.compositor.focus.set_window(Some(99));
+        assert_eq!(state.fixed_slot_stack_summaries().unwrap(), before);
+        state.compositor.refresh_focus();
+
+        for (index, window) in [(0, 10), (1, 11), (0, 10)] {
+            state
+                .cycle_focused_stack(StackCycleDirection::Next)
+                .unwrap();
+            let frame = state.fixed_slot_stack_summaries().unwrap();
+            assert_eq!(frame[0].active_index, index);
+            assert_eq!(frame[0].active_window, Some(window));
+            assert!(frame[0].is_focused);
+            assert_eq!(frame[3], before[3]);
+            assert_eq!(state.slot_stack_summaries(), frame);
+        }
+        state.switch_workspace(2);
+        assert_eq!(
+            state.fixed_slot_stack_summaries().unwrap()[0].active_window,
+            None
+        );
+        assert_eq!(before[0].active_window, Some(11));
     }
 
     /// 验证 Action 跨 slot 移动会更新源内容、目标 active 和焦点。

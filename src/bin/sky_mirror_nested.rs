@@ -1400,7 +1400,7 @@ mod linux_nested {
         ) -> Result<FrameBatch, Box<dyn std::error::Error>> {
             let output_damage = Rectangle::from_size(output_phys);
             let placements = self.current_placements();
-            let summaries = self.core.slot_stack_summaries();
+            let summaries = self.core.fixed_slot_stack_summaries();
             let mut scene = content::Scene::default();
             self.import_pending_buffers(renderer, &mut scene.changes);
             let menus = self.popup_elements(renderer, &placements);
@@ -1539,7 +1539,7 @@ mod linux_nested {
             }
 
             // 绘制 Z 轴叠层页码圆点（当某槽位叠层深度 > 1 时显示）。
-            for summary in &summaries {
+            for summary in summaries.iter().flatten() {
                 if summary.total_windows <= 1 {
                     continue;
                 }
