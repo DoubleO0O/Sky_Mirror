@@ -936,7 +936,10 @@ mod linux_nested {
             let handled = match keycode {
                 XKB_KEY_1 => {
                     if self.modifiers.shift() {
-                        self.core.move_focused_window_to_slot(0);
+                        let event =
+                            BackendEvent::ActionRequested(Action::MoveFocusedWindowToSlot(0));
+                        self.core
+                            .handle_command(BackendEventTranslator::translate(event));
                     } else {
                         self.core.dispatch_action(Action::FocusSlot(0));
                     }
@@ -945,7 +948,10 @@ mod linux_nested {
                 }
                 XKB_KEY_2 => {
                     if self.modifiers.shift() {
-                        self.core.move_focused_window_to_slot(1);
+                        let event =
+                            BackendEvent::ActionRequested(Action::MoveFocusedWindowToSlot(1));
+                        self.core
+                            .handle_command(BackendEventTranslator::translate(event));
                     } else {
                         self.core.dispatch_action(Action::FocusSlot(1));
                     }
@@ -954,7 +960,10 @@ mod linux_nested {
                 }
                 XKB_KEY_3 => {
                     if self.modifiers.shift() {
-                        self.core.move_focused_window_to_slot(2);
+                        let event =
+                            BackendEvent::ActionRequested(Action::MoveFocusedWindowToSlot(2));
+                        self.core
+                            .handle_command(BackendEventTranslator::translate(event));
                     } else {
                         self.core.dispatch_action(Action::FocusSlot(2));
                     }
@@ -963,7 +972,10 @@ mod linux_nested {
                 }
                 XKB_KEY_4 => {
                     if self.modifiers.shift() {
-                        self.core.move_focused_window_to_slot(3);
+                        let event =
+                            BackendEvent::ActionRequested(Action::MoveFocusedWindowToSlot(3));
+                        self.core
+                            .handle_command(BackendEventTranslator::translate(event));
                     } else {
                         self.core.dispatch_action(Action::FocusSlot(3));
                     }
