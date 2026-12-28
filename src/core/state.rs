@@ -1294,12 +1294,10 @@ impl State {
         self.compositor.switch_workspace(id);
     }
 
-    /// 将当前可恢复纯数据写入 pretty JSON。
-    ///
-    /// backend、output、renderer 和真实 surface 不包含在 SessionState 中。
-    pub fn save_session(&self, path: &str) -> io::Result<()> {
-        // 从运行时状态构建独立的可序列化镜像。
-        let session = SessionState {
+    /// 按当前顺序复制会话数据，不过滤窗口、修正焦点或分配新 ID。
+    /// 调用方在完成各自的退出清理后取快照，并自行决定如何写入。
+    pub(crate) fn session_snapshot(&self) -> SessionState {
+        SessionState {
             current_workspace: self.compositor.current_workspace,
             focus: self.compositor.focus.into(),
             workspaces: self
@@ -1309,7 +1307,14 @@ impl State {
                 .map(workspace_to_session)
                 .collect(),
             next_window_id: self.registry.next_id(),
-        };
+        }
+    }
+
+    /// 将当前可恢复纯数据写入 pretty JSON。
+    ///
+    /// backend、output、renderer 和真实 surface 不包含在 SessionState 中。
+    pub fn save_session(&self, path: &str) -> io::Result<()> {
+        let session = self.session_snapshot();
 
         // serde_json 错误转换为 io::Error，使调用方使用统一 I/O 错误接口。
         let json = serde_json::to_string_pretty(&session)
@@ -1874,6 +1879,73 @@ mod tests {
                 .get(surface)
                 .expect("validation 后记录必须继续存在"),
             &before
+        );
+    }
+
+    /// 快照只投影保存字段，不能按恢复策略过滤窗口、修焦或推进编号。
+    #[test]
+    fn session_snapshot_is_owned_and_preserves_unfiltered_state() {
+        use crate::core::{
+            focus::FocusState,
+            workspace::{Stack, Workspace},
+        };
+
+        let mut state = State::new();
+        assert!(state.registry.mark_dead(2));
+        state.registry.set_next_id(1_u64 << 63);
+        let records = state.registry.records().to_vec();
+        let focus = FocusState {
+            workspace: 41,
+            slot: 7,
+            window: Some(99),
+        };
+        let mut first = Workspace::new(9);
+        first.layout = LayoutMode::Grid;
+        first.split_ratio = f32::NAN;
+        first.slots[1].content = SlotContent::Single(2);
+        first.slots[3].content = SlotContent::Stack(Stack {
+            windows: vec![8, 1, 8],
+            active: 17,
+        });
+        let mut second = Workspace::new(3);
+        second.split_ratio = 2.0;
+        state.compositor.workspaces = vec![first, second];
+        state.compositor.current_workspace = 3;
+        state.compositor.focus = focus;
+
+        let snapshot = state.session_snapshot();
+        assert_eq!(state.registry.next_id(), 1_u64 << 63);
+        assert_eq!(state.registry.records(), records);
+        assert_eq!(state.compositor.focus, focus);
+        assert_eq!(state.compositor.current_workspace, 3);
+        assert!(state.compositor.workspaces[0].split_ratio.is_nan());
+        assert_eq!(state.compositor.workspaces[1].split_ratio, 2.0);
+
+        // 丢掉原工作区和注册表后，快照仍须拥有完整栈、原始 active 和取号进度。
+        state.compositor.workspaces.clear();
+        state.compositor.focus = FocusState::new();
+        state.registry.reset();
+        assert_eq!(snapshot.current_workspace, 3);
+        assert_eq!(
+            (
+                snapshot.focus.workspace,
+                snapshot.focus.slot,
+                snapshot.focus.window
+            ),
+            (41, 7, Some(99))
+        );
+        assert_eq!(snapshot.next_window_id, 1_u64 << 63);
+        assert_eq!(snapshot.workspaces.len(), 2);
+        let a = &snapshot.workspaces[0];
+        let b = &snapshot.workspaces[1];
+        assert_eq!((a.id, b.id), (9, 3));
+        assert_eq!((a.split_ratio, b.split_ratio), (0.5, 0.75));
+        assert!(matches!(a.layout, SessionLayoutMode::Grid));
+        assert_eq!(a.slots.len(), 4);
+        assert!(matches!(a.slots[0].content, SessionSlotContent::Empty));
+        assert!(matches!(a.slots[1].content, SessionSlotContent::Single(2)));
+        assert!(
+            matches!(&a.slots[3].content, SessionSlotContent::Stack { windows, active: 17 } if windows == &[8, 1, 8])
         );
     }
 

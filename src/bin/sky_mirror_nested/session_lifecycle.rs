@@ -6,11 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::core::{
-    session::{SessionState, workspace_to_session},
-    state::State,
-    workspace::WindowId,
-};
+use crate::core::{session::SessionState, state::State, workspace::WindowId};
 
 /// 按 HOME/XDG 规范解析会话文件路径（默认 `~/.config/sky-mirror/session.json`）。
 pub(super) fn default_session_path_from_env(
@@ -81,17 +77,7 @@ pub(super) fn restore(
 }
 
 pub(super) fn save(path: &Path, core: &State) -> std::io::Result<()> {
-    let session = SessionState {
-        current_workspace: core.compositor.current_workspace,
-        focus: core.compositor.focus.into(),
-        workspaces: core
-            .compositor
-            .workspaces
-            .iter()
-            .map(workspace_to_session)
-            .collect(),
-        next_window_id: core.registry.next_id(),
-    };
+    let session = core.session_snapshot();
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -142,6 +128,127 @@ mod tests {
             default_session_path_from_env(None, None, None),
             PathBuf::from(".config/sky-mirror/session.json")
         );
+    }
+
+    #[test]
+    fn both_savers_preserve_pretty_bytes_and_distinct_path_errors() {
+        use super::super::tests::TempFileGuard;
+        use crate::core::{
+            focus::FocusState,
+            layout::OutputSize,
+            workspace::{SlotContent, Stack, Workspace},
+        };
+        use std::fs;
+
+        // 手定完整字节，包括键序、缩进、栈下标和末尾无换行，独立于两个保存入口。
+        let expected = br#"{
+  "current_workspace": 6,
+  "focus": {
+    "workspace": 3,
+    "slot": 7,
+    "window": 99
+  },
+  "workspaces": [
+    {
+      "id": 6,
+      "layout": "Split",
+      "split_ratio": 0.25,
+      "slots": [
+        {
+          "id": 0,
+          "content": "Empty"
+        },
+        {
+          "id": 1,
+          "content": {
+            "Single": 12
+          }
+        },
+        {
+          "id": 2,
+          "content": {
+            "Stack": {
+              "windows": [
+                9,
+                2
+              ],
+              "active": 8
+            }
+          }
+        },
+        {
+          "id": 3,
+          "content": "Empty"
+        }
+      ]
+    }
+  ],
+  "next_window_id": 9223372036854775808
+}"#;
+        let mut state = State::new_empty(OutputSize {
+            width: 800,
+            height: 600,
+        });
+        let mut workspace = Workspace::new(6);
+        workspace.layout = LayoutMode::Split;
+        workspace.split_ratio = -1.0;
+        workspace.slots[1].content = SlotContent::Single(12);
+        workspace.slots[2].content = SlotContent::Stack(Stack {
+            windows: vec![9, 2],
+            active: 8,
+        });
+        state.compositor.workspaces = vec![workspace];
+        state.compositor.current_workspace = 6;
+        state.compositor.focus = FocusState {
+            workspace: 3,
+            slot: 7,
+            window: Some(99),
+        };
+        state.registry.set_next_id(1_u64 << 63);
+
+        // 用本测试独占的临时子目录，Core 不建父目录，Nested 会建。
+        let root = TempFileGuard::new("snapshot");
+        let file = root.0.join("session.json");
+        let path = file.to_str().unwrap();
+        assert_eq!(
+            state.save_session(path).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        assert!(!root.0.try_exists().unwrap());
+        save(&file, &state).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), expected.as_slice());
+        fs::write(&file, b"old").unwrap();
+        state.save_session(path).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), expected.as_slice());
+
+        // 目录目标保留各自的错误分类及已落盘的内容，只回收本次创建的文件和空目录。
+        assert_eq!(
+            state
+                .save_session(root.0.to_str().unwrap())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::IsADirectory
+        );
+        assert_eq!(
+            save(&root.0, &state).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        // 存档恰好挡住父目录时，两个入口都不得把原文件改成目录或截断。
+        let blocked = file.join("next.json");
+        assert_eq!(
+            state
+                .save_session(blocked.to_str().unwrap())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotADirectory
+        );
+        assert_eq!(
+            save(&blocked, &state).unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&file).unwrap(), expected.as_slice());
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(&root.0).unwrap();
     }
 
     #[test]
