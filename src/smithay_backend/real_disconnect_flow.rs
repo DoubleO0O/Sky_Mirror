@@ -6,11 +6,7 @@
 //! registry，也不把 controlled event 冒充真实 Wayland runtime callback。
 
 use crate::{
-    core::{
-        client::ClientId as CoreClientId,
-        runtime_bridge::{NestedClientSessionBridgeOutcome, NestedClientSessionCoreBridge},
-        state::State,
-    },
+    core::{client::ClientId as CoreClientId, state::State},
     smithay_backend::{
         client_disconnect::{
             NestedClientDisconnectCallbackReadinessReport,
@@ -19,6 +15,7 @@ use crate::{
         client_session::{
             NestedClientSessionEvent, NestedClientSessionEventLog, NestedClientSessionEventRecord,
         },
+        client_session_bridge::{NestedClientSessionBridgeOutcome, NestedClientSessionCoreBridge},
         real_accept_flow::NestedAcceptedClientMapping,
     },
 };
@@ -142,16 +139,14 @@ mod tests {
 
     use super::bridge_disconnected_events;
     use crate::{
-        core::{
-            backend_event::BackendEvent,
-            command::CoreCommand,
-            runtime_bridge::{NestedClientSessionBridgeOutcome, NestedClientSessionCoreBridge},
-            state::State,
-        },
+        core::{backend_event::BackendEvent, command::CoreCommand, state::State},
         smithay_backend::{
             client_insert::NestedClientInsertCompileBoundary,
             client_session::{
                 NestedClientSessionEvent, NestedClientSessionEventLog, NestedClientSessionId,
+            },
+            client_session_bridge::{
+                NestedClientSessionBridgeOutcome, NestedClientSessionCoreBridge,
             },
             real_accept_flow::NestedAcceptedClientMapping,
         },

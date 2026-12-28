@@ -25,17 +25,14 @@ use smithay::{
 };
 
 use crate::{
-    core::{
-        client::ClientId as CoreClientId,
-        runtime_bridge::{NestedClientSessionBridgeOutcome, NestedClientSessionCoreBridge},
-        state::State,
-    },
+    core::{client::ClientId as CoreClientId, state::State},
     smithay_backend::{
         client_insert::NestedClientInsertCompileBoundary,
         client_session::{
             NestedClientSessionEvent, NestedClientSessionEventLog, NestedClientSessionEventRecord,
             NestedClientSessionId,
         },
+        client_session_bridge::{NestedClientSessionBridgeOutcome, NestedClientSessionCoreBridge},
         linux_live_toplevel_admission_owner::LiveToplevelAdmissionOwnerObservation,
         linux_shm_render_admission::RuntimeShmRenderCommitToken,
         linux_wl_compositor::LinuxWlCompositorGlobalInitError,
@@ -918,15 +915,15 @@ mod tests {
         with_production_protocol_display,
     };
     use crate::{
-        core::{
-            backend_event::BackendEvent, command::CoreCommand,
-            runtime_bridge::NestedClientSessionBridgeOutcome, state::State,
-        },
+        core::{backend_event::BackendEvent, command::CoreCommand, state::State},
         smithay_backend::{
             client_insert::NestedClientInsertCompileBoundary,
             client_session::{
                 NestedClientSessionEvent, NestedClientSessionEventKind,
                 NestedClientSessionEventLog, NestedClientSessionId,
+            },
+            client_session_bridge::{
+                NestedClientSessionBridgeOutcome, NestedClientSessionCoreBridge,
             },
             linux_wl_compositor::LinuxWlCompositorGlobalInitError,
             linux_xdg_shell::LinuxXdgShellGlobalInitError,
@@ -1179,7 +1176,7 @@ mod tests {
             NestedClientSessionEvent::Connected { session },
         ];
         let mut log = NestedClientSessionEventLog::new();
-        let mut bridge = crate::core::runtime_bridge::NestedClientSessionCoreBridge::new();
+        let mut bridge = NestedClientSessionCoreBridge::new();
         let mut state = State::new();
 
         // Act
@@ -1215,7 +1212,7 @@ mod tests {
         let (server_stream, _client_stream) =
             UnixStream::pair().expect("UnixStream pair 必须能构造");
         let mut log = NestedClientSessionEventLog::new();
-        let mut bridge = crate::core::runtime_bridge::NestedClientSessionCoreBridge::new();
+        let mut bridge = NestedClientSessionCoreBridge::new();
         let mut state = State::new();
 
         // Act：callback data 观察 stream，但不会调用 insert_client 或发布 Connected。
@@ -1246,7 +1243,7 @@ mod tests {
     fn insert_failure_without_connected_event_does_not_register_core_client() {
         // Arrange：client_insert 模块已单独证明 Err 不会发布 Connected；这里封板消费侧。
         let mut log = NestedClientSessionEventLog::new();
-        let mut bridge = crate::core::runtime_bridge::NestedClientSessionCoreBridge::new();
+        let mut bridge = NestedClientSessionCoreBridge::new();
         let mut state = State::new();
 
         // Act：没有 Connected 输入时，flow 不得猜测 session 或直接写 ClientRegistry。
