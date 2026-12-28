@@ -178,21 +178,43 @@ impl CompositorState {
         previous: Option<WindowId>,
     ) -> Vec<WindowPlacement> {
         let placements = self.current_layout(output);
-        let target = placements
-            .iter()
-            .find(|placement| Some(placement.window) == self.focus.window)
-            .or_else(|| {
-                placements
-                    .iter()
-                    .find(|placement| Some(placement.window) == previous)
-            })
-            .or_else(|| placements.first());
+        let target = self.visible_target(placements.iter().map(|p| (p.slot, p.window)), previous);
         self.focus = FocusState {
             workspace: self.current_workspace,
-            slot: target.map_or(0, |placement| placement.slot),
-            window: target.map(|placement| placement.window),
+            slot: target.map_or(0, |(slot, _)| slot),
+            window: target.map(|(_, id)| id),
         };
         placements
+    }
+
+    // 完整布局与删除中的可见后继共用同一优先级，不依赖后端的窗口表。
+    fn visible_target(
+        &self,
+        visible: impl Iterator<Item = (u8, WindowId)> + Clone,
+        previous: Option<WindowId>,
+    ) -> Option<(u8, WindowId)> {
+        let mut visible = visible;
+        visible
+            .clone()
+            .find(|&(_, id)| Some(id) == self.focus.window)
+            .or_else(|| visible.clone().find(|&(_, id)| Some(id) == previous))
+            .or_else(|| visible.next())
+    }
+
+    /// 仅预选具有固定可见槽范围的布局。全屏依赖焦点，留给正式布局。
+    /// 此处只读，写入仍经 FocusSlot 命令，不能代替完整布局或计算目标矩形。
+    pub(crate) fn tiled_visible_target(
+        &self,
+        previous: Option<WindowId>,
+    ) -> Option<(u8, WindowId)> {
+        let ws = self.current_workspace()?;
+        let count: u8 = match ws.layout {
+            LayoutMode::Grid => 4,
+            LayoutMode::Split => 2,
+            LayoutMode::Fullscreen => return None,
+        };
+        let visible = (0..count).filter_map(|slot| ws.slot_window(slot).map(|id| (slot, id)));
+        self.visible_target(visible, previous)
     }
 
     /// 为当前 workspace 构建 SceneFrame。

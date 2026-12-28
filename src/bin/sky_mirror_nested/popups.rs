@@ -25,6 +25,83 @@ enum LeftDismissal {
     Released,
 }
 
+// Resource 的协议号及后端代号都可能跨 Display 相同，原对象数据也必须相同。
+fn same_object<R: Resource>(a: &R, b: &R) -> bool {
+    !a.id().is_null()
+        && a.id() == b.id()
+        && a.object_data()
+            .zip(b.object_data())
+            .is_some_and(|(x, y)| Arc::ptr_eq(x, y))
+}
+
+pub(super) struct DirectPopup {
+    client: WlClientId,
+    owner: WindowId,
+    parent: ToplevelSurface,
+    popup: PopupSurface,
+}
+
+impl DirectPopup {
+    fn capture(state: &NestedCompositor, popup: &PopupSurface) -> Option<Self> {
+        let parent = popup.get_parent_surface()?;
+        let owner = *state.surface_to_window.get(&parent.id())?;
+        let w = state.windows.get(&owner)?;
+        let client = w._client_id.as_ref()?;
+        let role = popup.xdg_popup();
+        // new_popup 内后端尚未装回新角色的数据。Smithay 已先登记原角色，
+        // 从当前 Shell 的登记表比对两份 Arc，另外由 Display 核两种 ID 及面。
+        let known = state
+            .xdg_shell_state
+            .popup_surfaces()
+            .iter()
+            .rev()
+            .find(|p| p.xdg_popup().id() == role.id())?;
+        (w.window_id == owner
+            && w.publishable(&state.display_handle)
+            && state.core.registry.is_alive(owner)
+            && state
+                .toplevel_to_window
+                .get(&w.toplevel.xdg_toplevel().id())
+                == Some(&owner)
+            && same_object(w.toplevel.wl_surface(), &parent)
+            && popup.alive()
+            && state.local_role(popup.wl_surface(), role, client)
+            && same_object(known.wl_surface(), popup.wl_surface())
+            && same_object(known.xdg_popup(), role))
+        .then(|| Self {
+            client: client.clone(),
+            owner,
+            parent: w.toplevel.clone(),
+            popup: popup.clone(),
+        })
+    }
+
+    fn matches(&self, other: &PopupSurface) -> bool {
+        same_object(self.popup.wl_surface(), other.wl_surface())
+            && same_object(self.popup.xdg_popup(), other.xdg_popup())
+    }
+
+    fn bound_to(&self, state: &NestedCompositor, cut: &PeerCut) -> bool {
+        self.client == cut.client
+            && self.owner == cut.window
+            && self.parent.wl_surface().id() == cut.sid
+            && self.parent.xdg_toplevel().id() == cut.tid
+            && self.popup.wl_surface().id().same_client_as(&cut.sid)
+            && self.popup.xdg_popup().id().same_client_as(&cut.sid)
+            && state.windows.get(&cut.window).is_some_and(|w| {
+                same_object(self.parent.wl_surface(), w.toplevel.wl_surface())
+                    && same_object(self.parent.xdg_toplevel(), w.toplevel.xdg_toplevel())
+            })
+    }
+}
+
+// 只为一次未写入的菜单重试保留原 A。销毁凭据只可消费一次。
+struct MenuRetry {
+    cut: PeerCut,
+    menu: DirectPopup,
+    destroyed: Option<DirectPopup>,
+}
+
 struct ActivePopup {
     owner: WindowId,
     grab: PopupGrab<NestedCompositor>,
@@ -35,6 +112,7 @@ struct ActivePopup {
 #[derive(Default)]
 pub(super) struct Popups {
     manager: PopupManager,
+    retry: Option<Box<MenuRetry>>,
     active: Option<ActivePopup>,
     press: Option<(WindowId, Serial)>,
     pressed_surface: Option<WlSurface>,
@@ -43,6 +121,174 @@ pub(super) struct Popups {
 }
 
 impl NestedCompositor {
+    fn live_menu(&self, cut: &PeerCut) -> Option<DirectPopup> {
+        let CutKind::WithMenu(id, serial) = &cut.kind else {
+            return None;
+        };
+        let active = self.popups.active.as_ref()?;
+        let target = active.grab.current_grab()?;
+        let keyboard = self.seat.get_keyboard()?;
+        if active.left.is_some()
+            || active.grab.has_ended()
+            || active.grab.serial() != *serial
+            || !self.host_focused
+            || self.core.compositor.focus.window != Some(active.owner)
+            || self.pointer_window(active.owner).is_none()
+            || target.id() != *id
+            || id.same_client_as(&cut.sid)
+            || !same_object(&target, &keyboard.current_focus()?)
+            || keyboard.with_grab(|s, g| s == *serial && g.is::<PopupKeyboardGrab<Self>>())
+                != Some(true)
+            || self.pointer_drag.is_some()
+            || self.started_source.is_some()
+            || self.dragging_divider
+            || self.divider_drag_button.is_some()
+            || !self.seat_buttons.is_empty()
+            || self.click_map.is_some()
+            || self.popups.press.is_some()
+            || self.popups.pressed_surface.is_some()
+        {
+            return None;
+        }
+        let PopupKind::Xdg(popup) = self.popups.manager.find_popup(&target)? else {
+            return None;
+        };
+        let menu = DirectPopup::capture(self, &popup)?;
+        (menu.owner == active.owner
+            && menu.client != cut.client
+            && same_object(&target, popup.wl_surface()))
+        .then_some(menu)
+    }
+
+    pub(super) fn remember_menu_retry(&mut self, cut: &PeerCut) {
+        self.popups.retry = self.live_menu(cut).map(|menu| {
+            Box::new(MenuRetry {
+                cut: cut.clone(),
+                menu,
+                destroyed: None,
+            })
+        });
+    }
+
+    fn same_menu(&self, retry: &MenuRetry) -> bool {
+        self.live_menu(&retry.cut).is_some_and(|m| {
+            m.owner == retry.menu.owner
+                && m.client == retry.menu.client
+                && retry.menu.matches(&m.popup)
+                && same_object(m.parent.wl_surface(), retry.menu.parent.wl_surface())
+                && same_object(m.parent.xdg_toplevel(), retry.menu.parent.xdg_toplevel())
+        })
+    }
+
+    fn single_departure(&self, queue: &[PeerCut], retry: &MenuRetry, tip: &DirectPopup) -> bool {
+        let cut = &retry.cut;
+        queue == std::slice::from_ref(cut)
+            && self.tail.is_none()
+            && tip.bound_to(self, cut)
+            && self
+                .display_handle
+                .backend_handle()
+                .get_client_data(cut.client.clone())
+                .is_err()
+            && !self
+                .windows
+                .iter()
+                .any(|(&id, w)| id != cut.window && w._client_id.as_ref() == Some(&cut.client))
+            && self.xdg_shell_state.popup_surfaces().iter().all(|p| {
+                let id = p.wl_surface().id();
+                let role = p.xdg_popup().id();
+                !id.is_null()
+                    && !role.is_null()
+                    && id.same_client_as(&role)
+                    && !id.same_client_as(&cut.sid)
+            })
+    }
+
+    fn take_direct_popup(&mut self, popup: &PopupSurface) -> Option<DirectPopup> {
+        let parent = popup.get_parent_surface()?;
+        let owner = self.surface_to_window.get(&parent.id())?;
+        self.windows
+            .get_mut(owner)?
+            .direct_popups
+            .remove(&popup.xdg_popup().id())
+    }
+
+    pub(super) fn end_popup(&mut self, popup: &PopupSurface) {
+        let origin = self.take_direct_popup(popup);
+        if self.cut_gate.is_none() {
+            self.popup_changed();
+            return;
+        }
+        // Smithay 已取出角色，回调返回后才清父指针。这里仅消费登记，不碰指针锁。
+        if let Some(CutGate::Retry(queue)) = &self.cut_gate
+            && let Some(retry) = &self.popups.retry
+            && retry.destroyed.is_none()
+            && let Some(tip) = origin
+            && tip.matches(popup)
+            && popup
+                .get_parent_surface()
+                .is_some_and(|p| same_object(&p, tip.parent.wl_surface()))
+            && self.single_departure(queue, retry, &tip)
+        {
+            self.popups.retry.as_mut().unwrap().destroyed = Some(tip);
+            return;
+        }
+        self.stop_interleaving();
+    }
+
+    pub(super) fn drop_menu_retry(&mut self) {
+        self.popups.retry = None;
+    }
+
+    pub(super) fn deferred_popup(&self) -> bool {
+        self.popups
+            .retry
+            .as_ref()
+            .is_some_and(|r| r.destroyed.is_some())
+    }
+
+    // 只有已延期的回调限制后继队列。指针抓类型和原号由 revoke_departed 紧邻撤权非阻塞复查。
+    pub(super) fn check_popup_retry(
+        &mut self,
+        queue: &[PeerCut],
+    ) -> Result<(), (WindowId, CutError)> {
+        if let Some(retry) = &self.popups.retry
+            && let Some(tip) = &retry.destroyed
+        {
+            if !self.single_departure(queue, retry, tip) || !self.same_menu(retry) {
+                return Err((retry.cut.window, CutError::Changed));
+            }
+        } else {
+            self.popups.retry = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn settle_popup_retry(&mut self) -> Result<(), CutError> {
+        if let Some(retry) = &self.popups.retry {
+            // 已撤权并首删。只清树，沿用随后的布局同步完成一次指针重判和重绘。
+            self.popups.manager.cleanup();
+            let CutKind::WithMenu(_, serial) = retry.cut.kind else {
+                return Err(CutError::PostWriteFault);
+            };
+            if !self.same_menu(retry)
+                || !self.seat.get_pointer().is_some_and(|p| {
+                    p.try_matches_grab::<PopupPointerGrab<Self>>(serial) == Ok(true)
+                })
+            {
+                return Err(CutError::PostWriteFault);
+            }
+        }
+        self.settle_removal();
+        self.popups.retry = None;
+        Ok(())
+    }
+
+    /// 读取当前弹窗抓取序号，用于在断连清退前后核对同一把抓。
+    pub(super) fn popup_active_serial(&self) -> Option<Serial> {
+        self.popups.active.as_ref().map(|menu| menu.grab.serial())
+    }
+
     /// 将处于弹窗上的键盘目标映射回其 Core 窗口，供可见性判断使用。
     pub(super) fn popup_owner(&self) -> Option<WindowId> {
         self.popups.active.as_ref().map(|menu| menu.owner)
@@ -97,6 +343,35 @@ impl NestedCompositor {
             self.forget_press();
         }
     }
+
+    /// 撤权前核对已登记的按压面与根窗口，遇到空标识拒绝整次清理。
+    pub(super) fn valid_press_ids(&self) -> bool {
+        self.popups
+            .pressed_surface
+            .as_ref()
+            .is_none_or(|s| !s.id().is_null())
+            && self.popups.press.is_none_or(|(id, _)| {
+                self.windows
+                    .get(&id)
+                    .is_some_and(|w| !w.surface_id.is_null())
+            })
+    }
+
+    /// 仅遗忘属于已核实离表连接代的按压，不释放其他客户端的弹窗抓取。
+    pub(super) fn revoke_generation_press(&mut self, anchor: &ObjectId) {
+        let owns = |s: &ObjectId| !s.is_null() && s.same_client_as(anchor);
+        let root = self.popups.press.and_then(|(id, _)| self.windows.get(&id));
+        if root.is_some_and(|w| owns(&w.surface_id))
+            || self
+                .popups
+                .pressed_surface
+                .as_ref()
+                .is_some_and(|s| owns(&s.id()))
+        {
+            self.forget_press();
+        }
+    }
+
     pub(super) fn forget_press(&mut self) {
         self.popups.press = None;
         self.popups.pressed_surface = None;
@@ -244,11 +519,21 @@ impl NestedCompositor {
             .is_err()
         {
             surface.send_popup_done();
+        } else if let Some(origin) = DirectPopup::capture(self, &surface) {
+            if let Some(w) = self.windows.get_mut(&origin.owner) {
+                w.direct_popups.insert(surface.xdg_popup().id(), origin);
+            }
         }
     }
 
     /// 只接受当前窗口和本 seat 的输入序号，不能夺取别的客户端或 DnD 的抓取。
     pub(super) fn grab_popup(&mut self, surface: PopupSurface, seat: WlSeat, serial: Serial) {
+        // 发起过抓取即失去延期资格，即使这次请求未被接受。
+        self.take_direct_popup(&surface);
+        if self.cut_gate.is_some() {
+            self.stop_interleaving();
+            return;
+        }
         let kind = PopupKind::Xdg(surface.clone());
         let Ok(root) = find_popup_root_surface(&kind) else {
             surface.send_popup_done();

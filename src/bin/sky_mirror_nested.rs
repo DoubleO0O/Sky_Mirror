@@ -111,7 +111,6 @@ mod linux_nested {
         },
     };
 
-    #[cfg(test)]
     use crate::core::workspace::LayoutMode;
     use crate::core::{
         action::{Action, StackCycleDirection},
@@ -392,9 +391,131 @@ mod linux_nested {
         last_configured_size: Option<(i32, i32)>,
         last_configured_activated: Option<bool>,
         _client_id: Option<WlClientId>,
+        local_role_verified: bool,
+        placement_stamp: Option<PlacementStamp>,
+        // 凭据随父根释放。普通窗口空表不分配，移除根时无需扫描全体弹窗。
+        direct_popups: HashMap<ObjectId, popups::DirectPopup>,
+    }
+
+    impl ManagedWindow {
+        fn publishable(&self, display: &DisplayHandle) -> bool {
+            let sid = &self.surface_id;
+            let tid = self.toplevel.xdg_toplevel().id();
+            self.local_role_verified
+                && !sid.is_null()
+                && !tid.is_null()
+                && sid.same_client_as(&tid)
+                && *sid == self.toplevel.wl_surface().id()
+                && self.toplevel.alive()
+                && self.toplevel.wl_surface().is_alive()
+                && self._client_id.as_ref().is_some_and(|client| {
+                    let h = display.backend_handle();
+                    h.get_client_data(client.clone()).is_ok()
+                        && h.get_client(sid.clone()).ok().as_ref() == Some(client)
+                        && h.get_client(tid).ok().as_ref() == Some(client)
+                })
+        }
     }
 
     type PointerTarget = (WlSurface, Point<f64, Logical>);
+
+    // 客户及两种 ID 均来自同一 Display 的原登记。重试不沿用数字窗号作授权。
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct PeerCut {
+        window: WindowId,
+        client: WlClientId,
+        sid: ObjectId,
+        tid: ObjectId,
+        kind: CutKind,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum CutKind {
+        Live,
+        Separate,
+        Ordinary,
+        WithMenu(ObjectId, Serial),
+    }
+
+    /// 仅记录上次完整配置中实际可见、单占且几何不依赖其他槽的窗口。
+    /// Grid / Split 的目标矩形完全由工作区、槽、输出、比例及内缩量决定。
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct PlacementStamp {
+        placed: WindowPlacement,
+        layout: LayoutMode,
+        output: OutputSize,
+        gap: u32,
+        split_ratio: Option<u32>,
+    }
+
+    impl PlacementStamp {
+        fn capture(
+            ws: &crate::core::workspace::Workspace,
+            placed: WindowPlacement,
+            output: OutputSize,
+            gap: u32,
+        ) -> Option<Self> {
+            use crate::core::workspace::SlotContent;
+            let slot = ws.slots.get(placed.slot as usize)?;
+            if ws.id != placed.workspace
+                || slot.id != placed.slot
+                || !matches!(slot.content, SlotContent::Single(id) if id == placed.window)
+            {
+                return None;
+            }
+            let split_ratio = match ws.layout {
+                LayoutMode::Grid => None,
+                LayoutMode::Split if placed.slot < 2 => Some(ws.effective_split_ratio().to_bits()),
+                _ => return None,
+            };
+            Some(Self {
+                placed,
+                layout: ws.layout,
+                output,
+                gap,
+                split_ratio,
+            })
+        }
+    }
+
+    /// 提前发布机会和同代尾窗集合独立。只有最后一根通过身份复核后才允许结算。
+    enum EarlyFocus {
+        Pending,
+        Deferred,
+        Published(ObjectId),
+    }
+
+    struct RemovalTail {
+        owner: WlClientId,
+        remaining: HashMap<WindowId, (ObjectId, ObjectId)>,
+        kind: CutKind,
+        early: EarlyFocus,
+    }
+
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    enum CutError {
+        Identity,
+        Changed,
+        Overlap,
+        StillBusy,
+        PostWriteFault,
+        Incomplete,
+        Pointer(smithay::input::pointer::FocusRefusal),
+    }
+
+    #[derive(Debug, Clone)]
+    enum CutGate {
+        Retry(Vec<PeerCut>),
+        Failed(WindowId, CutError),
+    }
+
+    #[derive(Debug)]
+    enum CutResult {
+        NotApplicable,
+        Cleared,
+        Refused(CutError),
+        PostWriteFault,
+    }
 
     /// Sky Mirror Nested 合成器运行时状态。
     struct NestedCompositor {
@@ -435,6 +556,8 @@ mod linux_nested {
         windows: HashMap<WindowId, ManagedWindow>,
         surface_to_window: HashMap<ObjectId, WindowId>,
         toplevel_to_window: HashMap<ObjectId, WindowId>,
+        cut_gate: Option<CutGate>,
+        tail: Option<RemovalTail>,
 
         output_size: OutputSize,
         pointer_location: Point<f64, Logical>,
@@ -450,6 +573,9 @@ mod linux_nested {
 
     impl NestedCompositor {
         fn should_quit_after_dispatch(&mut self) -> Result<bool, Box<dyn std::error::Error>> {
+            if let Some(blocked) = self.cut_gate.as_ref() {
+                return Err(format!("unresolved removal: {blocked:?}").into());
+            }
             if self.should_quit {
                 // 同批输入可能先于关闭排队。退出会跳过常规帧前发送，不等待客户端处理。
                 self.flush_client_events()?;
@@ -541,6 +667,8 @@ mod linux_nested {
                 windows: HashMap::new(),
                 surface_to_window: HashMap::new(),
                 toplevel_to_window: HashMap::new(),
+                cut_gate: None,
+                tail: None,
                 output_size: initial_size,
                 pointer_location: (0.0, 0.0).into(),
                 modifiers: ModifierState::default(),
@@ -617,6 +745,9 @@ mod linux_nested {
         }
 
         fn sync_layout_after_change(&mut self, pressed_on: Option<PointerTarget>) {
+            if self.cut_gate.is_some() {
+                return;
+            }
             if self.anim.is_animating() {
                 self.anim
                     .retain_workspace_flips(self.core.compositor.current_workspace());
@@ -643,7 +774,7 @@ mod linux_nested {
                     .and_then(|keyboard| keyboard.current_focus())
                     .and_then(|surface| self.surface_to_window.get(&surface.id()).copied())
             });
-            let placements = self
+            let mut placements = self
                 .core
                 .compositor
                 .layout_with_visible_focus(size, previous);
@@ -651,23 +782,37 @@ mod linux_nested {
             let mut placed_sizes: Vec<(WindowId, (i32, i32))> =
                 Vec::with_capacity(placements.len());
 
-            for placement in placements {
+            for placement in &mut placements {
                 let win_id = placement.window;
                 let rect = self.inset_rect(placement.rect);
+                placement.rect = rect;
                 if self.config.animation.enabled {
                     self.anim.set_layout_target(win_id, rect_to_anim(rect));
                 }
-                placed_sizes.push((
-                    win_id,
-                    (rect.width.max(1) as i32, rect.height.max(1) as i32),
-                ));
+                placed_sizes.push((win_id, Self::placement_size(rect)));
             }
 
             for (&win_id, managed) in &mut self.windows {
-                let placement_size = placed_sizes
-                    .iter()
-                    .find(|(id, _)| *id == win_id)
-                    .map(|(_, size)| *size);
+                if managed.window_id != win_id
+                    || self.surface_to_window.get(&managed.surface_id) != Some(&win_id)
+                    || self
+                        .toplevel_to_window
+                        .get(&managed.toplevel.xdg_toplevel().id())
+                        != Some(&win_id)
+                    || !managed.publishable(&self.display_handle)
+                {
+                    continue;
+                }
+                let placement = placements.iter().find(|p| p.window == win_id);
+                let placement_size = placement.map(|p| Self::placement_size(p.rect));
+                managed.placement_stamp = placement.and_then(|p| {
+                    PlacementStamp::capture(
+                        self.core.compositor.current_workspace()?,
+                        *p,
+                        size,
+                        self.config.theme.slot_gap_px,
+                    )
+                });
                 let is_focused = self.host_focused && focused_win == Some(win_id);
 
                 let decision = if let Some(bounds) = resized_bounds {
@@ -684,21 +829,7 @@ mod linux_nested {
                     )
                 };
                 if let Some(decision) = decision {
-                    managed.toplevel.with_pending_state(|state| {
-                        if let Some((target_w, target_h)) = decision.size {
-                            state.size = Some((target_w, target_h).into());
-                        }
-                        if decision.activated {
-                            state.states.set(xdg_toplevel::State::Activated);
-                        } else {
-                            state.states.unset(xdg_toplevel::State::Activated);
-                        }
-                    });
-                    managed.toplevel.send_configure();
-                    if let Some(size) = decision.size {
-                        managed.last_configured_size = Some(size);
-                    }
-                    managed.last_configured_activated = Some(decision.activated);
+                    Self::publish_configuration(managed, decision);
                 }
             }
             self.reconcile_popups();
@@ -707,13 +838,165 @@ mod linux_nested {
             self.revoke_stale_click(Some(&placed_sizes));
             self.revoke_hidden_content(&placed_sizes);
             if self.click_map.is_none() || self.click_start().is_none() {
-                self.retarget_pointer(pressed_on);
+                let popup = self.deferred_popup();
+                if self.tail.is_some() || popup {
+                    // 从本次布局到这里，弹窗同步和撤权均不改变几何。只复用内缩后的
+                    // 矩形和顺序，命中仍按最新弹窗、子面与按压状态重新查询。
+                    let placed: SmallVec<[(u8, WindowId, Rect); 4]> = placements
+                        .iter()
+                        .map(|p| (p.slot, p.window, p.rect))
+                        .collect();
+                    // 仅在本轮必做完整命中时领取之前的请求。沿用尾刷的失效撤权，
+                    // 下面的撤权或指针派发若再次置位，仍由原 flush 出口处理。
+                    if popup
+                        && self.host_focused
+                        && pressed_on.is_none()
+                        && self.seat_buttons.is_empty()
+                        && std::mem::take(&mut self.retarget_after_dispatch)
+                    {
+                        self.revoke_invalid_content(&[]);
+                    }
+                    self.retarget_pointer_in(pressed_on, Some(&placed));
+                } else {
+                    self.retarget_pointer(pressed_on);
+                }
             }
             self.needs_redraw = true;
         }
 
+        fn publish_configuration(managed: &mut ManagedWindow, decision: WindowConfigureDecision) {
+            managed.toplevel.with_pending_state(|state| {
+                if let Some((target_w, target_h)) = decision.size {
+                    state.size = Some((target_w, target_h).into());
+                }
+                if decision.activated {
+                    state.states.set(xdg_toplevel::State::Activated);
+                } else {
+                    state.states.unset(xdg_toplevel::State::Activated);
+                }
+            });
+            managed.toplevel.send_configure();
+            if let Some(size) = decision.size {
+                managed.last_configured_size = Some(size);
+            }
+            managed.last_configured_activated = Some(decision.activated);
+        }
+
+        // 仅在已撤空键焦、没有菜单和抓取时寻找目标，此时 previous 必为空。
+        // 按 Core 可见焦点规则先找可见请求，再取首个可见槽。隐藏槽不参与。
+        // 只读固定槽，无需执行完整布局或提前写 Core 焦点。
+        fn early_successor(&self) -> Option<(u8, WindowId, (i32, i32))> {
+            let core = &self.core.compositor;
+            let ws = core.current_workspace()?;
+            let keyboard = self.seat.get_keyboard()?;
+            if !self.host_focused
+                || self.popup_owner().is_some()
+                || keyboard.is_grabbed()
+                || keyboard.current_focus().is_some()
+                || core.focus.workspace != ws.id
+                || self.output_size != core.current_output_size()
+            {
+                return None;
+            }
+            let (slot, id) = core.tiled_visible_target(None)?;
+            let w = self.pointer_window(id)?;
+            let stamp = w.placement_stamp?;
+            let placed = stamp.placed;
+            let size = Self::placement_size(placed.rect);
+            if placed.slot != slot
+                || placed.window != id
+                || PlacementStamp::capture(
+                    ws,
+                    placed,
+                    self.output_size,
+                    self.config.theme.slot_gap_px,
+                ) != Some(stamp)
+                || w.last_configured_size != Some(size)
+                || w.last_configured_activated != Some(false)
+                || !w.remap_armed
+                || w.last_buffer_error.is_some()
+                || !(w.pending_buffer.as_ref().is_some_and(|b| b.is_alive()) || w.texture.is_some())
+                || !self.core.registry.is_alive(id)
+                || w.window_id != id
+                || self.surface_to_window.get(&w.surface_id) != Some(&id)
+                || self.toplevel_to_window.get(&w.toplevel.xdg_toplevel().id()) != Some(&id)
+            {
+                return None;
+            }
+            Some((slot, id, size))
+        }
+
+        fn publish_successor(&mut self) {
+            let Some(tail) = &self.tail else { return };
+            if tail.remaining.is_empty() || !matches!(tail.early, EarlyFocus::Pending) {
+                return;
+            }
+            let target = self.early_successor();
+            let Some(tail) = self.tail.as_mut() else {
+                return;
+            };
+            let Some((slot, id, size)) = target else {
+                // 仍选中同代待删根时可等待下一个后继。活目标失去资格后只等尾部同步。
+                if self
+                    .core
+                    .compositor
+                    .focus
+                    .window
+                    .is_none_or(|id| !tail.remaining.contains_key(&id))
+                {
+                    tail.early = EarlyFocus::Deferred;
+                }
+                return;
+            };
+            // 删除可使焦点落到 Split 隐藏槽。命令执行后再核目标，随后才允许
+            // 同一批内的 Seat、数据源和后续关闭请求观察到新的可见后继。
+            tail.early = EarlyFocus::Deferred;
+            if self.core.compositor.focus.window != Some(id)
+                || self.core.compositor.focus.slot != slot
+            {
+                self.request_action(Action::FocusSlot(slot));
+                if self.core.compositor.focus.window != Some(id)
+                    || self.core.compositor.focus.slot != slot
+                {
+                    return;
+                }
+            }
+            let (Some(tail), Some(w)) = (self.tail.as_mut(), self.windows.get_mut(&id)) else {
+                return;
+            };
+            tail.early = EarlyFocus::Published(w.toplevel.wl_surface().id());
+            let decision = WindowConfigureDecision {
+                size: Some(size),
+                activated: true,
+            };
+            Self::publish_configuration(w, decision);
+            self.sync_keyboard_focus();
+        }
+
+        // 删除提交只负责释放该根并经 Core 关闭。统一在每次提交后的结算点
+        // 校准可见后继，首删出口即保持一致。只允许最后一根执行完整同步。
+        fn settle_removal(&mut self) {
+            self.publish_successor();
+            if self
+                .tail
+                .as_ref()
+                .is_some_and(|tail| !tail.remaining.is_empty())
+            {
+                return;
+            }
+            self.sync_layout_and_configure();
+            self.tail = None;
+        }
+
+        fn placement_size(rect: Rect) -> (i32, i32) {
+            (rect.width.max(1) as i32, rect.height.max(1) as i32)
+        }
+
         /// Core 在解映期间保留选中窗口，但 Seat 只能聚焦仍有输入资格的目标。
         fn sync_keyboard_focus(&mut self) {
+            if self.cut_gate.is_some() {
+                return;
+            }
             let target_surface = self
                 .host_focused
                 .then(|| {
@@ -730,6 +1013,16 @@ mod linux_nested {
                 .flatten();
 
             if let Some(keyboard) = self.seat.get_keyboard() {
+                // 只抑制本次尾同步中已发布、仍精确命中的键焦。抓取和失焦照常派发。
+                if let Some(tail) = &self.tail
+                    && tail.remaining.is_empty()
+                    && let EarlyFocus::Published(root) = &tail.early
+                    && target_surface.as_ref().is_some_and(|s| s.id() == *root)
+                    && !keyboard.is_grabbed()
+                    && keyboard.current_focus() == target_surface
+                {
+                    return;
+                }
                 let serial = SERIAL_COUNTER.next_serial();
                 keyboard.set_focus(self, target_surface, serial);
                 // Smithay 0.7 的 leave 分支没有 focus_changed(None) 回调。
@@ -807,7 +1100,17 @@ mod linux_nested {
 
         /// 将当前纯数据工作区、布局与焦点状态保存到会话文件。
         fn save_session_to_path(&mut self, path: &Path) -> std::io::Result<()> {
+            if let Some(blocked) = self.cut_gate.as_ref() {
+                return Err(std::io::Error::other(format!(
+                    "unsaved removal: {blocked:?}"
+                )));
+            }
             self.prune_disconnected_windows();
+            if let Some(blocked) = self.cut_gate.as_ref() {
+                return Err(std::io::Error::other(format!(
+                    "save prune refused: {blocked:?}"
+                )));
+            }
             session_lifecycle::save(path, &self.core)
         }
 
@@ -828,9 +1131,12 @@ mod linux_nested {
 
         /// 清理已断开连接客户端残留的窗口，并回收过期或已退出的待分配终端进程。
         fn prune_disconnected_windows(&mut self) {
+            if self.cut_gate.is_some() {
+                return;
+            }
             prune_pending_spawn(&mut self.pending_spawn, Instant::now());
             self.cleanup_popups();
-            let dead_windows: Vec<WindowId> = self
+            let mut dead_windows: Vec<WindowId> = self
                 .windows
                 .iter()
                 .filter_map(|(&win_id, managed)| {
@@ -844,16 +1150,396 @@ mod linux_nested {
             if dead_windows.is_empty() {
                 return;
             }
-            for win_id in dead_windows {
-                self.remove_managed_window(win_id);
+            // 主动清理没有协议顺序，按登记窗口号排序，同一连接代连续处理。
+            dead_windows.sort_unstable();
+            let mut groups = Vec::<Vec<WindowId>>::new();
+            let mut indices = HashMap::new();
+            for id in dead_windows {
+                let owner = self.windows[&id]._client_id.clone();
+                let index = *indices.entry(owner).or_insert_with(|| {
+                    groups.push(Vec::new());
+                    groups.len() - 1
+                });
+                groups[index].push(id);
             }
-            self.sync_layout_and_configure();
+            for id in groups.into_iter().flatten() {
+                if self.remove_managed_window(id, None) {
+                    self.settle_removal();
+                }
+                if matches!(self.cut_gate, Some(CutGate::Failed(..))) {
+                    return;
+                }
+            }
         }
 
-        fn remove_managed_window(&mut self, win_id: WindowId) {
+        /// 登记时以同一 Display 查回资源并核 Arc 身份。协议号、槽号和代号本身都不能跨 Display。
+        fn local_role(&self, root: &WlSurface, role: &impl Resource, owner: &WlClientId) -> bool {
+            let sid = root.id();
+            let tid = role.id();
+            let h = self.display_handle.backend_handle();
+            !sid.is_null()
+                && !tid.is_null()
+                && sid.same_client_as(&tid)
+                && h.get_client(sid.clone()).ok().as_ref() == Some(owner)
+                && h.get_client(tid).ok().as_ref() == Some(owner)
+                && WlSurface::from_id(&self.display_handle, sid)
+                    .ok()
+                    .is_some_and(|local| {
+                        local
+                            .object_data()
+                            .zip(root.object_data())
+                            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+                    })
+        }
+
+        // 角色回调直接传回原句柄。prune 仅用入表凭据，不伪造 destroyed 的 ClientId 参数。
+        fn peer_cut(
+            &self,
+            window: WindowId,
+            role: Option<&ToplevelSurface>,
+        ) -> Result<PeerCut, CutError> {
+            let w = self.windows.get(&window).ok_or(CutError::Identity)?;
+            let sid = &w.surface_id;
+            let tid = w.toplevel.xdg_toplevel().id();
+            if w.window_id != window
+                || sid.is_null()
+                || tid.is_null()
+                || !sid.same_client_as(&tid)
+                || w.toplevel.wl_surface().id() != *sid
+                || self.surface_to_window.get(sid) != Some(&window)
+                || self.toplevel_to_window.get(&tid) != Some(&window)
+                || !self.core.registry.is_alive(window)
+            {
+                return Err(CutError::Identity);
+            }
+            if let Some(surface) = role {
+                let same_resource = |a: &WlSurface, b: &WlSurface| {
+                    a.object_data()
+                        .zip(b.object_data())
+                        .is_some_and(|(x, y)| Arc::ptr_eq(x, y))
+                };
+                if surface.wl_surface().id() != *sid
+                    || surface.xdg_toplevel().id() != tid
+                    || !same_resource(surface.wl_surface(), w.toplevel.wl_surface())
+                {
+                    return Err(CutError::Identity);
+                }
+            }
+            let client = w._client_id.as_ref().ok_or(CutError::Identity)?;
+            if !w.local_role_verified {
+                return Err(CutError::Identity);
+            }
+            let h = self.display_handle.backend_handle();
+            let kind = if h.get_client_data(client.clone()).is_ok() {
+                if role.is_none() && w.toplevel.alive() && w.toplevel.wl_surface().is_alive() {
+                    return Err(CutError::Changed);
+                }
+                CutKind::Live
+            } else if self.pointer_drag.is_some() || !self.seat_buttons.is_empty() {
+                CutKind::Separate
+            } else if let Some(menu) = self.popup_focus() {
+                if menu.id().is_null() {
+                    return Err(CutError::Identity);
+                }
+                if menu.id().same_client_as(sid) {
+                    CutKind::Separate
+                } else {
+                    let keyboard = self.seat.get_keyboard().ok_or(CutError::Changed)?;
+                    let serial = self.popup_active_serial().ok_or(CutError::Changed)?;
+                    if keyboard.current_focus().map(|f| f.id()) != Some(menu.id())
+                        || h.get_client(menu.id()).is_err()
+                        || keyboard.with_grab(|s, g| {
+                            s == serial && g.is::<smithay::desktop::PopupKeyboardGrab<Self>>()
+                        }) != Some(true)
+                    {
+                        return Err(CutError::Changed);
+                    }
+                    CutKind::WithMenu(menu.id(), serial)
+                }
+            } else if self.popup_owner().is_some()
+                || self.click_map.is_some()
+                || self.seat.get_keyboard().is_some_and(|k| k.is_grabbed())
+            {
+                CutKind::Separate
+            } else {
+                CutKind::Ordinary
+            };
+            Ok(PeerCut {
+                window,
+                client: client.clone(),
+                sid: sid.clone(),
+                tid,
+                kind,
+            })
+        }
+
+        // 前置拒绝不写焦点。操作后不变量破坏必须单独终止，禁止当作 Busy 重试。
+        fn revoke_departed(
+            &mut self,
+            client: &WlClientId,
+            anchor: &ObjectId,
+            grab: Option<Serial>,
+        ) -> CutResult {
+            use CutResult::*;
+            if anchor.is_null() {
+                return Refused(CutError::Identity);
+            }
+            if self
+                .display_handle
+                .backend_handle()
+                .get_client_data(client.clone())
+                .is_ok()
+            {
+                return NotApplicable;
+            }
+            let Some(keyboard) = self.seat.get_keyboard() else {
+                return Refused(CutError::Changed);
+            };
+            let clear_key = match keyboard.current_focus() {
+                Some(f) if f.id().is_null() => return Refused(CutError::Identity),
+                Some(f) => f.id().same_client_as(anchor),
+                None => false,
+            };
+            if clear_key && keyboard.is_grabbed() {
+                return Refused(CutError::Changed);
+            }
+            let cache = match &self.last_under {
+                Some((s, _)) if s.id().is_null() => return Refused(CutError::Identity),
+                Some((s, _)) => s.id().same_client_as(anchor),
+                None => false,
+            };
+            let Some(p) = self.seat.get_pointer() else {
+                return Refused(CutError::Changed);
+            };
+            if let Some(serial) = grab {
+                match p.try_matches_grab::<smithay::desktop::PopupPointerGrab<Self>>(serial) {
+                    Ok(true) => (),
+                    Ok(false) => return Refused(CutError::Changed),
+                    Err(e) => return Refused(CutError::Pointer(e)),
+                }
+            }
+            if let Err(e) = p.invalidate_disconnected_focus(anchor) {
+                return Refused(CutError::Pointer(e));
+            }
+            if cache {
+                self.last_under = None;
+            }
+            if clear_key {
+                let serial = SERIAL_COUNTER.next_serial();
+                keyboard.set_focus(self, None, serial);
+                if keyboard.current_focus().is_some() {
+                    return PostWriteFault;
+                }
+                set_data_device_focus(&self.display_handle, &self.seat, None);
+            }
+            Cleared
+        }
+
+        // 首次撤权覆盖已离表的完整连接代。只有该代连续且身份匹配的销毁回调
+        // 才可共用末次布局，活连接的显式销毁始终独立结算。
+        fn commit_cut(&mut self, cut: &PeerCut) -> Result<(), CutError> {
+            let continuation = self.tail.as_ref().is_some_and(|tail| {
+                tail.kind == cut.kind
+                    && tail.owner == cut.client
+                    && tail
+                        .remaining
+                        .get(&cut.window)
+                        .is_some_and(|(s, t)| *s == cut.sid && *t == cut.tid)
+            });
+            if self.tail.is_some() && !continuation {
+                return Err(CutError::Changed);
+            }
+            if !continuation {
+                let mut next = None;
+                if matches!(cut.kind, CutKind::Ordinary | CutKind::WithMenu(..)) {
+                    if !self.valid_press_ids() {
+                        return Err(CutError::Identity);
+                    }
+                    let mut remaining = HashMap::new();
+                    for (&id, w) in &self.windows {
+                        if id == cut.window || w._client_id.as_ref() != Some(&cut.client) {
+                            continue;
+                        }
+                        let peer = self.peer_cut(id, None)?;
+                        if peer.client != cut.client
+                            || peer.kind != cut.kind
+                            || !peer.sid.same_client_as(&cut.sid)
+                        {
+                            return Err(CutError::Identity);
+                        }
+                        remaining.insert(id, (peer.sid, peer.tid));
+                    }
+                    if !remaining.is_empty() {
+                        let lost_key = self
+                            .seat
+                            .get_keyboard()
+                            .and_then(|k| k.current_focus())
+                            .is_some_and(|s| !s.id().is_null() && s.id().same_client_as(&cut.sid));
+                        next = Some(RemovalTail {
+                            owner: cut.client.clone(),
+                            remaining,
+                            kind: cut.kind.clone(),
+                            early: if lost_key {
+                                EarlyFocus::Pending
+                            } else {
+                                EarlyFocus::Deferred
+                            },
+                        });
+                    }
+                }
+                let result = match &cut.kind {
+                    CutKind::Live | CutKind::Separate => CutResult::NotApplicable,
+                    CutKind::Ordinary => self.revoke_departed(&cut.client, &cut.sid, None),
+                    CutKind::WithMenu(_, serial) => {
+                        self.revoke_departed(&cut.client, &cut.sid, Some(*serial))
+                    }
+                };
+                match result {
+                    CutResult::Refused(reason) => return Err(reason),
+                    CutResult::PostWriteFault => return Err(CutError::PostWriteFault),
+                    CutResult::NotApplicable
+                        if !matches!(cut.kind, CutKind::Live | CutKind::Separate) =>
+                    {
+                        return Err(CutError::Changed);
+                    }
+                    CutResult::Cleared => {
+                        self.revoke_generation_press(&cut.sid);
+                    }
+                    _ => (),
+                }
+                self.tail = next;
+            } else if let Some(tail) = &mut self.tail {
+                tail.remaining.remove(&cut.window);
+            }
+            self.commit_removal(cut.window);
+            Ok(())
+        }
+
+        // 保留首次拒绝原因。活连接的显式销毁也需完整登记凭据，不能只凭窗口号删除。
+        fn remove_managed_window(&mut self, id: WindowId, role: Option<&ToplevelSurface>) -> bool {
+            if matches!(self.cut_gate, Some(CutGate::Failed(..))) {
+                return false;
+            }
+            let cut = match self.peer_cut(id, role) {
+                Ok(v) => v,
+                Err(reason) => {
+                    self.cut_gate = Some(CutGate::Failed(id, reason));
+                    return false;
+                }
+            };
+            if self.deferred_popup() {
+                self.stop_interleaving();
+                return false;
+            }
+            if let Some(CutGate::Retry(queue)) = &mut self.cut_gate {
+                if let Some(old) = queue.iter().find(|old| old.window == id) {
+                    if old != &cut {
+                        self.cut_gate = Some(CutGate::Failed(id, CutError::Changed));
+                    }
+                } else if cut.kind == CutKind::Separate {
+                    self.stop_interleaving();
+                } else {
+                    queue.push(cut);
+                }
+                return false;
+            }
+            match self.commit_cut(&cut) {
+                Ok(()) => true,
+                Err(reason) => {
+                    use smithay::input::pointer::FocusRefusal::Busy;
+                    self.cut_gate = Some(match reason {
+                        CutError::Pointer(Busy) => {
+                            self.remember_menu_retry(&cut);
+                            CutGate::Retry(vec![cut])
+                        }
+                        _ => CutGate::Failed(id, reason),
+                    });
+                    false
+                }
+            }
+        }
+
+        fn drain_cuts(&mut self, queue: Vec<PeerCut>) -> Result<(), (WindowId, CutError)> {
+            // 先整批核对，逐项再验，以防中途布局改变了弹窗抓取。
+            for cut in &queue {
+                if self.peer_cut(cut.window, None).as_ref() != Ok(cut) {
+                    return Err((cut.window, CutError::Changed));
+                }
+            }
+            self.check_popup_retry(&queue)?;
+            self.cut_gate = None;
+            // 入队前只有队首实际遇到一次未写入的 WouldBlock。后继每个完整连接代
+            // 各有一次重验，队首不得再领取预算。只重验当前见证，绝不回放已提交的代。
+            let mut retried = HashSet::new();
+            if let Some(first) = queue.first() {
+                retried.insert(first.client.clone());
+            }
+            for cut in queue {
+                use smithay::input::pointer::FocusRefusal::Busy;
+                let checked = |state: &mut Self| {
+                    if state.peer_cut(cut.window, None).as_ref() != Ok(&cut) {
+                        return Err(CutError::Changed);
+                    }
+                    state.commit_cut(&cut)
+                };
+                let mut result = checked(self);
+                if result == Err(CutError::Pointer(Busy)) && retried.insert(cut.client.clone()) {
+                    result = checked(self);
+                }
+                if let Err(reason) = result {
+                    let failure = match reason {
+                        CutError::Pointer(Busy) => CutError::StillBusy,
+                        e => e,
+                    };
+                    return Err((cut.window, failure));
+                }
+                self.settle_popup_retry().map_err(|e| (cut.window, e))?;
+            }
+            Ok(())
+        }
+
+        // 只在 dispatch / prune 出口重验，不泵新事件，不等待锁。
+        fn finish_removals(&mut self) -> std::io::Result<()> {
+            let result = match self.cut_gate.clone() {
+                Some(CutGate::Failed(id, reason)) => Err((id, reason)),
+                Some(CutGate::Retry(queue)) => self.drain_cuts(queue),
+                None => Ok(()),
+            };
+            result
+                .and_then(
+                    |()| match self.tail.as_ref().and_then(|t| t.remaining.keys().min()) {
+                        Some(&id) => Err((id, CutError::Incomplete)),
+                        None => Ok(()),
+                    },
+                )
+                .map_err(|(id, reason)| {
+                    self.drop_menu_retry();
+                    self.cut_gate = Some(CutGate::Failed(id, reason));
+                    let message = match reason {
+                        CutError::Incomplete => format!("window {id} missing removal callback"),
+                        // 写后故障可能发生在首删前的键焦复核，也可能发生在首删后的弹窗结算。
+                        CutError::PostWriteFault => {
+                            format!("window {id} removal failed after state change: {reason:?}")
+                        }
+                        _ => format!("window {id} first removal refused: {reason:?}"),
+                    };
+                    std::io::Error::other(message)
+                })
+        }
+
+        fn stop_interleaving(&mut self) {
+            if let Some(CutGate::Retry(queue)) = &self.cut_gate {
+                if let Some(v) = queue.first() {
+                    self.cut_gate = Some(CutGate::Failed(v.window, CutError::Overlap));
+                }
+            }
+        }
+
+        fn commit_removal(&mut self, win_id: WindowId) {
             if let Some(w) = self.windows.get(&win_id) {
                 self.before_drag_destroy(w.surface_id.clone());
             }
+
             if let Some(managed) = self.windows.remove(&win_id) {
                 self.anim.forget_window_layout(win_id);
                 self.surface_to_window.remove(&managed.surface_id);
@@ -1181,6 +1867,9 @@ mod linux_nested {
 
         /// 将 Winit 输入事件分发到快捷键或聚焦的 Wayland 客户端。
         fn handle_winit_input(&mut self, event: SmithayInputEvent<winit::WinitInput>) {
+            if self.cut_gate.is_some() {
+                return;
+            }
             match event {
                 SmithayInputEvent::Keyboard { event } => {
                     let keycode = event.key_code();
@@ -1614,6 +2303,10 @@ mod linux_nested {
         }
 
         fn commit(&mut self, surface: &WlSurface) {
+            if self.cut_gate.is_some() {
+                self.stop_interleaving();
+                return;
+            }
             let sid = surface.id();
             let Some(&win_id) = self.surface_to_window.get(&sid) else {
                 if self.content_root(surface).is_some() {
@@ -1677,7 +2370,7 @@ mod linux_nested {
             });
 
             // Smithay re-enters surface state when resetting and sending configure.
-            if configure_remap && managed.toplevel.alive() && surface.is_alive() {
+            if configure_remap && managed.publishable(&self.display_handle) {
                 managed.toplevel.reset_initial_configure_sent();
                 managed.toplevel.send_configure();
             }
@@ -1741,6 +2434,10 @@ mod linux_nested {
         }
 
         fn new_toplevel(&mut self, surface: ToplevelSurface) {
+            if self.cut_gate.is_some() {
+                self.stop_interleaving();
+                return;
+            }
             let Some(win_id) = self.core.registry.try_create_mock() else {
                 eprintln!("[Sky Mirror] 窗口 ID 空间已耗尽，拒绝接管新 toplevel");
                 return;
@@ -1772,6 +2469,9 @@ mod linux_nested {
             let surface_id = surface.wl_surface().id();
             let toplevel_id = surface.xdg_toplevel().id();
             let client_id = surface.wl_surface().client().map(|c| c.id());
+            let local_role_verified = client_id.as_ref().is_some_and(|owner| {
+                self.local_role(surface.wl_surface(), surface.xdg_toplevel(), owner)
+            });
 
             self.surface_to_window.insert(surface_id.clone(), win_id);
             self.toplevel_to_window.insert(toplevel_id, win_id);
@@ -1791,6 +2491,9 @@ mod linux_nested {
                     last_configured_size: None,
                     last_configured_activated: None,
                     _client_id: client_id,
+                    local_role_verified,
+                    placement_stamp: None,
+                    direct_popups: HashMap::new(),
                 },
             );
 
@@ -1802,6 +2505,10 @@ mod linux_nested {
         }
 
         fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+            if self.cut_gate.is_some() {
+                self.stop_interleaving();
+                return;
+            }
             self.track_popup(surface, positioner);
         }
 
@@ -1809,8 +2516,8 @@ mod linux_nested {
             self.grab_popup(surface, seat, serial);
         }
 
-        fn popup_destroyed(&mut self, _surface: PopupSurface) {
-            self.popup_changed();
+        fn popup_destroyed(&mut self, surface: PopupSurface) {
+            self.end_popup(&surface);
         }
 
         fn reposition_request(
@@ -1819,6 +2526,10 @@ mod linux_nested {
             positioner: PositionerState,
             token: u32,
         ) {
+            if self.cut_gate.is_some() {
+                self.stop_interleaving();
+                return;
+            }
             self.position_popup(&surface, positioner);
             // Smithay 将原 token 和新几何放进同一轮 xdg_surface.configure。
             surface.send_repositioned(token);
@@ -1827,13 +2538,28 @@ mod linux_nested {
         fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
             let tid = surface.xdg_toplevel().id();
             if let Some(win_id) = self.toplevel_to_window.get(&tid).copied() {
-                self.remove_managed_window(win_id);
-                self.sync_layout_and_configure();
+                if self.remove_managed_window(win_id, Some(&surface)) {
+                    self.settle_removal();
+                }
             }
         }
     }
 
-    fn configure_server_decoration(toplevel: ToplevelSurface) {
+    fn configure_server_decoration(state: &mut NestedCompositor, toplevel: ToplevelSurface) {
+        if state.cut_gate.is_some() {
+            state.stop_interleaving();
+            return;
+        }
+        let tid = toplevel.xdg_toplevel().id();
+        let Some(id) = state.toplevel_to_window.get(&tid) else {
+            return;
+        };
+        let Some(w) = state.windows.get(id) else {
+            return;
+        };
+        if w.surface_id != toplevel.wl_surface().id() || !w.publishable(&state.display_handle) {
+            return;
+        }
         toplevel.with_pending_state(|pending| {
             pending.decoration_mode = Some(DecorationMode::ServerSide)
         });
@@ -1843,15 +2569,15 @@ mod linux_nested {
 
     impl XdgDecorationHandler for NestedCompositor {
         fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-            configure_server_decoration(toplevel);
+            configure_server_decoration(self, toplevel);
         }
 
         fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecorationMode) {
-            configure_server_decoration(toplevel);
+            configure_server_decoration(self, toplevel);
         }
 
         fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-            configure_server_decoration(toplevel);
+            configure_server_decoration(self, toplevel);
         }
     }
 
@@ -2100,6 +2826,9 @@ mod linux_nested {
                 }
             }
             pub(super) fn before_drag_destroy(&mut self, id: ObjectId) {
+                if self.cut_gate.is_some() {
+                    return;
+                }
                 let Some(drag) = self.pointer_drag.as_ref() else {
                     return;
                 };
@@ -2418,6 +3147,10 @@ mod linux_nested {
     }
 
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+        // 断连后还需比较完整连接代。必须在打开宿主和处理任何资源之前拒绝不支持的后端。
+        if !smithay::input::pointer::supports_disconnected_focus() {
+            return Err("断连焦点清理要求 Rust Wayland 服务端，当前后端不受支持".into());
+        }
         let config_path = SkyMirrorConfig::default_config_path();
         let mut config_watcher = ConfigFileWatcher::load(&config_path);
         let config = config_watcher.config().clone();
@@ -2462,6 +3195,7 @@ mod linux_nested {
             .insert_source(
                 crate::host::HostEvents::new(winit_loop),
                 |event, _, state| match event {
+                    _ if state.cut_gate.is_some() => (),
                     WinitEvent::Resized { size, .. } => state.resize_host(size),
                     WinitEvent::Input(input) => state.handle_winit_input(input),
                     WinitEvent::Redraw => state.needs_redraw = true,
@@ -2484,8 +3218,12 @@ mod linux_nested {
             .insert_source(
                 Generic::new(display, Interest::READ, PollMode::Level),
                 |_, display, state| {
+                    if state.cut_gate.is_some() {
+                        return Err(std::io::Error::other("unresolved peer removal"));
+                    }
                     // SAFETY: 仅分发协议请求，不移动、替换或释放已向 calloop 注册的 Display。
                     unsafe { display.get_mut() }.dispatch_clients(state)?;
+                    state.finish_removals()?;
                     state.flush_content_pointer();
                     Ok(PostAction::Continue)
                 },
@@ -2526,6 +3264,9 @@ mod linux_nested {
                 Err(error) => break Err(error),
             }
             state.prune_disconnected_windows();
+            if let Err(err) = state.finish_removals() {
+                break Err(err.into());
+            }
             let now = Instant::now();
             if now.saturating_duration_since(last_config_poll) >= CONFIG_POLL_INTERVAL {
                 last_config_poll = now;
