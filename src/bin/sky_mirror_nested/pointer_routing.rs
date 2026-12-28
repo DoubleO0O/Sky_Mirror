@@ -367,7 +367,7 @@ impl NestedCompositor {
     /// 每次运动重新定位当前区。达到阈值就同步，拖动中切布局或缺区也沿用该规则。
     fn update_divider_drag(&mut self) {
         let next = ratio_from_drag_x(self.pointer_location.x, self.output_size);
-        if !self.core.compositor.apply_split_ratio(next, Some(0.002)) {
+        if !self.core.apply_split_ratio(next, Some(0.002)) {
             return;
         }
         self.sync_layout_and_configure();
