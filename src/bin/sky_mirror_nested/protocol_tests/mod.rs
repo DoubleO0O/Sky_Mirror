@@ -2052,6 +2052,124 @@ mod keyboard_balance {
         );
     }
 
+    // 移窗成功与否都归合成器消费。用重绘标志区分首次同步和被过滤的重复按下。
+    fn move_with_repeated_digit(s: &mut NestedCompositor, digit: u32) {
+        input(s, &[(XKB_KEY_ALT_L, D), (XKB_KEY_SHIFT_L, D)]);
+        s.needs_redraw = false;
+        input(s, &[(digit, D)]);
+        assert!(s.needs_redraw);
+        assert_eq!(s.consumed_shortcuts, HashSet::from([digit]));
+
+        s.needs_redraw = false;
+        input(s, &[(digit, D), (XKB_KEY_SHIFT_L, U), (XKB_KEY_ALT_L, U)]);
+        assert!(!s.needs_redraw);
+        assert!(s.consumed_shortcuts.contains(&digit));
+        input(s, &[(digit, U)]);
+        assert!(s.consumed_shortcuts.is_empty());
+        assert!(!s.needs_redraw);
+    }
+
+    #[test]
+    fn slot_move_shortcuts_keep_digit_edges_and_move_once() {
+        use crate::core::workspace::SlotContent;
+
+        // 同一窗口走遍四格。数字按放不能送到客户端，修饰键及随后普通键必须配平。
+        let (mut d, mut s) = server();
+        alt(&mut s, XKB_KEY_G);
+        let mut a = TestClient::connect(&mut d, &mut s);
+        let ka = bind(&mut a);
+        let wa = a.frame_window(&mut d, &mut s);
+        let id = s.core.compositor.focus.window.unwrap();
+        let workspace = s.core.compositor.current_workspace;
+        for (digit, source, target) in [
+            (XKB_KEY_2, 0, 1),
+            (XKB_KEY_3, 1, 2),
+            (XKB_KEY_4, 2, 3),
+            (XKB_KEY_1, 3, 0),
+        ] {
+            move_with_repeated_digit(&mut s, digit);
+            let c = &s.core.compositor;
+            assert_eq!(c.current_workspace, workspace);
+            assert_eq!((c.focus.slot, c.focus.window), (target, Some(id)));
+            let ws = c.current_workspace().unwrap();
+            assert_eq!(ws.slot_window(source), None);
+            assert_eq!(ws.slot_window(target), Some(id));
+            input(&mut s, &[(X, D), (X, U)]);
+            a.sync_frames(&mut d, &mut s);
+            assert_eq!(keys(&a, &ka).target.as_ref(), Some(&wa.0));
+            assert!(keys(&a, &ka).held.is_empty());
+            assert_eq!(
+                a.events.key_edges,
+                [
+                    (56, Down),
+                    (42, Down),
+                    (42, Up),
+                    (56, Up),
+                    (45, Down),
+                    (45, Up)
+                ]
+            );
+            a.events.key_edges.clear();
+        }
+
+        // 第二个客户端从槽 1 叠入槽 0，原窗口保留在栈底，按键接收者仍是移入的窗口。
+        let mut b = TestClient::connect(&mut d, &mut s);
+        let kb = bind(&mut b);
+        let wb = b.frame_window(&mut d, &mut s);
+        let second = s.core.compositor.focus.window.unwrap();
+        assert_ne!(second, id);
+        assert_eq!(s.core.compositor.focus.slot, 1);
+        move_with_repeated_digit(&mut s, XKB_KEY_1);
+        let ws = s.core.compositor.current_workspace().unwrap();
+        let SlotContent::Stack(stack) = &ws.slots[0].content else {
+            panic!("移入已有窗口的槽位应形成栈");
+        };
+        assert_eq!(stack.windows, [id, second]);
+        assert_eq!(stack.active, 1);
+        assert_eq!(ws.slot_window(1), None);
+        input(&mut s, &[(X, D), (X, U)]);
+        a.sync_frames(&mut d, &mut s);
+        b.sync_frames(&mut d, &mut s);
+        assert!(a.events.key_edges.is_empty());
+        assert_eq!(keys(&b, &kb).target.as_ref(), Some(&wb.0));
+        assert!(keys(&b, &kb).held.is_empty());
+        assert_eq!(
+            b.events.key_edges,
+            [
+                (56, Down),
+                (42, Down),
+                (42, Up),
+                (56, Up),
+                (45, Down),
+                (45, Up)
+            ]
+        );
+    }
+
+    #[test]
+    fn slot_move_shortcuts_consume_rejected_moves() {
+        let (mut d, mut s) = server();
+        // 无焦窗和同槽都会拒绝移动，仍要同步并消费完整的数字键序列。
+        assert!(s.core.compositor.focus.window.is_none());
+        move_with_repeated_digit(&mut s, XKB_KEY_4);
+        assert!(s.core.compositor.focus.window.is_none());
+        let mut c = TestClient::connect(&mut d, &mut s);
+        let k = bind(&mut c);
+        let w = c.frame_window(&mut d, &mut s);
+        let before = s.core.compositor.focus.window.unwrap();
+        assert_eq!(s.core.compositor.focus.slot, 0);
+        move_with_repeated_digit(&mut s, XKB_KEY_1);
+        c.sync_frames(&mut d, &mut s);
+        assert_eq!(s.core.compositor.focus.window, Some(before));
+        assert_eq!(s.core.compositor.focus.slot, 0);
+        assert_eq!(keys(&c, &k).target.as_ref(), Some(&w.0));
+        assert!(keys(&c, &k).held.is_empty());
+        assert_eq!(
+            c.events.key_edges,
+            [(56, Down), (42, Down), (42, Up), (56, Up)]
+        );
+    }
+
     /// 四个比例键各自消费按放，重复按下不重排，端点上的新按下仍触发布局同步。
     #[test]
     fn relative_split_shortcuts_keep_physical_key_ownership() {
