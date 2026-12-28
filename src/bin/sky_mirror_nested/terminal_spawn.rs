@@ -1,6 +1,7 @@
 //! 终端启动与单条待关联进程的所有权管理。
 
 use std::{
+    io::{self, Write},
     path::Path,
     process::{Child, Command},
     thread,
@@ -11,9 +12,19 @@ use std::{
 const PENDING_SPAWN_TTL: Duration = Duration::from_secs(5);
 
 pub(super) fn spawn_terminal(command: &str, socket_name: &str) -> Option<(u32, Child)> {
+    spawn_terminal_with_diagnostics(command, socket_name, io::stdout(), io::stderr())
+}
+
+/// 诊断写失败不能中断 Child 的移交，也不能阻止调用方在启动失败后清理旧记录。
+fn spawn_terminal_with_diagnostics(
+    command: &str,
+    socket_name: &str,
+    mut stdout: impl Write,
+    mut stderr: impl Write,
+) -> Option<(u32, Child)> {
     let cmd = command.trim();
     if cmd.is_empty() {
-        eprintln!("[Sky Mirror] terminal_command 为空，跳过启动客户端");
+        let _ = writeln!(stderr, "[Sky Mirror] terminal_command 为空，跳过启动客户端");
         return None;
     }
     let mut parts = cmd.split_whitespace();
@@ -33,14 +44,15 @@ pub(super) fn spawn_terminal(command: &str, socket_name: &str) -> Option<(u32, C
     match command.spawn() {
         Ok(child) => {
             let pid = child.id();
-            println!(
+            let _ = writeln!(
+                stdout,
                 "[Sky Mirror] 已启动客户端 `{cmd}` (pid={pid}) -> WAYLAND_DISPLAY={}",
                 socket_name
             );
             Some((pid, child))
         }
         Err(err) => {
-            eprintln!("[Sky Mirror] 启动客户端 `{cmd}` 失败: {err}");
+            let _ = writeln!(stderr, "[Sky Mirror] 启动客户端 `{cmd}` 失败: {err}");
             None
         }
     }
@@ -137,6 +149,113 @@ pub(super) fn resolve_pending_spawn_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 只关闭测试管道的读端，记录诊断本次写入的真实错误，不替换进程标准流。
+    struct ClosedPipe {
+        writer: io::PipeWriter,
+        error: Option<io::ErrorKind>,
+    }
+
+    impl ClosedPipe {
+        fn new() -> Self {
+            let (reader, writer) = io::pipe().unwrap();
+            drop(reader);
+            Self {
+                writer,
+                error: None,
+            }
+        }
+    }
+
+    impl Write for ClosedPipe {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let result = self.writer.write(bytes);
+            self.error = result.as_ref().err().map(io::Error::kind);
+            result
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.writer.flush()
+        }
+    }
+
+    /// 沿用启动后再替换旧项的顺序。先收回所有自有 Child，再断言 PID 与槽位。
+    fn attempt(command: &str, stdout: impl Write, stderr: impl Write) -> Option<u32> {
+        let old = Command::new("/bin/sleep").arg("1").spawn().unwrap();
+        let old_pid = old.id();
+        let mut pending = Some(PendingSpawn {
+            slot: Some(1),
+            pid: old_pid,
+            child: Some(old),
+            created_at: Instant::now(),
+        });
+        let spawned = spawn_terminal_with_diagnostics(command, "td-socket", stdout, stderr);
+        let pid = spawned.as_ref().map(|(pid, _)| *pid);
+        apply_spawn_attempt(
+            &mut pending,
+            Some(2),
+            spawned.map(|(pid, child)| (pid, Some(child))),
+            Instant::now(),
+        );
+        let entry = pending
+            .as_ref()
+            .map(|p| (p.pid, p.child.as_ref().map(Child::id), p.slot));
+        cleanup_pending_spawn(&mut pending);
+
+        assert_eq!(entry, pid.map(|id| (id, Some(id), Some(2))));
+        for owned_pid in [Some(old_pid), pid].into_iter().flatten() {
+            let path = format!("/proc/{owned_pid}");
+            assert!(!Path::new(&path).try_exists().unwrap(), "{path} 仍存在");
+        }
+        pid
+    }
+
+    /// 成功日志仍走 stdout，断管时也应交出真实句柄并完成待关联登记。
+    #[test]
+    fn broken_stdout_preserves_spawned_child() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let pid = attempt("  /bin/true  ", &mut stdout, &mut stderr).unwrap();
+        assert_eq!(
+            stdout,
+            format!(
+                "[Sky Mirror] 已启动客户端 `/bin/true` (pid={pid}) -> WAYLAND_DISPLAY=td-socket\n"
+            )
+            .as_bytes()
+        );
+        assert!(stderr.is_empty());
+
+        let mut closed = ClosedPipe::new();
+        assert!(attempt("/bin/true", &mut closed, &mut stderr).is_some());
+        assert_eq!(closed.error, Some(io::ErrorKind::BrokenPipe));
+        assert!(stderr.is_empty());
+    }
+
+    /// 目录不能作为程序执行。空命令仅验证函数边界，两者都不得保留旧项。
+    #[test]
+    fn broken_stderr_preserves_failed_and_empty_attempts() {
+        // Linux 对执行目录返回 EACCES，按当前系统语言生成同一错误的显示文本。
+        let denied = io::Error::from_raw_os_error(13);
+        let failure = format!("[Sky Mirror] 启动客户端 `/` 失败: {denied}\n");
+        for (command, expected) in [
+            (" / ", failure.as_str()),
+            (
+                "  \t",
+                "[Sky Mirror] terminal_command 为空，跳过启动客户端\n",
+            ),
+        ] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            assert!(attempt(command, &mut stdout, &mut stderr).is_none());
+            assert_eq!(stderr, expected.as_bytes());
+            assert!(stdout.is_empty());
+
+            let mut closed = ClosedPipe::new();
+            assert!(attempt(command, &mut stdout, &mut closed).is_none());
+            assert_eq!(closed.error, Some(io::ErrorKind::BrokenPipe));
+            assert!(stdout.is_empty());
+        }
+    }
 
     #[test]
     fn pending_spawn_clears_on_failure_exit_timeout_and_isolates_unrelated_clients() {
