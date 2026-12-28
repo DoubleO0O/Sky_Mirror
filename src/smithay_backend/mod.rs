@@ -62,6 +62,8 @@ pub mod client_id;
 pub mod client_insert;
 /// Nested client session 的跨平台纯数据身份与映射边界。
 pub mod client_session;
+/// 将跨平台会话记录经核心运行时桥接器转换为 client 的注册与关闭。
+pub mod client_session_bridge;
 /// Smithay 诊断请求事件适配探针。
 #[cfg(feature = "smithay-probe")]
 pub mod diagnostic_event;

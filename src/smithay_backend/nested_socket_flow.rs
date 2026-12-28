@@ -7,13 +7,10 @@
 //! 留给后续阶段。
 
 use crate::{
-    core::{
-        client::ClientId,
-        runtime_bridge::{NestedClientSessionBridgeOutcome, NestedClientSessionCoreBridge},
-        state::State,
-    },
+    core::{client::ClientId, state::State},
     smithay_backend::{
         client_session::NestedClientSessionId,
+        client_session_bridge::{NestedClientSessionBridgeOutcome, NestedClientSessionCoreBridge},
         nested_socket_probe::{NestedSocketAcceptProbe, NestedSocketAcceptProbeReport},
     },
 };
@@ -149,11 +146,11 @@ mod tests {
             backend_event::BackendEvent,
             client::ClientKind,
             command::{CommandResult, CoreCommand},
-            runtime_bridge::NestedClientSessionBridgeOutcome,
             state::State,
         },
         smithay_backend::{
             client_session::{NestedClientSessionEventKind, NestedClientSessionId},
+            client_session_bridge::NestedClientSessionBridgeOutcome,
             linux_adapter::SmithayLinuxAdapterCapabilities,
         },
     };
