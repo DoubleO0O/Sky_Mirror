@@ -1,4 +1,5 @@
 mod content_tests;
+mod menu_continue;
 use super::*;
 use crate::core::session::{SessionState, workspace_from_session};
 use std::io::{Read, Write};
