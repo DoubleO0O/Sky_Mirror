@@ -1,47 +1,40 @@
 //! compositor 的集中式全局状态与唯一状态修改入口。
 //!
 //! `State` 是事件循环持有的根状态，包含 compositor-owned 状态和 WindowRegistry。
-//! `CompositorState` 统一持有 backend、workspace、focus、output 与运行标志；
+//! `CompositorState` 集中管理 workspace、focus、output 和运行标志。
 //! 输入必须先转换为 Action，再通过 `State::dispatch_action()` 修改这些状态。
 //!
 //! 从状态到绘制的路径保持只读：
 //! Workspace -> LayoutEngine -> SceneBuilder -> RenderPlanner -> RenderFrame。
-//! backend 不参与 session 序列化，OutputState 也由未来真实输出发现流程负责。
+//! 输出与运行标志不参与会话恢复，平台资源由各入口自行管理。
 
 use std::{fs, io};
 
 pub use crate::core::workspace::{SlotStackSummary, StackCycleDirection, StackCycleOutcome};
 
-use crate::{
-    backend::drm::DrmBackend,
-    core::{
-        action::Action,
-        client::{ClientId, ClientKind, ClientRegistry},
-        command::{CommandHandler, CommandResult, CoreCommand},
-        diagnostics::DebugBundle,
-        focus::FocusState,
-        inspector::{Inspector, SystemDebugSnapshot},
-        layout::{LayoutEngine, OutputSize, WindowPlacement},
-        output::OutputState,
-        render::{RenderFrame, RenderPlanner},
-        scene::{SceneBuilder, SceneFrame},
-        session::{SessionState, workspace_from_session, workspace_to_session},
-        surface::{SurfaceId, SurfaceRegistry, SurfaceRole},
-        validator::{StateValidator, ValidationReport},
-        window::{WindowKind, WindowRegistry},
-        workspace::{DEFAULT_SPLIT_RATIO, LayoutMode, WindowId, Workspace, clamp_split_ratio},
-    },
+use crate::core::{
+    action::Action,
+    client::{ClientId, ClientKind, ClientRegistry},
+    command::{CommandHandler, CommandResult, CoreCommand},
+    diagnostics::DebugBundle,
+    focus::FocusState,
+    inspector::{Inspector, SystemDebugSnapshot},
+    layout::{LayoutEngine, OutputSize, WindowPlacement},
+    output::OutputState,
+    render::{RenderFrame, RenderPlanner},
+    scene::{SceneBuilder, SceneFrame},
+    session::{SessionState, workspace_from_session, workspace_to_session},
+    surface::{SurfaceId, SurfaceRegistry, SurfaceRole},
+    validator::{StateValidator, ValidationReport},
+    window::{WindowKind, WindowRegistry},
+    workspace::{DEFAULT_SPLIT_RATIO, LayoutMode, WindowId, Workspace, clamp_split_ratio},
 };
 
 /// compositor 自身拥有的集中状态。
 ///
-/// 所有 workspace、focus、output 和 backend 生命周期都聚合在该结构中，
+/// 将工作区、焦点、输出和主循环运行位集中到同一处，
 /// 避免多个模块分别持有可变副本而产生不一致。
 pub struct CompositorState {
-    /// 当前 backend 实例。
-    ///
-    /// 默认入口持有 DRM 占位后端；nested 的宿主后端由 Winit 单独持有。
-    backend: Option<DrmBackend>,
     /// compositor 管理的全部 workspace。
     pub workspaces: Vec<Workspace>,
     /// 当前活动 workspace 的稳定 ID。
@@ -64,15 +57,13 @@ pub struct CompositorState {
 impl CompositorState {
     /// 创建默认 compositor 状态。
     ///
-    /// 初始化三个固定 workspace、空焦点和 1920x1080 虚拟输出；
-    /// backend 只被构造，尚未执行 `init()`。
+    /// 初始化三个固定 workspace、空焦点和 1920x1080 虚拟输出，主循环尚未启动。
     pub fn new() -> Self {
-        Self::with_backend(Some(DrmBackend::new()), OutputState::default_virtual())
+        Self::with_output(OutputState::default_virtual())
     }
 
-    fn with_backend(backend: Option<DrmBackend>, output: OutputState) -> Self {
+    fn with_output(output: OutputState) -> Self {
         Self {
-            backend,
             workspaces: vec![Workspace::new(0), Workspace::new(1), Workspace::new(2)],
             current_workspace: 0,
             focus: FocusState::new(),
@@ -82,17 +73,8 @@ impl CompositorState {
         }
     }
 
-    /// 初始化 backend 并将 compositor 标记为运行状态。
-    ///
-    /// EventLoop 根据 `running` 控制 dispatch 循环，该方法是统一的启动边界。
+    /// 打开主循环的运行位。入口在此之前完成自身的资源初始化。
     pub fn start(&mut self) {
-        // backend 初始化必须发生在运行阶段，而不是纯状态构造阶段。
-        if let Some(backend) = &mut self.backend {
-            backend.init();
-        }
-
-        // Lifecycle invariant: `running` 只在集中状态边界修改；退出路径也必须通过
-        // 对应的统一状态操作更新它，不能由 backend 或 renderer 直接写入。
         self.running = true;
     }
 
@@ -646,7 +628,7 @@ impl CompositorState {
 
     /// 用 session 中的纯数据替换可恢复状态。
     ///
-    /// backend、output 和 running 不在参数中，因此不会被 session 覆盖或重建。
+    /// 输出和运行位不在参数中，恢复会话不会改动它们。
     /// 替换完成后统一刷新 focus，修正可能不再指向 active window 的恢复数据。
     pub fn replace_session_state(
         &mut self,
@@ -660,7 +642,7 @@ impl CompositorState {
         // 焦点先按 session 快照恢复，随后由 refresh_focus 做一致性校验。
         self.focus = focus;
 
-        // workspace 集合整体替换，backend、output 和 running 保持当前运行期实例。
+        // 整体替换 workspace 集合，保留当前输出和运行位。
         self.workspaces = workspaces;
 
         // 恢复不是一次新的 stack 动画，不能把旧运行期结果泄漏到新 session。
@@ -676,7 +658,7 @@ impl CompositorState {
 /// `compositor` 包含 compositor-owned 运行状态，`registry` 独立负责 WindowId 分配。
 /// 该分层确保 registry 只有一个生命周期，不会在 CompositorState 初始化时临时创建。
 pub struct State {
-    /// workspace、focus、output、backend 等集中状态。
+    /// 工作区、焦点、输出和运行位。
     pub compositor: CompositorState,
     /// 全局唯一窗口 ID 注册表。
     pub registry: WindowRegistry,
@@ -822,7 +804,7 @@ impl State {
 
     /// 为持有自身后端的入口建立空工作区和注册表，首个真实窗口到达时才分配 ID。
     pub(crate) fn new_empty(size: OutputSize) -> Self {
-        Self::with_compositor(CompositorState::with_backend(None, OutputState::new(size)))
+        Self::with_compositor(CompositorState::with_output(OutputState::new(size)))
     }
 
     fn with_compositor(compositor: CompositorState) -> Self {
@@ -1393,7 +1375,7 @@ impl State {
     /// 从 JSON 文件恢复 workspace、focus、stack 和 WindowRegistry。
     ///
     /// 读取或反序列化失败时返回错误，调用方可以继续使用当前默认状态。
-    /// backend 与 OutputState 保持现有实例，不参与恢复。
+    /// 当前输出和运行位不参与恢复。
     pub fn load_session(&mut self, path: &str) -> io::Result<()> {
         // 先完整读取文件，避免部分内容直接修改运行中状态。
         let json = fs::read_to_string(path)?;
@@ -1518,6 +1500,56 @@ mod tests {
         validator::ValidationIssueKind,
         workspace::{LayoutMode, SlotContent, StackCycleDirection},
     };
+
+    /// 启动只能打开运行位，不能给空入口分配模拟窗口或重置已有输出和焦点。
+    #[test]
+    fn start_preserves_default_and_empty_state() {
+        let virtual_size = OutputSize {
+            width: 1920,
+            height: 1080,
+        };
+        let custom_size = OutputSize {
+            width: 813,
+            height: 619,
+        };
+        let mut prototype = State::new();
+        let mut empty = State::new_empty(custom_size);
+
+        let first = &prototype.compositor.workspaces[0];
+        assert_eq!(first.window_ids(), [1, 2, 3]);
+        assert_eq!(
+            [0, 1, 2, 3].map(|slot| first.slot_window(slot)),
+            [Some(1), Some(2), Some(3), None]
+        );
+        assert_eq!(prototype.registry.next_id(), 4);
+        assert_eq!(prototype.compositor.focus.window, Some(1));
+        assert!(empty.registry.records().is_empty());
+        for workspace in &empty.compositor.workspaces {
+            for slot in &workspace.slots {
+                assert!(matches!(&slot.content, SlotContent::Empty));
+            }
+        }
+        assert_eq!(empty.registry.next_id(), 1);
+        assert_eq!(empty.compositor.focus.window, None);
+
+        for (state, size) in [(&mut prototype, virtual_size), (&mut empty, custom_size)] {
+            assert!(!state.compositor.running);
+            assert_eq!(state.compositor.current_output_size(), size);
+            assert_eq!(state.compositor.workspaces.len(), 3);
+            let before = serde_json::to_value(state.session_snapshot()).unwrap();
+            let records = state.registry.records().to_vec();
+
+            state.compositor.start();
+
+            assert!(state.compositor.running);
+            assert_eq!(state.registry.records(), records.as_slice());
+            assert_eq!(state.compositor.current_output_size(), size);
+            assert_eq!(
+                serde_json::to_value(state.session_snapshot()).unwrap(),
+                before
+            );
+        }
+    }
 
     /// 验证循环切换会更新焦点并在 State 上保留完整 outcome。
     #[test]
@@ -2359,6 +2391,14 @@ mod tests {
 
         let mut state = State::new();
 
+        // 已启动的输出和运行位不属于会话，恢复不能将它们重置为构造默认值。
+        let size = OutputSize {
+            width: 1024,
+            height: 768,
+        };
+        state.compositor.resize_output(size);
+        state.compositor.start();
+
         // State::new 创建的默认窗口 1 必须先存在，才能验证加载后确实被清理。
         assert!(state.registry.get(1).is_some());
 
@@ -2367,6 +2407,8 @@ mod tests {
         // load_session 完成文件读取后立即清理测试文件，不污染真实运行环境。
         fs::remove_file(&path).expect("测试 session 文件必须能够删除");
         load_result.expect("测试 session 必须能够成功加载");
+        assert!(state.compositor.running);
+        assert_eq!(state.compositor.current_output_size(), size);
 
         // registry 重建后不得残留 State::new 创建的默认窗口 metadata。
         assert!(state.registry.get(1).is_none());

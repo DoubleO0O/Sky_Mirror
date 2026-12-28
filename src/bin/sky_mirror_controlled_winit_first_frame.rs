@@ -1723,6 +1723,8 @@ mod controlled_runner {
         let mut coordinator =
             NestedRuntimeCoordinator::with_production_protocol_bootstrap(&socket_name)?;
         coordinator.initialize_winit_output_on_current_thread()?;
+        // 仅保留默认状态构造前的创建日志，此路径不初始化 DRM。
+        let _backend = crate::backend::drm::DrmBackend::new();
         let mut state = State::new();
         // 启动前只读基线：关闭验证只认本次运行捕获的确切身份与该基线的差分/保持性。
         let baseline = snapshot_alive_identities(&state);
@@ -2149,6 +2151,8 @@ mod controlled_runner {
                 .into());
             }
         };
+        // 仅保留默认状态构造前的创建日志，此路径不初始化 DRM。
+        let _backend = crate::backend::drm::DrmBackend::new();
         let mut state = State::new();
 
         // 启动前只读基线：startup workspace 必须真实存在于同一个 State 的列表中。
@@ -2387,6 +2391,8 @@ mod controlled_runner {
         let mut coordinator =
             NestedRuntimeCoordinator::with_production_protocol_bootstrap(&socket_name)?;
         coordinator.initialize_winit_output_on_current_thread()?;
+        // 仅保留默认状态构造前的创建日志，此路径不初始化 DRM。
+        let _backend = crate::backend::drm::DrmBackend::new();
         let mut state = State::new();
         let (client_sender, client_receiver) = mpsc::channel();
         let (shm_path_sender, shm_path_receiver) = mpsc::channel();

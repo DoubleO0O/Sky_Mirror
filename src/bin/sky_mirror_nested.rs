@@ -4,9 +4,6 @@
 //! `CardAnimationEngine`、暗夜玻璃主题配置 `SkyMirrorConfig` 与 Smithay 0.7
 //! Winit/EGL/GLES 宿主窗口直接汇合，提供可持续运行的真实 Wayland 桌面体验。
 
-#[path = "../backend/mod.rs"]
-#[allow(dead_code)]
-mod backend;
 #[path = "../core/mod.rs"]
 #[allow(dead_code)]
 mod core;
