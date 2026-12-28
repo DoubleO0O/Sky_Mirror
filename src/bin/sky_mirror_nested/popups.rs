@@ -19,11 +19,23 @@ use smithay::{
 
 type Origin = Point<i32, Logical>;
 
+/// 只跟踪本次菜单被左按撤销后的宿主边沿，随菜单换代或退场丢弃。
+enum LeftDismissal {
+    AwaitRelease,
+    Released,
+}
+
+struct ActivePopup {
+    owner: WindowId,
+    grab: PopupGrab<NestedCompositor>,
+    left: Option<LeftDismissal>,
+}
+
 /// Smithay 管理树与抓取链。记录在此的序号只对应已经转发的用户输入。
 #[derive(Default)]
 pub(super) struct Popups {
     manager: PopupManager,
-    active: Option<(WindowId, PopupGrab<NestedCompositor>)>,
+    active: Option<ActivePopup>,
     press: Option<(WindowId, Serial)>,
     pressed_surface: Option<WlSurface>,
     drawn: Vec<WlSurface>,
@@ -33,11 +45,11 @@ pub(super) struct Popups {
 impl NestedCompositor {
     /// 将处于弹窗上的键盘目标映射回其 Core 窗口，供可见性判断使用。
     pub(super) fn popup_owner(&self) -> Option<WindowId> {
-        self.popups.active.as_ref().map(|(id, _)| *id)
+        self.popups.active.as_ref().map(|menu| menu.owner)
     }
 
     pub(super) fn popup_focus(&self) -> Option<WlSurface> {
-        self.popups.active.as_ref()?.1.current_grab()
+        self.popups.active.as_ref()?.grab.current_grab()
     }
 
     /// 拖放撤销必须保留解映前的归属，即使该面当前已不能接收指针。
@@ -91,10 +103,94 @@ impl NestedCompositor {
     }
 
     pub(super) fn owns_popup_pointer(&self, pointer: &PointerHandle<Self>) -> bool {
-        self.popups.active.as_ref().is_some_and(|(_, grab)| {
-            let serial = grab.serial();
+        self.popups.active.as_ref().is_some_and(|menu| {
+            let serial = menu.grab.serial();
             pointer.with_grab(|s, g| s == serial && g.is::<PopupPointerGrab<Self>>()) == Some(true)
         })
+    }
+
+    /// 在真实左按交给 Smithay 前核对两把抓。回调返回后再确认是本次按下撤了菜单。
+    pub(super) fn popup_left_press(&self, pointer: &PointerHandle<Self>) -> Option<Serial> {
+        let serial = self.popups.active.as_ref()?.grab.serial();
+        let keyboard = self.seat.get_keyboard()?;
+        (self.owns_popup_pointer(pointer)
+            && keyboard.with_grab(|s, g| s == serial && g.is::<PopupKeyboardGrab<Self>>())
+                == Some(true))
+        .then_some(serial)
+    }
+
+    /// 已 dismiss 的角色在销毁前仍可能让 has_ended 返回假。与 cleanup_popups 一样
+    /// 核对回根，且只接受键焦已还给同一活根、指针无目标、两把抓都已退出的情形。
+    fn popup_returned_to_root(&self, pointer: &PointerHandle<Self>) -> bool {
+        let Some(id) = self.popup_owner() else {
+            return false;
+        };
+        let Some(window) = self.pointer_window(id) else {
+            return false;
+        };
+        let root = window.toplevel.wl_surface();
+        self.host_focused
+            && self.core.compositor.focus.window == Some(id)
+            && self.pointer_drag.is_none()
+            && !pointer.is_grabbed()
+            && pointer.current_focus().is_none()
+            && self.popup_focus().as_ref() == Some(root)
+            && self
+                .seat
+                .get_keyboard()
+                .is_some_and(|k| !k.is_grabbed() && k.current_focus().as_ref() == Some(root))
+    }
+
+    pub(super) fn observe_popup_dismissal(
+        &mut self,
+        pointer: &PointerHandle<Self>,
+        serial: Serial,
+    ) {
+        if self.popup_returned_to_root(pointer)
+            && let Some(menu) = &mut self.popups.active
+            && menu.grab.serial() == serial
+        {
+            menu.left = Some(LeftDismissal::AwaitRelease);
+        }
+    }
+
+    /// 首次宿主左放即结束等待。别键仍在握时直接作废，后续孤立左放不能补领。
+    /// Cancel 在内部配平时不会经过这里。
+    pub(super) fn observe_popup_left_release(&mut self) {
+        if let Some(menu) = &mut self.popups.active
+            && matches!(menu.left, Some(LeftDismissal::AwaitRelease))
+        {
+            menu.left = (self.host_focused
+                && self.seat_buttons.is_empty()
+                && self.divider_drag_button.is_none()
+                && self.pointer_drag.is_none()
+                && self.seat.get_pointer().is_some_and(|p| !p.is_grabbed()))
+            .then_some(LeftDismissal::Released);
+        }
+    }
+
+    /// 下一次左按即消费，未命中分隔条也不能留给以后的点击。
+    pub(super) fn take_popup_left_release(&mut self) -> bool {
+        matches!(
+            self.popups
+                .active
+                .as_mut()
+                .and_then(|menu| menu.left.take()),
+            Some(LeftDismissal::Released)
+        )
+    }
+
+    pub(super) fn finish_popup_for_divider(&mut self, pointer: &PointerHandle<Self>) -> bool {
+        if !self.seat_buttons.is_empty()
+            || self.popups.press.is_some()
+            || self.popups.pressed_surface.is_some()
+            || self.retarget_after_dispatch
+            || !self.popup_returned_to_root(pointer)
+        {
+            return false;
+        }
+        self.finish_popup_grab();
+        true
     }
 
     /// GTK 可在按钮释放后才发出 grab，请求中仍携带按下时的 serial。
@@ -162,7 +258,7 @@ impl NestedCompositor {
             let _ = PopupManager::dismiss_popup(&root, &kind);
             return;
         };
-        let current = self.popups.active.as_ref().map(|(_, g)| g.serial());
+        let current = self.popups.active.as_ref().map(|menu| menu.grab.serial());
         let keyboard = self.seat.get_keyboard();
         let pointer = self.seat.get_pointer();
         let trusted = self.host_focused
@@ -206,12 +302,16 @@ impl NestedCompositor {
             k.set_focus(self, grab.current_grab(), serial);
             k.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
         }
-        self.popups.active = Some((id, grab));
+        self.popups.active = Some(ActivePopup {
+            owner: id,
+            grab,
+            left: None,
+        });
     }
 
     /// 切换根窗口前中止该菜单链。不能清除随后由其他协议设置的抓取。
     fn finish_popup_grab(&mut self) {
-        let Some((_, mut grab)) = self.popups.active.take() else {
+        let Some(ActivePopup { mut grab, .. }) = self.popups.active.take() else {
             return;
         };
         let serial = grab.serial();
@@ -251,7 +351,10 @@ impl NestedCompositor {
     /// 客户端可直接销毁角色或断连，不能只依赖按钮释放才能恢复父窗口。
     pub(super) fn cleanup_popups(&mut self) {
         self.popups.manager.cleanup();
-        if let Some((id, grab)) = &self.popups.active {
+        if let Some(ActivePopup {
+            owner: id, grab, ..
+        }) = &self.popups.active
+        {
             let target = grab.current_grab();
             let done = grab.has_ended()
                 || self
