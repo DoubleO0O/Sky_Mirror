@@ -71,111 +71,66 @@ impl LayoutEngine {
         focus_slot: Option<u8>,
         output: OutputSize,
     ) -> Vec<WindowPlacement> {
-        match workspace.layout {
-            // Fullscreen 只显示 resolved slot 的 active window，并占满整个输出。
-            // slot 选择统一封装在 helper 中，避免焦点与 fallback 规则散落到调用方。
-            LayoutMode::Fullscreen => {
-                let Some((slot, window)) = Self::fullscreen_window(workspace, focus_slot) else {
-                    // 空 workspace 没有 occupied slot，返回空 placement 且不制造占位窗口。
-                    return Vec::new();
-                };
+        Self::visible_windows(workspace, focus_slot)
+            .map(|target| Self::placement(workspace, output, target))
+            .collect()
+    }
 
-                vec![WindowPlacement {
-                    window,
-                    workspace: workspace.id,
-                    slot,
-                    rect: Rect {
-                        x: 0,
-                        y: 0,
-                        width: output.width,
-                        height: output.height,
-                    },
-                }]
-            }
-            // Split 最多显示 slot 0 和 slot 1，分别占据左右区域。
+    /// 完整布局和删窗后的预选共用可见顺序。只列槽顶，不根据后端存活性跳过窗口。
+    pub(super) fn visible_windows(
+        workspace: &Workspace,
+        focus_slot: Option<u8>,
+    ) -> impl Iterator<Item = (u8, WindowId)> + Clone {
+        let (fullscreen, count) = match workspace.layout {
+            LayoutMode::Fullscreen => (Self::fullscreen_window(workspace, focus_slot), 0),
+            LayoutMode::Split => (None, 2),
+            LayoutMode::Grid => (None, 4),
+        };
+        fullscreen.into_iter().chain(
+            (0..count).filter_map(move |slot| workspace.slot_window(slot).map(|id| (slot, id))),
+        )
+    }
+
+    /// 只计算由 visible_windows 解析出的一个槽。奇数余量归右列和下行。
+    pub(super) fn placement(
+        workspace: &Workspace,
+        output: OutputSize,
+        (slot, window): (u8, WindowId),
+    ) -> WindowPlacement {
+        let OutputSize { width, height } = output;
+        let rect = match workspace.layout {
+            LayoutMode::Fullscreen => Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
             LayoutMode::Split => {
-                // 先按安全比例计算左宽度，再用总宽度减法得到右宽度，确保两侧
-                // 之和严格等于 output.width；宽度为 0 或极小时也不会发生下溢。
-                let left_w =
-                    ((output.width as f32) * workspace.effective_split_ratio()).floor() as u32;
-                let right_w = output.width - left_w;
-                let rects = [
-                    // slot 0：左侧区域。
-                    Rect {
-                        x: 0,
-                        y: 0,
-                        width: left_w,
-                        height: output.height,
-                    },
-                    // slot 1：右侧区域，使用减法保留全部剩余像素。
-                    Rect {
-                        x: left_w as i32,
-                        y: 0,
-                        width: right_w,
-                        height: output.height,
-                    },
-                ];
-
-                // 只为实际包含 active window 的 slot 创建 placement。
-                (0..2)
-                    .filter_map(|slot| {
-                        workspace.slot_window(slot).map(|window| WindowPlacement {
-                            window,
-                            workspace: workspace.id,
-                            slot,
-                            rect: rects[slot as usize],
-                        })
-                    })
-                    .collect()
+                let left = ((width as f32) * workspace.effective_split_ratio()).floor() as u32;
+                Rect {
+                    x: if slot == 0 { 0 } else { left as i32 },
+                    y: 0,
+                    width: if slot == 0 { left } else { width - left },
+                    height,
+                }
             }
-            // Grid 最多显示四个 slot，按左上、右上、左下、右下排列。
             LayoutMode::Grid => {
-                // 奇数宽高的余数分别由右侧列与底部行吸收。
-                let half_w = output.width / 2;
-                let half_h = output.height / 2;
-                let rects = [
-                    // slot 0：左上。
-                    Rect {
-                        x: 0,
-                        y: 0,
-                        width: half_w,
-                        height: half_h,
-                    },
-                    // slot 1：右上。
-                    Rect {
-                        x: half_w as i32,
-                        y: 0,
-                        width: output.width - half_w,
-                        height: half_h,
-                    },
-                    // slot 2：左下。
-                    Rect {
-                        x: 0,
-                        y: half_h as i32,
-                        width: half_w,
-                        height: output.height - half_h,
-                    },
-                    // slot 3：右下。
-                    Rect {
-                        x: half_w as i32,
-                        y: half_h as i32,
-                        width: output.width - half_w,
-                        height: output.height - half_h,
-                    },
-                ];
-
-                // 固定遍历 slot 0..3；空 slot 被 filter_map 安全忽略。
-                (0..4)
-                    .filter_map(|slot| {
-                        workspace.slot_window(slot).map(|window| WindowPlacement {
-                            window,
-                            workspace: workspace.id,
-                            slot,
-                            rect: rects[slot as usize],
-                        })
-                    })
-                    .collect()
+                let (left, top) = (width / 2, height / 2);
+                let right = slot % 2 == 1;
+                let bottom = slot >= 2;
+                Rect {
+                    x: if right { left as i32 } else { 0 },
+                    y: if bottom { top as i32 } else { 0 },
+                    width: if right { width - left } else { left },
+                    height: if bottom { height - top } else { top },
+                }
             }
+        };
+        WindowPlacement {
+            window,
+            workspace: workspace.id,
+            slot,
+            rect,
         }
     }
 

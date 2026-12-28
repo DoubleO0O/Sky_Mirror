@@ -1176,6 +1176,9 @@ impl NestedCompositor {
     }
 
     pub(super) fn flush_content_pointer(&mut self) {
+        if self.cut_gate.is_some() {
+            return;
+        }
         if std::mem::take(&mut self.retarget_after_dispatch) {
             self.content_changed(&[]);
         }
@@ -1188,6 +1191,9 @@ impl NestedCompositor {
         self.revoke_stale_click(None);
     }
     pub(super) fn content_changed(&mut self, invalid: &[WlSurface]) {
+        if self.cut_gate.is_some() {
+            return;
+        }
         self.revoke_invalid_content(invalid);
         if !self.host_focused || self.dragging_divider || self.click_start().is_some() {
             return;

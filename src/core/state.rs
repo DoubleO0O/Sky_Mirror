@@ -178,21 +178,40 @@ impl CompositorState {
         previous: Option<WindowId>,
     ) -> Vec<WindowPlacement> {
         let placements = self.current_layout(output);
-        let target = placements
-            .iter()
-            .find(|placement| Some(placement.window) == self.focus.window)
-            .or_else(|| {
-                placements
-                    .iter()
-                    .find(|placement| Some(placement.window) == previous)
-            })
-            .or_else(|| placements.first());
+        let target = self.visible_target(placements.iter().map(|p| (p.slot, p.window)), previous);
         self.focus = FocusState {
             workspace: self.current_workspace,
-            slot: target.map_or(0, |placement| placement.slot),
-            window: target.map(|placement| placement.window),
+            slot: target.map_or(0, |(slot, _)| slot),
+            window: target.map(|(_, id)| id),
         };
         placements
+    }
+
+    // 完整布局与删除中的可见后继共用同一优先级，不依赖后端的窗口表。
+    fn visible_target(
+        &self,
+        visible: impl Iterator<Item = (u8, WindowId)> + Clone,
+        previous: Option<WindowId>,
+    ) -> Option<(u8, WindowId)> {
+        let mut visible = visible;
+        visible
+            .clone()
+            .find(|&(_, id)| Some(id) == self.focus.window)
+            .or_else(|| visible.clone().find(|&(_, id)| Some(id) == previous))
+            .or_else(|| visible.next())
+    }
+
+    /// 键焦已撤空时按正式布局的优先级只读解析后继，只为命中槽计算几何。
+    /// 不改焦点，也不能跳过仍占据可见槽的待删窗口。
+    pub(crate) fn visible_successor(&self) -> Option<WindowPlacement> {
+        let ws = self.current_workspace()?;
+        let visible = LayoutEngine::visible_windows(ws, Some(self.focus.slot));
+        let target = self.visible_target(visible, None)?;
+        Some(LayoutEngine::placement(
+            ws,
+            self.current_output_size(),
+            target,
+        ))
     }
 
     /// 为当前 workspace 构建 SceneFrame。

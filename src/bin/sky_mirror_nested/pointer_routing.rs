@@ -10,7 +10,7 @@ use crate::core::{
 use smithay::{
     backend::input::ButtonState,
     input::pointer::{ButtonEvent, ClickGrab, Focus, GrabStartData, MotionEvent, PointerHandle},
-    reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
+    reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{Logical, Point, SERIAL_COUNTER},
 };
 
@@ -82,6 +82,9 @@ mod cancel_grab {
 
 impl NestedCompositor {
     pub(super) fn sync_pointer_focus(&mut self) {
+        if self.cut_gate.is_some() {
+            return;
+        }
         self.revoke_stale_click(None);
         if !self.retarget_after_dispatch {
             self.retarget_pointer(None);
@@ -89,9 +92,24 @@ impl NestedCompositor {
     }
 
     pub(super) fn retarget_pointer(&mut self, pressed_on: Option<PointerTarget>) {
+        self.retarget_pointer_in(pressed_on, None);
+    }
+
+    /// 仅在同一次布局结算内接受已经内缩的矩形，独立刷新时重新计算。
+    pub(super) fn retarget_pointer_in(
+        &mut self,
+        pressed_on: Option<PointerTarget>,
+        placed: Option<&[(u8, WindowId, Rect)]>,
+    ) {
+        if self.cut_gate.is_some() {
+            return;
+        }
         let under = self
             .host_focused
-            .then(|| self.surface_under(self.pointer_location))
+            .then(|| match placed {
+                Some(placed) => self.surface_under_in(self.pointer_location, placed),
+                None => self.surface_under(self.pointer_location),
+            })
             .flatten();
         // 仅点击切换键盘焦点且目标和原点未变时，避免多余的 motion 和 frame。
         if pressed_on.is_none() || pressed_on != under {
@@ -104,6 +122,9 @@ impl NestedCompositor {
         under: Option<(WlSurface, Point<f64, Logical>)>,
         time: u32,
     ) {
+        if self.cut_gate.is_some() {
+            return;
+        }
         let mut location = self.pointer_location;
         if let Some(start) = self.click_start() {
             if let Some(map) = self.click_map {
@@ -137,6 +158,9 @@ impl NestedCompositor {
 
     /// Winit 已将宿主坐标变换到输出坐标。拖动分隔条时由布局同步处理指针。
     pub(super) fn handle_pointer_motion(&mut self, pos: Point<f64, Logical>, time: u32) {
+        if self.cut_gate.is_some() {
+            return;
+        }
         self.pointer_location = pos;
         self.revoke_stale_click(None);
         if !self.host_focused {
@@ -219,6 +243,9 @@ impl NestedCompositor {
     }
 
     pub(super) fn handle_pointer_button(&mut self, button: u32, state: ButtonState, time: u32) {
+        if self.cut_gate.is_some() {
+            return;
+        }
         let left_press = button == BTN_LEFT && state == ButtonState::Pressed;
         let after_menu = left_press && self.take_popup_left_release();
         if self.revoke_stale_click(None) {
@@ -316,9 +343,9 @@ impl NestedCompositor {
     }
 
     pub(super) fn pointer_window(&self, id: WindowId) -> Option<&ManagedWindow> {
-        self.windows.get(&id).filter(|w| {
-            !w.explicitly_unmapped && w.toplevel.alive() && w.toplevel.wl_surface().is_alive()
-        })
+        self.windows
+            .get(&id)
+            .filter(|w| !w.explicitly_unmapped && w.publishable(&self.display_handle))
     }
 
     /// 协议测试在事件处理结束后读取生效比例。
@@ -376,9 +403,16 @@ impl NestedCompositor {
 
     pub(super) fn surface_under(&self, pos: Point<f64, Logical>) -> Option<PointerTarget> {
         // 只在本次查询中共享逻辑布局。弹窗未中时仍按原槽位逆序查顶层。
-        let placements = self.current_placements();
-        self.popup_under_in(pos, Some(&placements)).or_else(|| {
-            self.toplevel_under_in(pos, &placements)
+        self.surface_under_in(pos, &self.current_placements())
+    }
+
+    fn surface_under_in(
+        &self,
+        pos: Point<f64, Logical>,
+        placements: &[(u8, WindowId, Rect)],
+    ) -> Option<PointerTarget> {
+        self.popup_under_in(pos, Some(placements)).or_else(|| {
+            self.toplevel_under_in(pos, placements)
                 .map(|(_, target)| target)
         })
     }
