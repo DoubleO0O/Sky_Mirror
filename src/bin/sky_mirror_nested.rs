@@ -1105,12 +1105,17 @@ mod linux_nested {
                     "unsaved removal: {blocked:?}"
                 )));
             }
+            // 两处都先拒绝 Retry 和 Failed，确保保存不会消费重试或覆盖首错。
+            // 清退前先检查回调是否齐全，不能靠清退补删来掩盖缺尾。
+            self.finish_removals()?;
             self.prune_disconnected_windows();
             if let Some(blocked) = self.cut_gate.as_ref() {
                 return Err(std::io::Error::other(format!(
                     "save prune refused: {blocked:?}"
                 )));
             }
+            // 清退也可能留下未完成的同代批次，写入快照前再次检查。
+            self.finish_removals()?;
             session_lifecycle::save(path, &self.core)
         }
 
