@@ -893,6 +893,13 @@ mod linux_nested {
             }
         }
 
+        /// 选槽和布局共用命令入口，调用方在原位置同步布局并保留按下时的命中信息。
+        fn request_action(&mut self, action: Action) {
+            let event = BackendEvent::ActionRequested(action);
+            self.core
+                .handle_command(BackendEventTranslator::translate(event));
+        }
+
         /// 处理合成器级快捷键；若消费了按键返回 `true`，否则继续转发给客户端。
         fn handle_compositor_shortcut(&mut self, keycode: u32, state: KeyState) -> bool {
             let is_modifier = matches!(
@@ -941,7 +948,7 @@ mod linux_nested {
                         self.core
                             .handle_command(BackendEventTranslator::translate(event));
                     } else {
-                        self.core.dispatch_action(Action::FocusSlot(0));
+                        self.request_action(Action::FocusSlot(0));
                     }
                     self.sync_layout_and_configure();
                     true
@@ -953,7 +960,7 @@ mod linux_nested {
                         self.core
                             .handle_command(BackendEventTranslator::translate(event));
                     } else {
-                        self.core.dispatch_action(Action::FocusSlot(1));
+                        self.request_action(Action::FocusSlot(1));
                     }
                     self.sync_layout_and_configure();
                     true
@@ -965,7 +972,7 @@ mod linux_nested {
                         self.core
                             .handle_command(BackendEventTranslator::translate(event));
                     } else {
-                        self.core.dispatch_action(Action::FocusSlot(2));
+                        self.request_action(Action::FocusSlot(2));
                     }
                     self.sync_layout_and_configure();
                     true
@@ -977,13 +984,13 @@ mod linux_nested {
                         self.core
                             .handle_command(BackendEventTranslator::translate(event));
                     } else {
-                        self.core.dispatch_action(Action::FocusSlot(3));
+                        self.request_action(Action::FocusSlot(3));
                     }
                     self.sync_layout_and_configure();
                     true
                 }
                 XKB_KEY_SPACE | XKB_KEY_L => {
-                    self.core.dispatch_action(Action::CycleLayout);
+                    self.request_action(Action::CycleLayout);
                     if let Some(ws) = self.core.compositor.current_workspace() {
                         println!("[Sky Mirror] 布局已切换为: {:?}", ws.layout);
                     }
@@ -991,19 +998,19 @@ mod linux_nested {
                     true
                 }
                 XKB_KEY_F => {
-                    self.core.dispatch_action(Action::SetLayoutFullscreen);
+                    self.request_action(Action::SetLayoutFullscreen);
                     println!("[Sky Mirror] 布局已切换为: Fullscreen");
                     self.sync_layout_and_configure();
                     true
                 }
                 XKB_KEY_S => {
-                    self.core.dispatch_action(Action::SetLayoutSplit);
+                    self.request_action(Action::SetLayoutSplit);
                     println!("[Sky Mirror] 布局已切换为: Split");
                     self.sync_layout_and_configure();
                     true
                 }
                 XKB_KEY_G => {
-                    self.core.dispatch_action(Action::SetLayoutGrid);
+                    self.request_action(Action::SetLayoutGrid);
                     println!("[Sky Mirror] 布局已切换为: Grid");
                     self.sync_layout_and_configure();
                     true

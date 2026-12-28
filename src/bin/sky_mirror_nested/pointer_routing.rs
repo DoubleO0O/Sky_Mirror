@@ -252,7 +252,7 @@ impl NestedCompositor {
                     let pressed_on = (!pointer.is_grabbed()
                         && pointer.current_focus().as_ref() == Some(&target.0))
                     .then_some(target);
-                    self.core.dispatch_action(Action::FocusSlot(slot));
+                    self.request_action(Action::FocusSlot(slot));
                     self.sync_layout_after_change(pressed_on);
                 }
             }
