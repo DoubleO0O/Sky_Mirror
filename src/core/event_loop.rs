@@ -43,7 +43,7 @@ pub struct EventLoop {
 impl EventLoop {
     /// 创建 calloop 主循环及其临时输入、渲染边界。
     ///
-    /// 创建阶段不启动 backend，也不修改 compositor 状态；真正启动发生在 `run()`。
+    /// 创建阶段不修改 compositor 状态，调用方在构造成功后准备运行资源。
     pub fn new() -> io::Result<Self> {
         println!("[Core] EventLoop created");
 
@@ -60,14 +60,11 @@ impl EventLoop {
         })
     }
 
-    /// 启动 backend 并持续调度 compositor 事件。
+    /// 启动主循环并持续调度 compositor 事件。
     ///
     /// `state` 是系统唯一的全局可变状态。EventLoop 不保存其副本，
     /// 从而避免 workspace、focus 和 output 在多个所有者之间失去一致性。
     pub fn run(&mut self, state: &mut State) -> io::Result<()> {
-        println!("[Core] EventLoop started");
-
-        // backend 生命周期由 CompositorState 管理，EventLoop 只触发统一启动入口。
         state.compositor.start();
 
         // 启动后立即提交当前状态，避免首帧依赖输入事件才能出现。

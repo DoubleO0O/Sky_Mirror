@@ -741,6 +741,8 @@ mod session_runner {
                         continue_after_error: false,
                     },
                 });
+            // 仅保留默认状态构造前的创建日志，此路径不初始化 DRM。
+            let _backend = crate::backend::drm::DrmBackend::new();
             let resource_state = State::new();
             // 只读身份基线在 State::new() 后、启动前保存；mock window 属于基线。
             if verify_xdg || verify_disconnect || verify_readmit || verify_readmit_close {

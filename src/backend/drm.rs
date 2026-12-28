@@ -1,8 +1,8 @@
 //! DRM backend 生命周期占位实现。
 //!
 //! 当前类型只用于验证 compositor 的 backend 创建与启动时序，并未连接真实的
-//! DRM connector、GBM、EGL 或 Smithay backend。后续接入真实硬件后，可以在保持
-//! `CompositorState` 集中持有 backend 的前提下替换这里的内部实现。
+//! DRM connector、GBM、EGL 或 Smithay backend。原型入口负责创建和初始化，
+//! 辅助程序仅在构造默认状态前创建占位对象，保留原有日志。
 //! backend 属于进程运行期资源，不参与 session 序列化或恢复。
 //!
 //! Boundary: 构造或初始化这个 stub 不表示设备已打开、输出已发现或渲染器已就绪。

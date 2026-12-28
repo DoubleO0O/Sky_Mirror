@@ -17,6 +17,9 @@ fn main() {
     // 提前输出启动日志，便于区分初始化阶段与后续事件循环日志。
     println!("[Sky Mirror] Starting...");
 
+    // 原型入口持有日志占位对象，创建顺序仍早于默认窗口和会话恢复。
+    let mut backend = backend::drm::DrmBackend::new();
+
     // 创建全局根状态。
     //
     // `State::new()` 会建立默认 workspace、窗口注册表以及当前 MVP 使用的测试窗口。
@@ -35,6 +38,10 @@ fn main() {
     //
     // 事件循环创建失败意味着 compositor 无法调度输入和渲染流程，因此直接终止。
     let mut event_loop = EventLoop::new().expect("failed to create compositor event loop");
+
+    // 仅在 calloop 构造成功后初始化，随后由 run 设置运行位并提交首帧。
+    println!("[Core] EventLoop started");
+    backend.init();
 
     // 将唯一的全局可变状态借给事件循环运行。
     //
