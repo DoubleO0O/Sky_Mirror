@@ -321,16 +321,8 @@ impl NestedCompositor {
         })
     }
 
-    /// 当前工作区是否处于 Split 布局。
-    fn is_split_layout(&self) -> bool {
-        self.core
-            .compositor
-            .current_workspace()
-            .map(|ws| ws.layout == LayoutMode::Split)
-            .unwrap_or(false)
-    }
-
-    /// 当前工作区生效中的 Split 比例。
+    /// 协议测试在事件处理结束后读取生效比例。
+    #[cfg(test)]
     pub(super) fn current_split_ratio(&self) -> f32 {
         self.core
             .compositor
@@ -347,14 +339,20 @@ impl NestedCompositor {
         pointer: &PointerHandle<Self>,
     ) -> bool {
         let menu = self.popup_owner().is_some();
-        if (menu && !after_menu) || !divider_press_allowed(button) || !self.is_split_layout() {
+        if (menu && !after_menu) || !divider_press_allowed(button) {
+            return false;
+        }
+        let Some(workspace) = self.core.compositor.current_workspace() else {
+            return false;
+        };
+        if workspace.layout != LayoutMode::Split {
             return false;
         }
         let hit = hit_divider(
             self.pointer_location.x,
             self.pointer_location.y,
             self.output_size,
-            self.current_split_ratio(),
+            workspace.effective_split_ratio(),
             DIVIDER_GRAB_WIDTH,
         );
         // 只在此次按下确实命中时清退已结束的菜单，不提前触发整轮焦点同步。
@@ -366,13 +364,12 @@ impl NestedCompositor {
         hit
     }
 
-    /// 按指针水平位置更新 Split 比例，仅在比例实际变化时重排。
+    /// 每次运动重新定位当前区。达到阈值就同步，拖动中切布局或缺区也沿用该规则。
     fn update_divider_drag(&mut self) {
         let next = ratio_from_drag_x(self.pointer_location.x, self.output_size);
-        if (next - self.current_split_ratio()).abs() < 0.002 {
+        if !self.core.apply_split_ratio(next, Some(0.002)) {
             return;
         }
-        self.core.adjust_split_ratio(next);
         self.sync_layout_and_configure();
         self.needs_redraw = true;
     }

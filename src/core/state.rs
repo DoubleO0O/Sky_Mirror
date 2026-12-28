@@ -618,9 +618,25 @@ impl CompositorState {
 
     /// 将当前 workspace 的 Split 比例设为目标值，并执行安全钳制。
     pub fn adjust_split_ratio(&mut self, ratio: f32) {
-        if let Some(workspace) = self.current_workspace_mut() {
-            workspace.set_split_ratio(ratio);
+        self.apply_split_ratio(ratio, None);
+    }
+
+    /// 在同一次定位中判断最小差值并写入。绝对设置不比较旧值，仍会规范化存储。
+    /// 返回调用方是否应同步布局。缺区时用默认比例判断，但不创建工作区。
+    fn apply_split_ratio(&mut self, next: f32, min_delta: Option<f32>) -> bool {
+        let workspace = self.current_workspace_mut();
+        if let Some(threshold) = min_delta {
+            let current = workspace
+                .as_deref()
+                .map_or(DEFAULT_SPLIT_RATIO, |ws| ws.effective_split_ratio());
+            if (next - current).abs() < threshold {
+                return false;
+            }
         }
+        if let Some(ws) = workspace {
+            ws.set_split_ratio(next);
+        }
+        true
     }
 
     /// 将当前 workspace 的 Split 比例恢复为默认值 0.5。
@@ -1280,7 +1296,12 @@ impl State {
 
     /// 将当前 workspace 的 Split 比例设为目标值并安全钳制。
     pub fn adjust_split_ratio(&mut self, ratio: f32) {
-        self.compositor.adjust_split_ratio(ratio);
+        self.apply_split_ratio(ratio, None);
+    }
+
+    /// 统一转发绝对设置和带最小差值的拖动，返回调用方是否应同步布局。
+    pub(crate) fn apply_split_ratio(&mut self, next: f32, min_delta: Option<f32>) -> bool {
+        self.compositor.apply_split_ratio(next, min_delta)
     }
 
     /// 从当前工作区的有效比例相对调节，返回用于显示的目标比例。
@@ -1454,7 +1475,7 @@ impl State {
                 self.compositor.cycle_focused_stack(direction);
             }
             // Split 比例动作使用目标值语义，并由 workspace 统一钳制。
-            Action::AdjustSplitRatio(ratio) => self.compositor.adjust_split_ratio(ratio),
+            Action::AdjustSplitRatio(ratio) => self.adjust_split_ratio(ratio),
             // Reset 复用同一状态入口，确保默认值和边界处理一致。
             Action::ResetSplitRatio => self.compositor.reset_split_ratio(),
             // 跨 slot 移动由 CompositorState 同时更新源 stack、目标 stack 与 focus。
@@ -1553,6 +1574,62 @@ mod tests {
         assert_eq!(
             state.compositor.current_workspace().unwrap().split_ratio,
             0.5
+        );
+    }
+
+    /// 有效值相同的拖动不动原始位，绝对设置和重置仍须纠正原始存储。
+    #[test]
+    fn split_ratio_threshold_does_not_filter_absolute_writes() {
+        let mut state = State::new();
+        for (raw, target) in [
+            (0.1_f32, 0.25_f32),
+            (0.9, 0.75),
+            (f32::from_bits(0x7fc0_1234), 0.5),
+            (f32::INFINITY, 0.5),
+            (f32::NEG_INFINITY, 0.5),
+        ] {
+            state.compositor.workspaces[0].split_ratio = raw;
+            assert!(!state.apply_split_ratio(target, Some(0.125)));
+            assert_eq!(
+                state.compositor.workspaces[0].split_ratio.to_bits(),
+                raw.to_bits()
+            );
+            state.adjust_split_ratio(target);
+            assert_eq!(
+                state.compositor.workspaces[0].split_ratio.to_bits(),
+                target.to_bits()
+            );
+            state.compositor.workspaces[0].split_ratio = raw;
+            state.dispatch_action(Action::AdjustSplitRatio(target));
+            assert_eq!(
+                state.compositor.workspaces[0].split_ratio.to_bits(),
+                target.to_bits()
+            );
+        }
+        state.compositor.workspaces[0].split_ratio = f32::NAN;
+        state.reset_split_ratio();
+        assert_eq!(state.compositor.workspaces[0].split_ratio, 0.5);
+    }
+
+    /// 自定义可精确表示的阈值验证等号。缺区仍按默认比例判同步，但不能写入别区。
+    #[test]
+    fn split_ratio_threshold_reports_sync_even_without_a_workspace() {
+        let mut c = CompositorState::new();
+        assert!(c.apply_split_ratio(0.375, Some(0.125)));
+        assert_eq!(c.workspaces[0].split_ratio, 0.375);
+        assert!(c.apply_split_ratio(0.5, Some(0.125)));
+        assert!(c.apply_split_ratio(1.0, Some(0.125)));
+        assert_eq!(c.workspaces[0].split_ratio, 0.75);
+        c.current_workspace = 99;
+        assert!(!c.apply_split_ratio(0.5625, Some(0.125)));
+        assert!(c.apply_split_ratio(0.375, Some(0.125)));
+        assert_eq!(c.current_workspace, 99);
+        assert_eq!(
+            c.workspaces
+                .iter()
+                .map(|w| w.split_ratio)
+                .collect::<Vec<_>>(),
+            [0.75, 0.5, 0.5]
         );
     }
 
