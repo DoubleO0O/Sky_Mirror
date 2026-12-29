@@ -73,6 +73,9 @@ pub enum BackendEvent {
         client: ClientId,
     },
 
+    /// 收到新顶层角色的接入请求，尚未映射缓冲。目标槽须在接入现场解析。
+    ToplevelAdmissionRequested,
+
     /// 已存在 surface 被 map 成一个普通窗口。
     ToplevelMapped {
         /// 已存在的 surface ID。
@@ -175,6 +178,7 @@ impl BackendEventTranslator {
             BackendEvent::SurfaceAssignedToClient { surface, client } => {
                 CoreCommand::BindSurfaceToClient { surface, client }
             }
+            BackendEvent::ToplevelAdmissionRequested => CoreCommand::AdmitToplevel,
             BackendEvent::ToplevelMapped {
                 surface,
                 title,

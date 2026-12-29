@@ -119,6 +119,7 @@ mod linux_nested {
             AnimRect, CardAnimationEngine, CardFlipDirection, CardFlipStyle, CardLayerTransform,
             compute_stack_dots,
         },
+        command::CommandResult,
         config::{ConfigFileState, ConfigFileWatcher, RgbaColor, SkyMirrorConfig, ThemeConfig},
         layout::{OutputSize, Rect, WindowPlacement},
         state::State,
@@ -2527,34 +2528,25 @@ mod linux_nested {
                 self.stop_interleaving();
                 return;
             }
-            let Some(win_id) = self.core.registry.try_create_mock() else {
-                eprintln!("[Sky Mirror] 窗口 ID 空间已耗尽，拒绝接管新 toplevel");
-                return;
+            let result = self.core.handle_command_with_toplevel_resolver(
+                BackendEventTranslator::translate(BackendEvent::ToplevelAdmissionRequested),
+                || {
+                    let client_pid = surface
+                        .wl_surface()
+                        .client()
+                        .and_then(|client| client.get_credentials(&self.display_handle).ok())
+                        .and_then(|creds| u32::try_from(creds.pid).ok());
+                    resolve_pending_spawn_slot(&mut self.pending_spawn, client_pid, Instant::now())
+                },
+            );
+            let win_id = match result {
+                CommandResult::ToplevelAdmitted { window, .. } => window,
+                CommandResult::ToplevelIdExhausted => {
+                    eprintln!("[Sky Mirror] 窗口 ID 空间已耗尽，拒绝接管新 toplevel");
+                    return;
+                }
+                _ => unreachable!("顶层接入命令及现场解析器已提供"),
             };
-            let client_pid = surface
-                .wl_surface()
-                .client()
-                .and_then(|client| client.get_credentials(&self.display_handle).ok())
-                .and_then(|creds| u32::try_from(creds.pid).ok());
-            let target_slot =
-                resolve_pending_spawn_slot(&mut self.pending_spawn, client_pid, Instant::now());
-            if let Some(ws) = self.core.compositor.current_workspace_mut() {
-                ws.assign_window(win_id);
-                // 聚焦到新分配窗口所在槽位，便于立刻操作。
-                for idx in 0..ws.slots.len() {
-                    if ws.slot_window(idx as u8) == Some(win_id) {
-                        self.core.compositor.focus.slot = idx as u8;
-                        self.core.compositor.focus.window = Some(win_id);
-                        break;
-                    }
-                }
-            }
-            // 若由 Alt+Shift+Enter 触发，则直接把新窗口叠进原聚焦槽位的卡片栈！
-            if let Some(slot) = target_slot {
-                if self.core.compositor.focus.slot != slot {
-                    self.core.move_focused_window_to_slot(slot);
-                }
-            }
             let surface_id = surface.wl_surface().id();
             let toplevel_id = surface.xdg_toplevel().id();
             let client_id = surface.wl_surface().client().map(|c| c.id());

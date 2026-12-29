@@ -923,6 +923,31 @@ impl State {
         return window;
     }
 
+    /// 取号即登记，之后才采样现场的槽位提示。未找到自然槽或移槽失败均保留登记。
+    pub(super) fn admit_toplevel(&mut self, resolve: impl FnOnce() -> Option<u8>) -> CommandResult {
+        let Some(window) = self.registry.try_create_mock() else {
+            return CommandResult::ToplevelIdExhausted;
+        };
+        let target = resolve();
+        let natural_slot = self.compositor.current_workspace_mut().and_then(|ws| {
+            ws.assign_window(window);
+            (0..ws.slots.len() as u8).find(|&slot| ws.slot_window(slot) == Some(window))
+        });
+        if let Some(slot) = natural_slot {
+            // 只更新槽和窗口，工作区仍由成功移槽或后续可见布局校准。
+            self.compositor.focus.slot = slot;
+            self.compositor.focus.window = Some(window);
+        }
+        let move_result = target
+            .filter(|&slot| self.compositor.focus.slot != slot)
+            .map(|slot| self.move_focused_window_to_slot(slot));
+        CommandResult::ToplevelAdmitted {
+            window,
+            natural_slot,
+            move_result,
+        }
+    }
+
     /// 使用指定 metadata 注册窗口，并分配到当前 workspace。
     ///
     /// 该方法为未来真实 Wayland surface map 事件准备。
@@ -1336,6 +1361,15 @@ impl State {
         CommandHandler::handle(self, command)
     }
 
+    /// 与普通命令共用分发。仅顶层接入会使用解析器，不将其保存到命令或状态。
+    pub(crate) fn handle_command_with_toplevel_resolver(
+        &mut self,
+        command: CoreCommand,
+        resolve: impl FnOnce() -> Option<u8>,
+    ) -> CommandResult {
+        CommandHandler::handle_with_toplevel_resolver(self, command, Some(resolve))
+    }
+
     /// 处理命令并返回执行结果与命令后的状态验证报告。
     ///
     /// validation 只用于观测，不自动修复、拒绝或回滚命令产生的状态。
@@ -1519,6 +1553,188 @@ mod tests {
         validator::ValidationIssueKind,
         workspace::{LayoutMode, SlotContent, StackCycleDirection},
     };
+
+    mod toplevel_admission {
+        use super::*;
+        use crate::core::{
+            backend_event::{BackendEvent, BackendEventTranslator},
+            focus::FocusState,
+            window::WindowKind,
+            workspace::WindowId,
+        };
+
+        const SIZE: OutputSize = OutputSize {
+            width: 800,
+            height: 600,
+        };
+
+        fn request() -> CoreCommand {
+            BackendEventTranslator::translate(BackendEvent::ToplevelAdmissionRequested)
+        }
+
+        fn admit(state: &mut State, slot: Option<u8>) -> CommandResult {
+            state.handle_command_with_toplevel_resolver(request(), || slot)
+        }
+
+        fn admitted(
+            window: WindowId,
+            natural_slot: Option<u8>,
+            move_result: Option<bool>,
+        ) -> CommandResult {
+            CommandResult::ToplevelAdmitted {
+                window,
+                natural_slot,
+                move_result,
+            }
+        }
+
+        fn focus(workspace: u32, slot: u8, window: WindowId) -> FocusState {
+            FocusState {
+                workspace,
+                slot,
+                window: Some(window),
+            }
+        }
+
+        #[test]
+        fn only_a_live_request_with_a_free_id_resolves_once() {
+            let mut state = State::new_empty(SIZE);
+            assert_eq!(request(), CoreCommand::AdmitToplevel);
+            let before = state.compositor.focus;
+            assert_eq!(
+                state.handle_command(request()),
+                CommandResult::ToplevelAdmissionRequiresResolver
+            );
+            assert_eq!(state.registry.next_id(), 1);
+            assert!(state.registry.records().is_empty());
+            assert_eq!(state.compositor.focus, before);
+            assert!(matches!(
+                state.handle_command_with_toplevel_resolver(CoreCommand::DebugText, || panic!(
+                    "ordinary command"
+                )),
+                CommandResult::Text(_)
+            ));
+
+            let last = WindowId::MAX - 1;
+            state.registry.set_next_id(last);
+            let mut calls = 0;
+            let result = state.handle_command_with_toplevel_resolver(request(), || {
+                calls += 1;
+                None
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(result, admitted(last, Some(0), None));
+            let records = state.registry.records().to_vec();
+            let saved = state.compositor.focus;
+            assert_eq!(
+                state.handle_command(request()),
+                CommandResult::ToplevelAdmissionRequiresResolver
+            );
+            assert_eq!(
+                state.handle_command_with_toplevel_resolver(request(), || panic!("exhausted")),
+                CommandResult::ToplevelIdExhausted
+            );
+            assert_eq!(state.registry.next_id(), WindowId::MAX);
+            assert_eq!(state.registry.records(), records);
+            assert_eq!(state.compositor.focus, saved);
+            assert_eq!(state.compositor.workspaces[0].window_ids(), [last]);
+        }
+
+        #[test]
+        fn natural_focus_differs_from_generic_registration_and_skips_dead_ids() {
+            let mut state = State::new_empty(SIZE);
+            state.spawn_window();
+            state.spawn_window();
+            assert_eq!(state.compositor.focus.window, Some(1));
+            state.registry.ensure_mock(3);
+            state.registry.mark_dead(3);
+            state.registry.set_next_id(1);
+            assert_eq!(admit(&mut state, Some(2)), admitted(4, Some(2), None));
+            assert_eq!(state.compositor.focus, focus(0, 2, 4));
+            assert_eq!(state.compositor.workspaces[0].window_ids(), [1, 2, 4]);
+            let record = &state.registry.records()[3];
+            assert!(record.alive && !state.registry.is_alive(3));
+            assert_eq!(record.kind, WindowKind::Mock);
+            assert_eq!(record.title, "Mock Window 4");
+            assert_eq!(record.app_id.as_deref(), Some("sky-mirror.mock"));
+            assert!(state.surfaces.records().is_empty());
+        }
+
+        #[test]
+        fn full_source_collapses_before_appending_to_the_target_stack() {
+            let mut state = State::new_empty(SIZE);
+            for _ in 0..4 {
+                admit(&mut state, None);
+            }
+            for (window, expected) in [(5, &[2, 5][..]), (6, &[2, 5, 6][..])] {
+                assert_eq!(
+                    admit(&mut state, Some(1)),
+                    admitted(window, Some(0), Some(true))
+                );
+                let ws = &state.compositor.workspaces[0];
+                assert!(matches!(ws.slots[0].content, SlotContent::Single(1)));
+                let SlotContent::Stack(stack) = &ws.slots[1].content else {
+                    panic!("expected target stack")
+                };
+                assert_eq!(stack.windows, expected);
+                assert_eq!(stack.active, stack.windows.len() - 1);
+                assert_eq!(state.compositor.focus, focus(0, 1, window));
+            }
+        }
+
+        #[test]
+        fn visible_layout_corrects_workspace_only_after_natural_focus() {
+            let mut state = State::new_empty(SIZE);
+            admit(&mut state, None);
+            state.compositor.current_workspace = 1;
+            admit(&mut state, None);
+            assert_eq!(state.compositor.focus, focus(0, 0, 2));
+            state.compositor.layout_with_visible_focus(SIZE, None);
+            assert_eq!(state.compositor.focus, focus(1, 0, 2));
+            // 移动成功走旧 refresh_focus，工作区不符时先回槽 0。
+            state.compositor.focus.workspace = 0;
+            assert_eq!(admit(&mut state, Some(3)), admitted(3, Some(1), Some(true)));
+            assert_eq!(state.compositor.workspaces[1].slot_window(3), Some(3));
+            assert_eq!(state.compositor.focus, focus(1, 0, 2));
+            assert_eq!(state.compositor.workspaces[0].window_ids(), [1]);
+        }
+
+        #[test]
+        fn a_failed_move_does_not_imply_rollback() {
+            for (target, remains) in [(4, true), (3, false)] {
+                let mut state = State::new_empty(SIZE);
+                // 目标越界在移除前拒绝，目标 ID 缺失则已从源移除。
+                state.compositor.workspaces[0].slots[3].id = 9;
+                assert_eq!(
+                    admit(&mut state, Some(target)),
+                    admitted(1, Some(0), Some(false))
+                );
+                assert_eq!(
+                    state.compositor.workspaces[0].slot_window(0),
+                    remains.then_some(1)
+                );
+                assert!(state.registry.is_alive(1));
+                assert_eq!(state.compositor.focus, focus(0, 0, 1));
+            }
+        }
+
+        #[test]
+        fn registration_survives_missing_workspace_or_unfindable_slot() {
+            for workspace in [99, 0] {
+                let mut state = State::new_empty(SIZE);
+                state.compositor.current_workspace = workspace;
+                state.compositor.workspaces[0].slots[0].id = 9;
+                let before = state.compositor.focus;
+                assert_eq!(admit(&mut state, Some(1)), admitted(1, None, Some(false)));
+                assert!(state.registry.is_alive(1));
+                assert_eq!(state.compositor.focus, before);
+                assert_eq!(
+                    state.compositor.workspaces[0].slot_window(9),
+                    (workspace == 0).then_some(1)
+                );
+            }
+        }
+    }
 
     /// 启动只能打开运行位，不能给空入口分配模拟窗口或重置已有输出和焦点。
     #[test]

@@ -46,6 +46,9 @@ pub enum CoreCommand {
     /// Command 层不直接操作 workspace、slot 或 stack。
     CloseClient(ClientId),
 
+    /// 登记顶层窗口并聚焦自然落槽；须在取号成功后同步解析目标槽。
+    AdmitToplevel,
+
     /// 注册一个新逻辑窗口，并把它分配到当前 workspace。
     ///
     /// 当前仍然不接真实 surface，只注册 metadata 和 WindowId。
@@ -163,6 +166,18 @@ pub enum CoreCommand {
 pub enum CommandResult {
     /// 命令已经执行，但没有额外返回值。
     None,
+
+    /// 缺少现场解析器，未尝试取号。不能把回放时缺失的上下文当成无槽位提示。
+    ToplevelAdmissionRequiresResolver,
+    /// 取号失败，未调用解析器。
+    ToplevelIdExhausted,
+    /// 窗口已登记。自然槽是移槽前按活动窗口查到的槽，并非最终焦点。
+    ToplevelAdmitted {
+        window: WindowId,
+        natural_slot: Option<u8>,
+        /// None 表示未尝试移槽，Some(false) 不保证源槽未变。
+        move_result: Option<bool>,
+    },
 
     /// 注册 client 的结果。
     ClientRegistered {
@@ -301,7 +316,19 @@ impl CommandHandler {
     ///
     /// 该方法是未来 Smithay、Wayland protocol 和 backend 进入核心状态的统一边界。
     pub fn handle(state: &mut State, command: CoreCommand) -> CommandResult {
+        Self::handle_with_toplevel_resolver(state, command, None::<fn() -> Option<u8>>)
+    }
+
+    pub(super) fn handle_with_toplevel_resolver(
+        state: &mut State,
+        command: CoreCommand,
+        resolve: Option<impl FnOnce() -> Option<u8>>,
+    ) -> CommandResult {
         match command {
+            CoreCommand::AdmitToplevel => match resolve {
+                Some(resolve) => state.admit_toplevel(resolve),
+                None => CommandResult::ToplevelAdmissionRequiresResolver,
+            },
             // 用户意图继续复用既有 Action 分发链路，不复制状态修改逻辑。
             CoreCommand::Action(action) => {
                 state.dispatch_action(action);
