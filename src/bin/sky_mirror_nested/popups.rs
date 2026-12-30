@@ -1095,6 +1095,11 @@ impl NestedCompositor {
     /// 消费 pending buffer，不能在同一 surface 上同时让两条路径取走 buffer。
     pub(super) fn commit_popup(&mut self, surface: &WlSurface) {
         self.popups.manager.commit(surface);
+        // Smithay 逐面回调时，同步子树的视图仍可能是旧图或换图时的临时空值。
+        // 等实际发布者更新整支视图后，再核对按键归属并重判指焦。
+        if smithay::wayland::compositor::is_sync_subsurface(surface) {
+            return;
+        }
         let mut parent = surface.clone();
         while let Some(next) = get_parent(&parent) {
             parent = next;
