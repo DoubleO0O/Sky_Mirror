@@ -5,7 +5,7 @@ use ButtonState::{Pressed, Released};
 use wayland_client::WEnum::Value;
 use wl_pointer::{
     ButtonState as Wire,
-    Event::{Button, Enter, Frame, Leave},
+    Event::{Button, Enter, Frame, Leave, Motion},
 };
 
 const RIGHT: u32 = 273;
@@ -296,6 +296,35 @@ fn crossing_a_gap_never_sends_another_windows_release_to_the_popup() {
 
 #[test]
 fn held_press_stays_on_its_surface_until_the_last_release_over_another_popup() {
+    check_popup_chord(BTN_LEFT, MIDDLE);
+}
+
+#[test]
+fn releasing_middle_first_keeps_the_left_press_until_the_last_release() {
+    check_popup_chord(MIDDLE, BTN_LEFT);
+}
+
+// 仅销菜单角色时，清抓和外层通知共用一次重命中。菜单留存不生成同步帧。
+fn assert_popup_sync(events: &[wl_pointer::Event], destroy: bool, local: (f64, f64)) {
+    if !destroy {
+        assert!(events.is_empty(), "{events:?}");
+        return;
+    }
+    let [
+        Motion {
+            surface_x,
+            surface_y,
+            ..
+        },
+        Frame,
+    ] = events
+    else {
+        panic!("收起菜单应只在原面同步一次 {events:?}")
+    };
+    assert_eq!((*surface_x, *surface_y), local);
+}
+
+fn check_popup_chord(first: u32, last: u32) {
     for destroy in [false, true] {
         let (mut d, mut s, mut a, [left, right]) = same_client_windows();
         let other = mapped_popup(&mut d, &mut s, &mut a, &right.1, 12);
@@ -334,34 +363,44 @@ fn held_press_stays_on_its_surface_until_the_last_release_over_another_popup() {
             assert!(p.has_grab(serial.into()));
             assert_eq!(s.click_start().unwrap().button, MIDDLE);
         }
-        s.handle_pointer_button(BTN_LEFT, Released, 7);
+        // 单独保存切换时的帧。中间不注入运动，末放前始终停在原收件面。
+        let before_release = std::mem::take(&mut a.events.pointer_events);
+        s.handle_pointer_button(first, Released, 7);
         assert_eq!(p.current_focus().as_ref(), Some(&origin));
-        s.handle_pointer_button(MIDDLE, Released, 8);
+        s.handle_pointer_button(last, Released, 8);
         a.sync_frames(&mut d, &mut s);
         assert_eq!(p.current_focus(), Some(dest));
-        let events = &a.events.pointer_events;
-        assert!(matches!(
-            events.as_slice(),
-            [.., Button { time: 7, button: BTN_LEFT, state: Value(Wire::Released), .. }, Frame,
-                Button { time: 8, button: MIDDLE, state: Value(Wire::Released), .. }, Frame,
-                Leave { surface: old, .. }, Frame, Enter { surface: new, .. }, Frame]
-                if old == &left.0 && new == &other.0
-        ));
-        assert!(events.iter().any(|e| matches!(
-            e,
+        let [
+            Motion {
+                time: 5,
+                surface_x: 412.5,
+                surface_y: 13.5,
+            },
+            Frame,
             Button {
                 time: 6,
                 button: BTN_LEFT,
                 state: Value(Wire::Pressed),
                 ..
-            }
-        )));
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| matches!(e, Button { .. } | Enter { .. } | Leave { .. }))
-                .count(),
-            5
+            },
+            Frame,
+            sync @ ..,
+        ] = before_release.as_slice()
+        else {
+            panic!("原面的移动或按下不完整 {before_release:?}")
+        };
+        assert_popup_sync(sync, destroy, (412.5, 13.5));
+        let events = &a.events.pointer_events;
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Button { time: 7, button: b1, state: Value(Wire::Released), .. }, Frame,
+                    Button { time: 8, button: b2, state: Value(Wire::Released), .. }, Frame,
+                    Leave { surface: old, .. }, Frame,
+                    Enter { surface: new, surface_x: 0.5, surface_y: 0.5, .. }, Frame]
+                    if (*b1, *b2) == (first, last) && old == &left.0 && new == &other.0
+            ),
+            "{events:?}"
         );
         assert_eq!(s.owns_popup_pointer(&p), !destroy);
         assert!(s.seat_buttons.is_empty());
@@ -473,6 +512,15 @@ fn other_popup_press(right_up: u32, remap: bool) {
 
 #[test]
 fn closing_menu_keeps_the_live_root_click() {
+    check_root_click(false);
+}
+
+#[test]
+fn same_position_and_timestamp_do_not_merge_host_motions() {
+    check_root_click(true);
+}
+
+fn check_root_click(repeat_motion: bool) {
     for destroy in [false, true] {
         let (mut d, mut s, [mut a, mut b], [left, _right]) = split_pointer_windows();
         let role = grab_on_right_press(&mut d, &mut s, &mut a, &left.1);
@@ -527,23 +575,67 @@ fn closing_menu_keeps_the_live_root_click() {
         } else {
             assert!(s.owns_popup_pointer(&p));
         }
+        // 原路径直接松键，另测同刻同位的真实运动，避免靠新增运动恢复焦点。
+        let before_motion = a.events.pointer_events.len();
+        if repeat_motion {
+            s.handle_pointer_motion((201., 120.).into(), 6);
+            s.handle_pointer_motion((201., 120.).into(), 6);
+        }
         s.handle_pointer_button(BTN_LEFT, Released, 7);
         a.sync_frames(&mut d, &mut s);
         b.sync_frames(&mut d, &mut s);
         let ev = &a.events.pointer_events;
-        assert!(matches!(
-            ev.as_slice(),
-            [
-                ..,
-                Button {
-                    button: BTN_LEFT,
-                    time: 7,
-                    state: Value(Wire::Released),
-                    ..
-                },
-                Frame
-            ]
-        ));
+        let (before, after) = ev.split_at(before_motion);
+        let [
+            Motion {
+                time: 6,
+                surface_x: 193.,
+                surface_y: 112.,
+            },
+            Frame,
+            sync @ ..,
+        ] = before
+        else {
+            panic!("根窗口未收到原始移动 {before:?}")
+        };
+        assert_popup_sync(sync, destroy, (193., 112.));
+        let [
+            motions @ ..,
+            Button {
+                button: BTN_LEFT,
+                time: 7,
+                state: Value(Wire::Released),
+                ..
+            },
+            Frame,
+        ] = after
+        else {
+            panic!("末放未在根窗口闭帧 {after:?}")
+        };
+        if repeat_motion {
+            assert!(
+                matches!(
+                    motions,
+                    [
+                        Motion {
+                            time: 6,
+                            surface_x: 193.,
+                            surface_y: 112.
+                        },
+                        Frame,
+                        Motion {
+                            time: 6,
+                            surface_x: 193.,
+                            surface_y: 112.
+                        },
+                        Frame
+                    ]
+                ),
+                "{motions:?}"
+            );
+        } else {
+            assert!(motions.is_empty(), "{motions:?}");
+        }
         assert_eq!(
             ev.iter()
                 .filter(|e| matches!(e, Button { .. } | Leave { .. } | Enter { .. }))
