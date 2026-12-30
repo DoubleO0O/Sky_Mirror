@@ -416,6 +416,7 @@ fn destroy_peer_popup(
     peer: &PeerPopup,
 ) {
     assert!(peer.role.is_alive() && peer.shell.is_alive() && peer.surface.is_alive());
+    s.retarget_time = crate::host::RetargetTime::new(|| 12);
     let barrier = b.events.barrier + 1;
     peer.role.destroy();
     b.conn
@@ -434,7 +435,7 @@ fn destroy_peer_popup(
     assert!(b.events.pointer_events.is_empty());
     assert!(peer.shell.is_alive() && peer.surface.is_alive() && second.0.is_alive());
     let tip_events = collect(a, d, s, "显式销毁 B 的弹窗");
-    assert_motion(&tip_events, 0, (312., 124.));
+    assert_motion(&tip_events, 12, (312., 124.));
 }
 
 fn continue_menu(exit: PeerExit) {
@@ -544,6 +545,7 @@ fn continue_menu(exit: PeerExit) {
     assert_ne!(id_a, id_b);
     assert!(online(&d, &id_a));
     assert!(online(&d, &id_b));
+    s.retarget_time = crate::host::RetargetTime::new(|| 15);
     drop((peer_popup, second, b));
     d.dispatch_clients(&mut s).unwrap();
     assert!(!online(&d, &id_b));
@@ -552,7 +554,7 @@ fn continue_menu(exit: PeerExit) {
     s.flush_content_pointer();
     let eof = collect(&mut a, &mut d, &mut s, "B 断连");
     if regrab {
-        assert_motion(&eof, 0, (312., 124.));
+        assert_motion(&eof, 15, (312., 124.));
     } else {
         assert!(eof.is_empty());
     }

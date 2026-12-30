@@ -1209,7 +1209,7 @@ impl NestedCompositor {
         }
         let under = self.surface_under(self.pointer_location);
         if self.last_under != under {
-            self.send_pointer_motion(under, 0);
+            self.send_pointer_motion(under, self.retarget_time.millis());
         }
     }
 }
