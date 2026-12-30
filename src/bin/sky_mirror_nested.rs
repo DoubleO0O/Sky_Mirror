@@ -1635,7 +1635,9 @@ mod linux_nested {
             let unchanged = pending
                 && self.layout_stamp.is_some()
                 && self.layout_stamp == self.capture_layout();
-            self.core.close_window(win_id);
+            let event = BackendEvent::WindowClosed { window: win_id };
+            self.core
+                .handle_command(BackendEventTranslator::translate(event));
             if pending {
                 self.layout_stamp = if unchanged {
                     self.capture_layout()
