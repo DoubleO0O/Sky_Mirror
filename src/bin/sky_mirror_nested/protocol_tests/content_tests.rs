@@ -64,9 +64,13 @@ struct Tree {
 }
 impl Tree {
     fn new() -> Self {
+        Self::with_frames(false)
+    }
+
+    fn with_frames(frames: bool) -> Self {
         let (mut d, mut s) = server();
         s.config.animation.enabled = false;
-        let mut c = TestClient::connect(&mut d, &mut s);
+        let mut c = TestClient::connect_with_frames(&mut d, &mut s, frames);
         let bind = BindSub::default();
         let q = c.queue.handle();
         let _reg = c.conn.display().get_registry(&q, bind.clone());
@@ -532,10 +536,19 @@ fn popup_reuses_a_busy_buffer_without_retaining_each_replacement() {
     assert!(r.0.load(Ordering::Relaxed) > 0);
 }
 
-// 真实请求及分发屏障，无宿主运动、强制绘制或补交来帮助卸载生效。
-// Tree 绑定 v1 指针，客户端记录 enter/leave/button，不会收到 v5 frame。
+#[path = "popup_txn.rs"]
+mod popup_txn;
+
+// 原卸载用例沿用 v1 指针。事务用例在绑定 seat 之前选择 v5，以核对完整帧。
 fn popup_child() -> (Tree, wl_surface::WlSurface, WlSubsurface) {
-    let mut t = Tree::new();
+    popup_child_with_size(false, (16, 16))
+}
+
+fn popup_child_with_size(
+    frames: bool,
+    (w, h): (i32, i32),
+) -> (Tree, wl_surface::WlSurface, WlSubsurface) {
+    let mut t = Tree::with_frames(frames);
     t.c.events.observe_frames = true;
     t.role.destroy();
     t.root.attach(Some(&t.c.shm_buffer(128, 128)), 0, 0);
@@ -552,15 +565,21 @@ fn popup_child() -> (Tree, wl_surface::WlSurface, WlSubsurface) {
     menu.commit();
     t.sync();
     let role = t.bind(&t.x, &menu);
-    t.x.attach(Some(&t.c.shm_buffer(16, 16)), 0, 0);
+    t.x.attach(Some(&t.c.shm_buffer(w, h)), 0, 0);
     t.x.commit();
     menu.attach(Some(&t.c.shm_buffer(32, 32)), 0, 0);
     menu.commit();
     t.sync();
     t.s.handle_pointer_motion((21., 22.).into(), 1);
     t.sync();
-    assert!(matches!(t.c.events.pointer_events.last(),
-        Some(wl_pointer::Event::Enter { surface, .. }) if surface == &t.x));
+    let events = &t.c.events.pointer_events;
+    let enter = if frames {
+        assert!(matches!(events.last(), Some(wl_pointer::Event::Frame)));
+        events.iter().rev().nth(1)
+    } else {
+        events.last()
+    };
+    assert!(matches!(enter, Some(wl_pointer::Event::Enter { surface, .. }) if surface == &t.x));
     t.c.events.pointer_events.clear();
     t.s.needs_redraw = false;
     (t, menu, role)
