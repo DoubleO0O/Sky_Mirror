@@ -4091,6 +4091,41 @@ fn alt_q_requests_close_only_from_focus_and_waits_for_destroy() {
 }
 
 #[test]
+fn delayed_destroy_closes_the_requested_window_after_focus_moves() {
+    use wl_keyboard::KeyState::{Pressed, Released};
+
+    // 两个真实协议连接。A 收到关闭请求后仍在线，等键焦交给 B 才销毁角色。
+    let (mut d, mut s, mut clients, (_, _, top)) = split_pointer_pair();
+    let requested = s.core.compositor.focus.window.unwrap();
+    alt(&mut s, XKB_KEY_Q);
+    alt(&mut s, XKB_KEY_2);
+    for client in &mut clients {
+        client.sync_frames(&mut d, &mut s);
+    }
+    let survivor = s.core.compositor.focus.window.unwrap();
+    assert_ne!(requested, survivor);
+    assert_eq!((clients[0].events.closes, clients[1].events.closes), (1, 0));
+    assert!(s.core.registry.is_alive(requested));
+
+    // 若误用销毁时的焦点，A 的工作区引用会残留，B 也无法继续收键。
+    top.destroy();
+    for client in &mut clients {
+        client.sync_frames(&mut d, &mut s);
+    }
+    assert!(!s.core.registry.get(requested).unwrap().alive);
+    assert!(!s.windows.contains_key(&requested));
+    assert_eq!(
+        s.core.compositor.current_workspace().unwrap().window_ids(),
+        [survivor]
+    );
+    assert!(s.core.registry.is_alive(survivor));
+    assert_eq!(s.core.compositor.focus.window, Some(survivor));
+    assert_key_target(&mut d, &mut s, &mut clients, Some(1));
+    assert!(clients[0].events.key_edges.is_empty());
+    assert_eq!(clients[1].events.key_edges, [(45, Pressed), (45, Released)]);
+}
+
+#[test]
 fn resize_keeps_only_the_current_host_mode_and_ignores_repeats() {
     let (_display, mut state) = server();
     state.resize_host((1200, 800).into());
