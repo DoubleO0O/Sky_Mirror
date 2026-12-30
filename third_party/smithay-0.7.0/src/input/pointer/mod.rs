@@ -1308,3 +1308,60 @@ impl<D: SeatHandler + 'static> PointerHandle<D> {
         Ok(matches!(&inner.grab, GrabStatus::Active(s,g) if *s == serial && g.is::<G>()))
     }
 }
+
+impl<D: SeatHandler + 'static> PointerHandle<D> {
+    /// 仅在活动抓取的类型、序号和无重复的有序按键快照全部匹配时移除指定键，保留末键。
+    /// 调用方须先证明该键已失效，成功后同步自己的记录。此操作不派发事件、
+    /// 不调用抓取回调，也不改变焦点或抓取。拒绝时返回 false，原状态不变。
+    /// 必须在指针锁外调用，不得在抓取回调或 with_grab 闭包内使用。
+    pub fn discard_pressed_button<G: PointerGrab<D> + 'static>(
+        &self,
+        serial: Serial,
+        expected: &[u32],
+        button: u32,
+    ) -> bool {
+        expected.len() >= 2 && self.discard_if_matching::<G>(serial, expected, button)
+    }
+
+    fn discard_if_matching<G: PointerGrab<D> + 'static>(
+        &self,
+        serial: Serial,
+        expected: &[u32],
+        button: u32,
+    ) -> bool {
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        if !matches!(&inner.grab, GrabStatus::Active(s, g) if *s == serial && g.is::<G>())
+            || inner.pressed_buttons.as_slice() != expected
+            || expected
+                .iter()
+                .enumerate()
+                .any(|(i, b)| expected[..i].contains(b))
+        {
+            return false;
+        }
+        let Some(index) = expected.iter().position(|b| *b == button) else {
+            return false;
+        };
+        inner.pressed_buttons.remove(index);
+        true
+    }
+
+    /// 仅限弹窗抓取期间原收件面实际撤权，或原面已失焦且已收到真实物理放键、
+    /// 当前另一窗口的无抓弹窗不能接收该放键。普通离开不构成撤权。
+    /// 调用方负责核实归属及上述条件。允许移除末键，其他约束同 discard_pressed_button。
+    #[cfg(all(feature = "desktop", feature = "wayland_frontend"))]
+    pub fn discard_revoked_popup_button(
+        &self,
+        serial: Serial,
+        expected: &[u32],
+        button: u32,
+    ) -> bool
+    where
+        D::KeyboardFocus: crate::wayland::seat::WaylandFocus + From<crate::desktop::PopupKind>,
+        D::PointerFocus: From<D::KeyboardFocus> + crate::wayland::seat::WaylandFocus,
+    {
+        self.discard_if_matching::<crate::desktop::PopupPointerGrab<D>>(serial, expected, button)
+    }
+}

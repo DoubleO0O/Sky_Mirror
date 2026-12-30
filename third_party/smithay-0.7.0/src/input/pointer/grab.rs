@@ -345,6 +345,13 @@ pub struct ClickGrab<D: SeatHandler> {
     start_data: GrabStartData<D>,
 }
 
+impl<D: SeatHandler> ClickGrab<D> {
+    /// 以已投递的真实按下起点构造隐式抓取。调用方负责核实按键仍在握，不重发按下。
+    pub fn new(start_data: GrabStartData<D>) -> Self {
+        Self { start_data }
+    }
+}
+
 impl<D: SeatHandler + 'static> fmt::Debug for ClickGrab<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClickGrab")
