@@ -4128,3 +4128,151 @@ fn clipboard_transfers_bytes_after_keyboard_focus_changes_client() {
     reader.read_to_end(&mut received).unwrap();
     assert_eq!(received, TEXT);
 }
+
+/// 用真实 socketpair 凭据匹配一次启动。角色创建早于首个缓冲，重映不会再次接入。
+#[test]
+fn admission_routes_one_role_and_keeps_identity_on_remap() {
+    let (mut d, mut s) = server();
+    alt(&mut s, XKB_KEY_G);
+    let mut clients = [
+        TestClient::connect(&mut d, &mut s),
+        TestClient::connect(&mut d, &mut s),
+    ];
+    for c in &clients {
+        c.events
+            .seat
+            .as_ref()
+            .unwrap()
+            .get_keyboard(&c.queue.handle(), ());
+    }
+    let _first = clients[0].frame_window(&mut d, &mut s);
+    let pending = |s: &mut NestedCompositor| {
+        apply_spawn_attempt(
+            &mut s.pending_spawn,
+            Some(3),
+            Some((std::process::id(), None)),
+            Instant::now(),
+        );
+    };
+    pending(&mut s);
+    let (root, _xdg, top) = clients[1].frame_window(&mut d, &mut s);
+    assert!(s.pending_spawn.is_none());
+    assert_eq!(
+        (s.core.compositor.focus.slot, s.core.compositor.focus.window),
+        (3, Some(2))
+    );
+    let managed = &s.windows[&2];
+    assert!(managed.pending_buffer.is_none());
+    let sid = managed.toplevel.wl_surface().id();
+    let tid = managed.toplevel.xdg_toplevel().id();
+    assert_eq!(managed._client_id.as_ref(), Some(&clients[1].server_id));
+    assert_eq!(s.surface_to_window[&sid], 2);
+    assert_eq!(s.toplevel_to_window[&tid], 2);
+    assert_key_target(&mut d, &mut s, &mut clients, Some(1));
+
+    let pixel = clients[1].test_pixel();
+    root.attach(Some(&pixel), 0, 0);
+    root.commit();
+    clients[1].sync_frames(&mut d, &mut s);
+    root.attach(None, 0, 0);
+    root.commit();
+    clients[1].sync_frames(&mut d, &mut s);
+    assert!(s.windows[&2].explicitly_unmapped);
+    pending(&mut s);
+    root.commit();
+    clients[1].sync_frames(&mut d, &mut s);
+    clients[1].sync_frames(&mut d, &mut s);
+    root.attach(Some(&pixel), 0, 0);
+    root.commit();
+    clients[1].sync_frames(&mut d, &mut s);
+    assert!(!s.windows[&2].explicitly_unmapped);
+    assert_eq!(s.core.registry.next_id(), 3);
+    assert!(s.pending_spawn.is_some());
+    assert_eq!(s.surface_to_window[&sid], 2);
+    assert_eq!(s.toplevel_to_window[&tid], 2);
+    top.destroy();
+    clients[1].sync_frames(&mut d, &mut s);
+    assert!(!s.windows.contains_key(&2));
+    assert!(!s.surface_to_window.contains_key(&sid));
+    assert!(!s.toplevel_to_window.contains_key(&tid));
+    assert!(!s.core.registry.is_alive(2));
+}
+
+#[test]
+fn admission_exhaustion_leaves_expired_pending_and_platform_untouched() {
+    let (mut d, mut s) = server();
+    let mut c = TestClient::connect(&mut d, &mut s);
+    s.core.registry.set_next_id(WindowId::MAX - 1);
+    let _first = c.frame_window(&mut d, &mut s);
+    assert!(s.core.registry.is_alive(WindowId::MAX - 1));
+    let focus = s.core.compositor.focus;
+    let roots = s.surface_to_window.clone();
+    let roles = s.toplevel_to_window.clone();
+    let count = c.events.configures;
+    apply_spawn_attempt(
+        &mut s.pending_spawn,
+        Some(2),
+        Some((std::process::id(), None)),
+        Instant::now() - Duration::from_secs(6),
+    );
+    // 只派发 get_toplevel，不进入事件循环的独立过期轮询。
+    let (_surface, xdg) = c.xdg_surface();
+    let _top = xdg.get_toplevel(&c.queue.handle(), ());
+    s.needs_redraw = false;
+    c.sync_frames(&mut d, &mut s);
+    assert!(s.pending_spawn.is_some());
+    assert!(!s.needs_redraw);
+    assert_eq!(s.core.registry.next_id(), WindowId::MAX);
+    assert_eq!(s.core.registry.records().len(), 1);
+    assert_eq!(s.core.compositor.focus, focus);
+    assert_eq!(s.surface_to_window, roots);
+    assert_eq!(s.toplevel_to_window, roles);
+    assert_eq!(s.windows.len(), 1);
+    assert_eq!(c.events.configures, count);
+}
+
+#[test]
+fn admission_full_grid_moves_only_the_matched_root_after_natural_assignment() {
+    use crate::core::workspace::SlotContent;
+    let (mut d, mut s) = server();
+    alt(&mut s, XKB_KEY_G);
+    let mut c = TestClient::connect(&mut d, &mut s);
+    for _ in 0..5 {
+        c.frame_window(&mut d, &mut s);
+    }
+    s.core
+        .cycle_focused_stack(StackCycleDirection::Prev)
+        .unwrap();
+    assert_eq!(s.core.compositor.focus.window, Some(1));
+    apply_spawn_attempt(
+        &mut s.pending_spawn,
+        Some(1),
+        Some((std::process::id(), None)),
+        Instant::now(),
+    );
+    c.frame_window(&mut d, &mut s);
+    assert!(s.pending_spawn.is_none());
+    let ws = s.core.compositor.current_workspace().unwrap();
+    for (slot, ids) in [(0, [1, 5]), (1, [2, 6])] {
+        let SlotContent::Stack(stack) = &ws.slots[slot].content else {
+            panic!("expected stack")
+        };
+        assert_eq!(stack.windows, ids);
+        assert_eq!(stack.active, 1);
+    }
+    assert_eq!(s.core.compositor.focus.window, Some(6));
+    // 同连接的下一窗口不沿用已消费的目标。
+    c.frame_window(&mut d, &mut s);
+    assert_eq!(
+        (s.core.compositor.focus.slot, s.core.compositor.focus.window),
+        (0, Some(7))
+    );
+    assert_eq!(
+        (
+            s.windows.len(),
+            s.surface_to_window.len(),
+            s.toplevel_to_window.len()
+        ),
+        (7, 7, 7)
+    );
+}

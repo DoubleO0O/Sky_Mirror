@@ -346,4 +346,32 @@ mod tests {
             .expect("kill -0 must run");
         assert!(!status.success(), "pending child {pid} must be reaped");
     }
+
+    #[test]
+    fn admission_pending_slot_includes_deadline_and_consumes_a_match_only_once() {
+        let now = Instant::now();
+        for (age, expected) in [
+            (PENDING_SPAWN_TTL - Duration::from_nanos(1), Some(2)),
+            (PENDING_SPAWN_TTL, Some(2)),
+            (PENDING_SPAWN_TTL + Duration::from_nanos(1), None),
+        ] {
+            let mut pending = None;
+            apply_spawn_attempt(&mut pending, Some(2), Some((42, None)), now);
+            assert_eq!(
+                resolve_pending_spawn_slot(&mut pending, Some(42), now + age),
+                expected
+            );
+            assert!(pending.is_none());
+            assert_eq!(
+                resolve_pending_spawn_slot(&mut pending, Some(42), now + age),
+                None
+            );
+        }
+        let mut pending = None;
+        apply_spawn_attempt(&mut pending, None, Some((42, None)), now);
+        for pid in [None, Some(41), Some(42)] {
+            assert_eq!(resolve_pending_spawn_slot(&mut pending, pid, now), None);
+            assert_eq!(pending.is_some(), pid != Some(42));
+        }
+    }
 }
