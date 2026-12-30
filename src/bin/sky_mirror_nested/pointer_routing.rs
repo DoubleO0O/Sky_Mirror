@@ -1,6 +1,6 @@
 //! Nested 指针命中、按键归属与抓取配平。状态仍由合成器和 Seat 持有。
 
-use super::{BTN_LEFT, ManagedWindow, NestedCompositor, PointerTarget};
+use super::{BTN_LEFT, ManagedWindow, NestedCompositor, PointerTarget, popups::PopupPress};
 use crate::core::{
     action::Action,
     layout::Rect,
@@ -45,10 +45,69 @@ mod cancel_grab {
 
     pub(super) struct Cancel(pub GrabStartData<State>, pub Serial, pub u32);
 
+    pub(super) struct Recovery {
+        pub start: GrabStartData<State>,
+        pub retired: u32,
+        pub sent: bool,
+    }
+
     macro_rules! ignore {
         ($($name:ident($($arg:ty),*)),*) => {
             $(fn $name(&mut self, _: &mut State, _: &mut PointerInnerHandle<'_, State>, $(_: $arg),*) {})*
         };
+    }
+
+    macro_rules! ignore_gestures {
+        () => {
+            ignore!(
+                motion(Option<super::PointerTarget>, &MotionEvent),
+                relative_motion(Option<super::PointerTarget>, &RelativeMotionEvent),
+                axis(AxisFrame),
+                gesture_swipe_begin(&GestureSwipeBeginEvent),
+                gesture_swipe_update(&GestureSwipeUpdateEvent),
+                gesture_swipe_end(&GestureSwipeEndEvent),
+                gesture_pinch_begin(&GesturePinchBeginEvent),
+                gesture_pinch_update(&GesturePinchUpdateEvent),
+                gesture_pinch_end(&GesturePinchEndEvent),
+                gesture_hold_begin(&GestureHoldBeginEvent),
+                gesture_hold_end(&GestureHoldEndEvent)
+            );
+        };
+    }
+
+    impl PointerGrab<State> for Recovery {
+        fn start_data(&self) -> &GrabStartData<State> {
+            &self.start
+        }
+
+        fn button(
+            &mut self,
+            data: &mut State,
+            handle: &mut PointerInnerHandle<'_, State>,
+            event: &ButtonEvent,
+        ) {
+            if event.button != self.retired
+                && event.state == super::ButtonState::Released
+                && handle.current_focus().as_ref().map(|p| &p.0)
+                    == self.start.focus.as_ref().map(|p| &p.0)
+            {
+                handle.button(data, event);
+                self.sent = true;
+            }
+        }
+
+        fn frame(&mut self, data: &mut State, handle: &mut PointerInnerHandle<'_, State>) {
+            if std::mem::take(&mut self.sent) {
+                handle.frame(data);
+            }
+            if data.seat_buttons.is_empty() {
+                handle.unset_grab(self, data, super::SERIAL_COUNTER.next_serial(), 0, false);
+            }
+        }
+
+        fn unset(&mut self, _: &mut State) {}
+
+        ignore_gestures!();
     }
 
     impl PointerGrab<State> for Cancel {
@@ -63,20 +122,8 @@ mod cancel_grab {
 
         fn unset(&mut self, _: &mut State) {}
 
-        ignore!(
-            button(&ButtonEvent),
-            motion(Option<super::PointerTarget>, &MotionEvent),
-            relative_motion(Option<super::PointerTarget>, &RelativeMotionEvent),
-            axis(AxisFrame),
-            gesture_swipe_begin(&GestureSwipeBeginEvent),
-            gesture_swipe_update(&GestureSwipeUpdateEvent),
-            gesture_swipe_end(&GestureSwipeEndEvent),
-            gesture_pinch_begin(&GesturePinchBeginEvent),
-            gesture_pinch_update(&GesturePinchUpdateEvent),
-            gesture_pinch_end(&GesturePinchEndEvent),
-            gesture_hold_begin(&GestureHoldBeginEvent),
-            gesture_hold_end(&GestureHoldEndEvent)
-        );
+        ignore!(button(&ButtonEvent));
+        ignore_gestures!();
     }
 }
 
@@ -119,18 +166,22 @@ impl NestedCompositor {
 
     pub(super) fn send_pointer_motion(
         &mut self,
-        under: Option<(WlSurface, Point<f64, Logical>)>,
+        mut under: Option<(WlSurface, Point<f64, Logical>)>,
         time: u32,
     ) {
         if self.cut_gate.is_some() {
             return;
         }
         let mut location = self.pointer_location;
-        if let Some(start) = self.click_start() {
+        if let Some(start) = self.click_start().or_else(|| self.recovery_start()) {
             if let Some(map) = self.click_map {
                 location = start.location + map.displacement(location - start.location);
             }
         } else {
+            if let Some((focus, mapped)) = self.menu_motion_target(under.as_ref()) {
+                under = Some(focus);
+                location = mapped;
+            }
             self.last_under = under.clone();
         }
         if let Some(pointer) = self.seat.get_pointer() {
@@ -180,6 +231,31 @@ impl NestedCompositor {
         })?
     }
 
+    pub(super) fn recover_menu_releases(
+        &mut self,
+        pointer: &PointerHandle<Self>,
+        start: GrabStartData<Self>,
+        retired: u32,
+    ) {
+        pointer.set_grab(
+            self,
+            cancel_grab::Recovery {
+                start,
+                retired,
+                sent: false,
+            },
+            SERIAL_COUNTER.next_serial(),
+            Focus::Keep,
+        );
+    }
+
+    fn recovery_start(&self) -> Option<GrabStartData<Self>> {
+        self.seat.get_pointer()?.with_grab(|_, grab| {
+            grab.is::<cancel_grab::Recovery>()
+                .then(|| grab.start_data().clone())
+        })?
+    }
+
     /// 只由失效的 ClickGrab、无主的残键或核准序号的菜单和拖放收尾调用。
     pub(super) fn cancel_pointer_buttons(&mut self, pointer: &PointerHandle<Self>) {
         let serial = SERIAL_COUNTER.next_serial();
@@ -221,7 +297,7 @@ impl NestedCompositor {
         let Some(pointer) = self.seat.get_pointer() else {
             return false;
         };
-        if let Some(start) = self.click_start() {
+        if let Some(start) = self.click_start().or_else(|| self.recovery_start()) {
             if self.host_focused
                 && pointer.current_focus().as_ref() == start.focus.as_ref().map(|v| &v.0)
                 && start.focus.is_none_or(|(surface, _)| {
@@ -246,6 +322,9 @@ impl NestedCompositor {
         if self.cut_gate.is_some() {
             return;
         }
+        if state == ButtonState::Pressed && self.recovery_start().is_some() {
+            return;
+        }
         let left_press = button == BTN_LEFT && state == ButtonState::Pressed;
         let after_menu = left_press && self.take_popup_left_release();
         if self.revoke_stale_click(None) {
@@ -258,7 +337,9 @@ impl NestedCompositor {
         let Some(pointer) = self.seat.get_pointer() else {
             return;
         };
-        let click = self.click_start();
+        let recovery = self.recovery_start();
+        let click = self.click_start().or_else(|| recovery.clone());
+        let mut enter = None;
         if state == ButtonState::Pressed {
             if !self.host_focused
                 || self.seat_buttons.contains(&button)
@@ -267,13 +348,16 @@ impl NestedCompositor {
                 return;
             }
             // 隐式抓取（含空起点）与拖放都不能让追加键启动桌面交互。
-            if (!pointer.is_grabbed() || self.owns_popup_pointer(&pointer))
-                && self.popup_under(self.pointer_location).is_none()
-            {
-                if self.begin_divider_drag(button, after_menu, &pointer) {
+            if !pointer.is_grabbed() || self.owns_popup_pointer(&pointer) {
+                if let Some(hit) = self.popup_under(self.pointer_location) {
+                    match self.prepare_popup_press(&pointer, &hit.0) {
+                        PopupPress::Blocked => return,
+                        PopupPress::Enter => enter = Some(hit),
+                        PopupPress::Forward => {}
+                    }
+                } else if self.begin_divider_drag(button, after_menu, &pointer) {
                     return;
-                }
-                if let Some((slot, target)) = self.toplevel_under(self.pointer_location)
+                } else if let Some((slot, target)) = self.toplevel_under(self.pointer_location)
                     && self.core.compositor.focus.slot != slot
                 {
                     let pressed_on = (!pointer.is_grabbed()
@@ -290,13 +374,33 @@ impl NestedCompositor {
             self.divider_drag_button = None;
             return;
         } else if let Some(index) = self.seat_buttons.iter().position(|&code| code == button) {
-            self.seat_buttons.remove(index);
+            if self.finish_unroutable_release(&pointer, button, index) {
+                return;
+            }
+            if recovery.is_some() {
+                self.seat_buttons.retain(|b| *b != button);
+            } else {
+                self.seat_buttons.remove(index);
+            }
         } else {
             // 无主迟放既不投递，也不能结束新抓取或制造空帧。
             return;
         }
 
         let serial = SERIAL_COUNTER.next_serial();
+        if let Some(hit) = enter {
+            // 初次进入与真实按下共用序号和帧，不恢复旧 pending_focus 或补按。
+            self.last_under = Some(hit.clone());
+            pointer.motion(
+                self,
+                Some(hit),
+                &MotionEvent {
+                    location: self.pointer_location,
+                    serial,
+                    time,
+                },
+            );
+        }
         if state == ButtonState::Pressed {
             if click.is_none() {
                 self.click_map = pointer.current_focus().and_then(|s| self.press_map(&s));
@@ -304,7 +408,7 @@ impl NestedCompositor {
             self.remember_press(serial, pointer.current_focus());
         }
         let menu = if left_press {
-            self.popup_left_press(&pointer)
+            self.popup_grab_serial(&pointer)
         } else {
             None
         };
@@ -318,6 +422,7 @@ impl NestedCompositor {
             },
         );
         pointer.frame(self);
+        self.track_menu_button(&pointer, button, state, serial, time);
         if let Some(serial) = menu {
             self.observe_popup_dismissal(&pointer, serial);
         }

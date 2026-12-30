@@ -1,5 +1,6 @@
 mod content_tests;
 mod menu_continue;
+mod menu_press;
 mod selection_disconnect;
 use super::*;
 use crate::core::session::{SessionState, workspace_from_session};
@@ -3230,15 +3231,14 @@ fn pointer_cancel_menu_switch_balances_only_the_previous_owner() {
     );
 }
 
-// 在真实协议连接上以右键原号抓菜单，移到空白。保留未销毁的菜单角色，
-// 将同一轮内的后续宿主输入和显式 prune 分开控制。
-fn menu_over_gap(
+// 以右键原号抓菜单。返回角色，便于单独销毁它而保留根面和连接。
+fn grab_on_right_press(
     d: &mut Display<NestedCompositor>,
     s: &mut NestedCompositor,
     a: &mut TestClient,
     parent: &xdg_surface::XdgSurface,
-) {
-    use wl_pointer::Event::{Button, Frame, Leave};
+) -> xdg_popup::XdgPopup {
+    use wl_pointer::Event::{Button, Frame};
 
     s.handle_pointer_motion((100., 120.).into(), 1);
     a.sync_frames(d, s);
@@ -3269,6 +3269,18 @@ fn menu_over_gap(
     assert!(s.owns_popup_pointer(&p) && p.has_grab(serial.into()));
     assert!(s.seat.get_keyboard().unwrap().has_grab(serial.into()));
     a.events.pointer_events.clear();
+    popup
+}
+
+// 保留未销毁的菜单角色，将同一轮内的后续宿主输入和显式 prune 分开控制。
+fn menu_over_gap(
+    d: &mut Display<NestedCompositor>,
+    s: &mut NestedCompositor,
+    a: &mut TestClient,
+    parent: &xdg_surface::XdgSurface,
+) {
+    use wl_pointer::Event::{Frame, Leave};
+    let _popup = grab_on_right_press(d, s, a, parent);
     s.handle_pointer_motion((1., 120.).into(), 3);
     a.sync_frames(d, s);
     assert!(matches!(
@@ -3840,28 +3852,39 @@ fn click_grab_refreshes_local_coordinates_only_when_origin_changes() {
     );
 }
 
+fn mapped_popup(
+    d: &mut Display<NestedCompositor>,
+    s: &mut NestedCompositor,
+    c: &mut TestClient,
+    parent: &xdg_surface::XdgSurface,
+    x: i32,
+) -> (
+    wl_surface::WlSurface,
+    xdg_surface::XdgSurface,
+    xdg_popup::XdgPopup,
+) {
+    let q = c.queue.handle();
+    let pos = c.events.shell.as_ref().unwrap().create_positioner(&q, ());
+    pos.set_size(1, 1);
+    pos.set_anchor_rect(x, 13, 1, 1);
+    pos.set_anchor(xdg_positioner::Anchor::TopLeft);
+    pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+    let (surface, shell) = c.xdg_surface();
+    let role = shell.get_popup(Some(parent), &pos, &q, ());
+    surface.commit();
+    c.sync_frames(d, s);
+    surface.attach(Some(&c.test_pixel()), 0, 0);
+    surface.commit();
+    c.sync_frames(d, s);
+    (surface, shell, role)
+}
+
 #[test]
 fn popup_miss_keeps_slot_order_when_overlapping_menus_change_focus() {
     let (mut d, mut s, [mut a, mut b], [left, right]) = split_pointer_windows();
     // 两个根窗口的菜单覆盖右格同一像素。改变键盘焦点后，菜单顺序必须跟随。
-    let mut menu = |c: &mut TestClient, parent: &xdg_surface::XdgSurface, x| {
-        let q = c.queue.handle();
-        let pos = c.events.shell.as_ref().unwrap().create_positioner(&q, ());
-        pos.set_size(1, 1);
-        pos.set_anchor_rect(x, 13, 1, 1);
-        pos.set_anchor(xdg_positioner::Anchor::TopLeft);
-        pos.set_gravity(xdg_positioner::Gravity::BottomRight);
-        let (surface, shell) = c.xdg_surface();
-        let role = shell.get_popup(Some(parent), &pos, &q, ());
-        surface.commit();
-        c.sync_frames(&mut d, &mut s);
-        surface.attach(Some(&c.test_pixel()), 0, 0);
-        surface.commit();
-        c.sync_frames(&mut d, &mut s);
-        (surface, shell, role)
-    };
-    let left_menu = menu(&mut a, &left.1, 412);
-    let right_menu = menu(&mut b, &right.1, 12);
+    let left_menu = mapped_popup(&mut d, &mut s, &mut a, &left.1, 412);
+    let right_menu = mapped_popup(&mut d, &mut s, &mut b, &right.1, 12);
     let point = (420.5, 21.5).into();
     let pointer = s.seat.get_pointer().unwrap();
     s.handle_pointer_motion(point, 1);

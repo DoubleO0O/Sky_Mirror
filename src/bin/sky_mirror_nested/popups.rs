@@ -1,6 +1,7 @@
 //! XDG 弹窗属于父窗口的 surface 树，不分配 Core 窗口、槽位或独立焦点记录。
 use super::*;
 use smithay::{
+    backend::input::ButtonState,
     backend::renderer::{
         ImportAll,
         element::{
@@ -13,11 +14,12 @@ use smithay::{
         PopupUngrabStrategy, WindowSurfaceType, find_popup_root_surface, get_popup_toplevel_coords,
         utils::{send_frames_surface_tree, under_from_surface_tree},
     },
-    input::pointer::{ClickGrab, Focus},
+    input::pointer::{ClickGrab, Focus, GrabStartData},
     wayland::{compositor::get_parent, shell::xdg::SurfaceCachedState},
 };
 
 type Origin = Point<i32, Logical>;
+const BTN_RIGHT: u32 = 273;
 
 /// 只跟踪本次菜单被左按撤销后的宿主边沿，随菜单换代或退场丢弃。
 enum LeftDismissal {
@@ -106,6 +108,52 @@ struct ActivePopup {
     owner: WindowId,
     grab: PopupGrab<NestedCompositor>,
     left: Option<LeftDismissal>,
+    // 开菜单键与此后实投的按下分开记录，不能用旧菜单号重建 Click。
+    opener: Option<(u32, WlSurface)>,
+    presses: Vec<MenuPress>,
+    held_over_popup: bool,
+}
+
+impl ActivePopup {
+    fn release(&mut self, button: u32) {
+        if self.opener.as_ref().is_some_and(|(b, _)| *b == button) {
+            self.opener = None;
+        }
+        self.presses.retain(|p| p.start.button != button);
+    }
+}
+
+struct MenuPress {
+    owner: WindowId,
+    revoked: bool,
+    popup: Option<PopupSurface>,
+    serial: Serial,
+    start: GrabStartData<NestedCompositor>,
+    map: Option<content::Mapping>,
+}
+
+impl MenuPress {
+    fn surface(&self) -> &WlSurface {
+        &self.start.focus.as_ref().expect("仅登记有目标的按下").0
+    }
+
+    fn valid(&self, state: &NestedCompositor) -> bool {
+        let surface = self.surface();
+        !self.revoked
+            && state.click_owner(surface) == Some(self.owner)
+            && match &self.popup {
+                None => state.content_root(surface) == Some(self.owner),
+                Some(role) => {
+                    role.alive() && same_object(role.wl_surface(), &content::root_of(surface))
+                }
+            }
+    }
+}
+
+pub(super) enum PopupPress {
+    Forward,
+    Enter,
+    Blocked,
 }
 
 /// Smithay 管理树与抓取链。记录在此的序号只对应已经转发的用户输入。
@@ -216,6 +264,8 @@ impl NestedCompositor {
     pub(super) fn end_popup(&mut self, popup: &PopupSurface) {
         let origin = self.take_direct_popup(popup);
         if self.cut_gate.is_none() {
+            self.expire_menu_presses(None);
+            self.resume_menu_click(popup);
             self.popup_changed();
             return;
         }
@@ -334,6 +384,7 @@ impl NestedCompositor {
     }
 
     pub(super) fn revoke_content_press(&mut self, id: &ObjectId) {
+        self.expire_menu_presses(Some(id));
         if self
             .popups
             .pressed_surface
@@ -384,14 +435,353 @@ impl NestedCompositor {
         })
     }
 
-    /// 在真实左按交给 Smithay 前核对两把抓。回调返回后再确认是本次按下撤了菜单。
-    pub(super) fn popup_left_press(&self, pointer: &PointerHandle<Self>) -> Option<Serial> {
+    // 在映射或角色失效的当次撤销。即便下一次提交重新挂图，也不能找回旧按下。
+    // 普通 Leave 不会使原面失效。
+    fn expire_menu_presses(&mut self, removed: Option<&ObjectId>) {
+        if self.cut_gate.is_some()
+            || self
+                .popups
+                .active
+                .as_ref()
+                .is_none_or(|m| m.presses.is_empty())
+        {
+            return;
+        }
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let Some(serial) = self.popup_grab_serial(&pointer) else {
+            return;
+        };
+        while let Some(press) = self.popups.active.as_ref().and_then(|menu| {
+            menu.presses.iter().find(|p| {
+                removed.is_some_and(|id| content::descends_from(p.surface(), id)) || !p.valid(self)
+            })
+        }) {
+            let button = press.start.button;
+            // 拒绝退账也不允许同对象重挂后复活。保留来源，便于再次核对原抓。
+            if let Some(menu) = &mut self.popups.active {
+                for p in &mut menu.presses {
+                    if p.start.button == button {
+                        p.revoked = true;
+                    }
+                }
+            }
+            let Some(i) = self.seat_buttons.iter().position(|&b| b == button) else {
+                break;
+            };
+            if !pointer.discard_revoked_popup_button(serial, &self.seat_buttons, button) {
+                break;
+            }
+            self.seat_buttons.remove(i);
+            if let Some(menu) = &mut self.popups.active {
+                menu.presses.retain(|p| p.start.button != button);
+            }
+        }
+    }
+
+    // 同客另一窗口的无抓弹窗不能切开持续按住的交互。必须仍在原面，
+    // 才能按原始缩放和偏移送运动。移过空白、菜单自身或其他连接照常重判。
+    pub(super) fn menu_motion_target(
+        &mut self,
+        under: Option<&PointerTarget>,
+    ) -> Option<(PointerTarget, Point<f64, Logical>)> {
+        let menu = self.popups.active.as_mut()?;
+        menu.held_over_popup = false;
+        let (target, _) = under?;
+        let menu = self.popups.active.as_ref()?;
+        let press = menu.presses.first()?;
+        let pointer = self.seat.get_pointer()?;
+        if press.owner != menu.owner
+            || self.pointer_drag.is_some()
+            || self.dragging_divider
+            || !target.id().same_client_as(&press.surface().id())
+            || self.content_root(target).is_some()
+            || self.click_owner(target)? == menu.owner
+            || self.popup_grab_serial(&pointer).is_none()
+            || !same_object(&pointer.current_focus()?, press.surface())
+            || !menu.presses.iter().all(|p| {
+                self.seat_buttons.contains(&p.start.button)
+                    && p.valid(self)
+                    && same_object(p.surface(), press.surface())
+            })
+        {
+            return None;
+        }
+        let location = press.map.map_or(self.pointer_location, |map| {
+            press.start.location + map.displacement(self.pointer_location - press.start.location)
+        });
+        let focus = press.start.focus.clone()?;
+        self.popups.active.as_mut()?.held_over_popup = true;
+        Some((focus, location))
+    }
+
+    // 宿主已实放，但同客另一窗口的弹窗无权接收原面开头的后半段。
+    // 撤权时若曾拒绝退账，重挂也不得把旧放投给新映射。
+    pub(super) fn finish_unroutable_release(
+        &mut self,
+        pointer: &PointerHandle<Self>,
+        button: u32,
+        index: usize,
+    ) -> bool {
+        let Some(menu) = &self.popups.active else {
+            return false;
+        };
+        let Some(serial) = self.popup_grab_serial(pointer) else {
+            return false;
+        };
+        let (original, owner, revoked) =
+            if let Some((_, s)) = menu.opener.as_ref().filter(|(b, _)| *b == button) {
+                (s, menu.owner, false)
+            } else if let Some(press) = menu.presses.iter().find(|p| p.start.button == button) {
+                (press.surface(), press.owner, press.revoked)
+            } else {
+                return false;
+            };
+        if !revoked {
+            let Some(focus) = pointer.current_focus() else {
+                return false;
+            };
+            if owner != menu.owner
+                || menu.grab.has_ended()
+                || same_object(original, &focus)
+                || !original.id().same_client_as(&focus.id())
+                || self.content_root(&focus).is_some()
+                || !self.click_owner(&focus).is_some_and(|id| id != owner)
+            {
+                return false;
+            }
+        }
+        if pointer.discard_revoked_popup_button(serial, &self.seat_buttons, button) {
+            self.seat_buttons.remove(index);
+        } else {
+            // 仅实放时可按原始收件先后重验一次。来源不全、重复或差集均不猜测。
+            let mut original_order: SmallVec<[u32; 4]> = menu
+                .opener
+                .iter()
+                .map(|(code, _)| *code)
+                .chain(menu.presses.iter().map(|p| p.start.button))
+                .collect();
+            if original_order.len() != self.seat_buttons.len()
+                || original_order == self.seat_buttons
+                || original_order
+                    .iter()
+                    .enumerate()
+                    .any(|(i, b)| original_order[..i].contains(b) || !self.seat_buttons.contains(b))
+                || self
+                    .seat_buttons
+                    .iter()
+                    .enumerate()
+                    .any(|(i, b)| self.seat_buttons[..i].contains(b) || !original_order.contains(b))
+                || self.popup_grab_serial(pointer) != Some(serial)
+                || !pointer.discard_revoked_popup_button(serial, &original_order, button)
+            {
+                return true;
+            }
+            original_order.retain(|b| *b != button);
+            self.seat_buttons = original_order;
+        }
+        if let Some(menu) = &mut self.popups.active {
+            menu.release(button);
+        }
+        true
+    }
+
+    // 仅在同号菜单仍掌握指针时登记。last_under 保留该次指针命中的全局原点，
+    // 按下之后的移动、布局变化或键盘输入不能覆盖这个起点。
+    pub(super) fn track_menu_button(
+        &mut self,
+        pointer: &PointerHandle<Self>,
+        button: u32,
+        state: ButtonState,
+        serial: Serial,
+        time: u32,
+    ) {
+        if !self.owns_popup_pointer(pointer) {
+            return;
+        }
+        if state == ButtonState::Released {
+            if let Some(menu) = &mut self.popups.active {
+                menu.release(button);
+                if menu.presses.is_empty() && menu.held_over_popup {
+                    self.send_pointer_motion(self.surface_under(self.pointer_location), time);
+                }
+            }
+        } else if let Some((surface, origin)) = &self.last_under
+            && pointer
+                .current_focus()
+                .is_some_and(|f| same_object(&f, surface))
+            && let Some(owner) = self.click_owner(surface)
+        {
+            let popup = if self.content_root(surface).is_some() {
+                None
+            } else {
+                let Some(PopupKind::Xdg(role)) =
+                    self.popups.manager.find_popup(&content::root_of(surface))
+                else {
+                    return;
+                };
+                Some(role)
+            };
+            let Some(menu) = &mut self.popups.active else {
+                return;
+            };
+            menu.presses.push(MenuPress {
+                owner,
+                revoked: false,
+                popup,
+                serial,
+                start: GrabStartData {
+                    focus: Some((surface.clone(), *origin)),
+                    button,
+                    location: pointer.current_location(),
+                },
+                map: self.click_map,
+            });
+        }
+    }
+
+    // 仅末级角色退出、实收面仍是实际指焦时，原按下才能接续。旧双抓必须完整，
+    // 键盘由原菜单的 unset 还给根，随后 cleanup_popups 只收尾旧菜单登记。
+    fn resume_menu_click(&mut self, popup: &PopupSurface) {
+        let Some(menu) = &self.popups.active else {
+            return;
+        };
+        let Some(press) = menu.presses.first() else {
+            return;
+        };
+        let Some(window) = self.pointer_window(menu.owner) else {
+            return;
+        };
+        let root = window.toplevel.wl_surface();
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        if !self.host_focused
+            || self.core.compositor.focus.window != Some(menu.owner)
+            || self.pointer_drag.is_some()
+            || self.dragging_divider
+            || !menu
+                .grab
+                .current_grab()
+                .is_some_and(|s| same_object(&s, root))
+            || !press.valid(self)
+            || !pointer
+                .current_focus()
+                .is_some_and(|s| same_object(&s, press.surface()))
+            || self.popup_grab_serial(&pointer) != Some(menu.grab.serial())
+            || !self
+                .seat
+                .get_keyboard()
+                .and_then(|k| k.current_focus())
+                .is_some_and(|s| same_object(&s, popup.wl_surface()))
+        {
+            return;
+        }
+        // 一个 Click 只能绑定一个实收面。同连接的其他窗口也可以拥有自己的按下。
+        let retire = menu.opener.as_ref().is_some_and(|(b, original)| {
+            *b == BTN_RIGHT
+                && same_object(original, root)
+                && !same_object(original, press.surface())
+        });
+        if !self.seat_buttons.contains(&press.start.button)
+            || !self.seat_buttons.iter().all(|&b| {
+                menu.opener.as_ref().is_some_and(|(code, surface)| {
+                    *code == b && (retire || same_object(surface, press.surface()))
+                }) || menu.presses.iter().any(|p| {
+                    p.start.button == b
+                        && p.valid(self)
+                        && same_object(p.surface(), press.surface())
+                })
+            })
+        {
+            return;
+        }
+        if retire {
+            let Some(i) = self.seat_buttons.iter().position(|&b| b == BTN_RIGHT) else {
+                return;
+            };
+            if self.seat_buttons.len() < 2 {
+                return;
+            }
+            if !pointer.discard_pressed_button::<PopupPointerGrab<Self>>(
+                menu.grab.serial(),
+                &self.seat_buttons,
+                BTN_RIGHT,
+            ) {
+                // 所有前提已成立且当前抓仍是同一把，拒绝意味着按键表不一致。
+                // 保留原账，只接已知按下的真实放，不进入普通菜单的整表清理。
+                if pointer.try_matches_grab::<PopupPointerGrab<Self>>(menu.grab.serial())
+                    == Ok(true)
+                {
+                    self.click_map = press.map;
+                    self.recover_menu_releases(&pointer, press.start.clone(), BTN_RIGHT);
+                }
+                return;
+            }
+            self.seat_buttons.remove(i);
+        }
+        self.click_map = press.map;
+        pointer.set_grab(
+            self,
+            ClickGrab::new(press.start.clone()),
+            press.serial,
+            Focus::Keep,
+        );
+    }
+
+    /// 核实登记的菜单仍同时持有原号的键盘抓取和指针抓取。
+    pub(super) fn popup_grab_serial(&self, pointer: &PointerHandle<Self>) -> Option<Serial> {
         let serial = self.popups.active.as_ref()?.grab.serial();
         let keyboard = self.seat.get_keyboard()?;
         (self.owns_popup_pointer(pointer)
             && keyboard.with_grab(|s, g| s == serial && g.is::<PopupKeyboardGrab<Self>>())
                 == Some(true))
         .then_some(serial)
+    }
+
+    /// 跨连接命中未抓取弹窗时，先退出旧菜单，再把真实按下交给默认抓。
+    /// 普通根走原有切槽路径。其他仍在握的键不能混入开菜单键的撤销。
+    pub(super) fn prepare_popup_press(
+        &mut self,
+        pointer: &PointerHandle<Self>,
+        target: &WlSurface,
+    ) -> PopupPress {
+        let Some(menu) = &self.popups.active else {
+            return PopupPress::Forward;
+        };
+        let Some(window) = self.pointer_window(menu.owner) else {
+            return PopupPress::Forward;
+        };
+        if target.id().same_client_as(&window.surface_id)
+            || pointer.current_focus().is_some()
+            || self.core.compositor.focus.window != Some(menu.owner)
+            || self.pointer_drag.is_some()
+            || self.dragging_divider
+            || menu.grab.has_ended()
+            || self.popup_grab_serial(pointer).is_none()
+        {
+            return PopupPress::Forward;
+        }
+        // 另有实投按下，不能移交。无焦点的新按不入账，对应孤放也不投递。
+        if menu
+            .presses
+            .iter()
+            .any(|p| self.seat_buttons.contains(&p.start.button) && p.valid(self))
+        {
+            return PopupPress::Blocked;
+        }
+        if !self.seat_buttons.iter().all(|&b| {
+            b == BTN_RIGHT
+                && menu.opener.as_ref().is_some_and(|(code, s)| {
+                    *code == b && same_object(s, window.toplevel.wl_surface())
+                })
+        }) {
+            return PopupPress::Forward;
+        }
+        self.finish_popup_grab();
+        self.sync_keyboard_focus();
+        PopupPress::Enter
     }
 
     /// 已 dismiss 的角色在销毁前仍可能让 has_ended 返回假。与 cleanup_popups 一样
@@ -571,6 +961,17 @@ impl NestedCompositor {
             let _ = PopupManager::dismiss_popup(&root, &kind);
             return;
         }
+        // 只有真实原号 Click 的同根起点能证明仍在握的开菜单键。允许释放后
+        // 才请求菜单，但这种请求不携带任何仍在握的开菜单键。
+        let opener = self.click_start().and_then(|start| {
+            (self.seat_buttons.contains(&start.button)
+                && start
+                    .focus
+                    .as_ref()
+                    .is_some_and(|(s, _)| same_object(s, &root)))
+            .then(|| (start.button, root.clone()))
+        });
+        let parent = pointer.as_ref().and_then(|p| self.popup_grab_serial(p));
         let Ok(grab) = self
             .popups
             .manager
@@ -587,10 +988,23 @@ impl NestedCompositor {
             k.set_focus(self, grab.current_grab(), serial);
             k.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
         }
+        // 同一根的子菜单接续父级双抓，已经实投的按下也随之保留。
+        if let Some(menu) = &mut self.popups.active
+            && menu.owner == id
+            && parent == Some(menu.grab.serial())
+            && grab.previous_serial() == parent
+        {
+            menu.grab = grab;
+            menu.left = None;
+            return;
+        }
         self.popups.active = Some(ActivePopup {
             owner: id,
             grab,
             left: None,
+            opener,
+            presses: Vec::new(),
+            held_over_popup: false,
         });
     }
 
@@ -619,6 +1033,7 @@ impl NestedCompositor {
 
     /// 宿主失焦或窗口隐藏时，不能让 PopupKeyboardGrab 阻止焦点撤销。
     pub(super) fn reconcile_popups(&mut self) {
+        self.expire_menu_presses(None);
         let focused = self
             .core
             .compositor
@@ -684,10 +1099,12 @@ impl NestedCompositor {
                 .any(|p| p.wl_surface() == &parent)
             {
                 self.popup_buffers(surface);
+                self.expire_menu_presses(None);
             }
             return;
         };
         self.popup_buffers(surface);
+        self.expire_menu_presses(None);
         if surface == &parent
             && !popup.is_initial_configure_sent()
             && let Err(error) = popup.send_configure()
