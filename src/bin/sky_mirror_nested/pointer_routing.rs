@@ -139,7 +139,7 @@ impl NestedCompositor {
     }
 
     pub(super) fn retarget_pointer(&mut self, pressed_on: Option<PointerTarget>) {
-        self.retarget_pointer_in(pressed_on, None);
+        self.retarget_pointer_in(pressed_on, None, None);
     }
 
     /// 仅在同一次布局结算内接受已经内缩的矩形，独立刷新时重新计算。
@@ -147,6 +147,7 @@ impl NestedCompositor {
         &mut self,
         pressed_on: Option<PointerTarget>,
         placed: Option<&[(u8, WindowId, Rect)]>,
+        input_time: Option<u32>,
     ) {
         if self.cut_gate.is_some() {
             return;
@@ -160,7 +161,9 @@ impl NestedCompositor {
             .flatten();
         // 仅点击切换键盘焦点且目标和原点未变时，避免多余的 motion 和 frame。
         if pressed_on.is_none() || pressed_on != under {
-            self.send_pointer_motion(under, 0);
+            // 显式输入（包括回绕后的 0）优先。静止重判才取宿主队列时间或同源钟。
+            let time = input_time.unwrap_or_else(|| self.retarget_time.millis());
+            self.send_pointer_motion(under, time);
         }
     }
 
@@ -328,7 +331,7 @@ impl NestedCompositor {
         let left_press = button == BTN_LEFT && state == ButtonState::Pressed;
         let after_menu = left_press && self.take_popup_left_release();
         if self.revoke_stale_click(None) {
-            self.retarget_pointer(None);
+            self.retarget_pointer_in(None, None, Some(time));
         }
         // 在旧债配平之后、任何早退或正常放键出账之前观察本次宿主边沿。
         if button == BTN_LEFT && state == ButtonState::Released {

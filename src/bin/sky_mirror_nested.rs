@@ -545,6 +545,7 @@ mod linux_nested {
 
         output_size: OutputSize,
         pointer_location: Point<f64, Logical>,
+        retarget_time: crate::host::RetargetTime,
         modifiers: ModifierState,
         consumed_shortcuts: HashSet<u32>,
         help_visible: bool,
@@ -656,6 +657,7 @@ mod linux_nested {
                 layout_stamp: None,
                 output_size: initial_size,
                 pointer_location: (0.0, 0.0).into(),
+                retarget_time: crate::host::RetargetTime::default(),
                 modifiers: ModifierState::default(),
                 consumed_shortcuts: HashSet::new(),
                 help_visible: false,
@@ -858,7 +860,7 @@ mod linux_nested {
                     {
                         self.revoke_invalid_content(&[]);
                     }
-                    self.retarget_pointer_in(pressed_on, Some(&placed));
+                    self.retarget_pointer_in(pressed_on, Some(&placed), None);
                 } else {
                     self.retarget_pointer(pressed_on);
                 }
@@ -1955,6 +1957,19 @@ mod linux_nested {
             });
         }
 
+        /// 宿主队列按到达顺序派发，关闭通知位于最后一批命令之后。
+        fn handle_host_event(&mut self, event: WinitEvent) {
+            match event {
+                _ if self.cut_gate.is_some() => (),
+                WinitEvent::Resized { size, .. } => self.resize_host(size),
+                WinitEvent::Input(input) => self.handle_winit_input(input),
+                WinitEvent::Redraw => self.needs_redraw = true,
+                WinitEvent::CloseRequested => self.should_quit = true,
+                WinitEvent::Focus(false) => self.clear_host_focus(),
+                WinitEvent::Focus(true) => self.restore_host_focus(),
+            }
+        }
+
         /// 将 Winit 输入事件分发到快捷键或聚焦的 Wayland 客户端。
         fn handle_winit_input(&mut self, event: SmithayInputEvent<winit::WinitInput>) {
             if self.cut_gate.is_some() {
@@ -1985,7 +2000,7 @@ mod linux_nested {
                 }
                 SmithayInputEvent::PointerAxis { event } => {
                     if self.revoke_stale_click(None) {
-                        self.retarget_pointer(None);
+                        self.retarget_pointer_in(None, None, Some(event.time_msec()));
                     }
                     if !self.host_focused {
                         return;
@@ -2496,7 +2511,7 @@ mod linux_nested {
                     let under = self.surface_under(self.pointer_location);
                     if p.is_grabbed() || p.current_focus().as_ref() != under.as_ref().map(|v| &v.0)
                     {
-                        self.send_pointer_motion(under, 0);
+                        self.send_pointer_motion(under, self.retarget_time.millis());
                     }
                 }
             }
@@ -2706,7 +2721,7 @@ mod linux_nested {
                 && let Some(pointer) = self.seat.get_pointer()
                 && drag.can_clear_offer(&pointer)
             {
-                self.send_pointer_motion(None, 0);
+                self.send_pointer_motion(None, self.retarget_time.millis());
             }
         }
 
@@ -2948,7 +2963,7 @@ mod linux_nested {
                     eprintln!("[Sky Mirror] 拖放起点已失效，无法提前撤销");
                     return;
                 }
-                self.send_pointer_motion(None, 0);
+                self.send_pointer_motion(None, self.retarget_time.millis());
                 // 单独销毁目的面只撤旧 offer。源和按键仍有效，可继续拖到新目的面。
                 if !cancel {
                     return;
@@ -2959,7 +2974,7 @@ mod linux_nested {
                         let under = self
                             .surface_under(self.pointer_location)
                             .filter(|(s, _)| !in_destroyed_tree(self, s));
-                        self.send_pointer_motion(under, 0);
+                        self.send_pointer_motion(under, self.retarget_time.millis());
                     }
                 }
             }
@@ -3274,16 +3289,8 @@ mod linux_nested {
         let handle = events.handle();
         handle
             .insert_source(
-                crate::host::HostEvents::new(winit_loop),
-                |event, _, state| match event {
-                    _ if state.cut_gate.is_some() => (),
-                    WinitEvent::Resized { size, .. } => state.resize_host(size),
-                    WinitEvent::Input(input) => state.handle_winit_input(input),
-                    WinitEvent::Redraw => state.needs_redraw = true,
-                    WinitEvent::CloseRequested => state.should_quit = true,
-                    WinitEvent::Focus(false) => state.clear_host_focus(),
-                    WinitEvent::Focus(true) => state.restore_host_focus(),
-                },
+                crate::host::HostEvents::new(winit_loop, &state.retarget_time),
+                |event, _, state| state.handle_host_event(event),
             )
             .map_err(|error| error.error)?;
         handle

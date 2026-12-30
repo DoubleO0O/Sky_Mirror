@@ -1,6 +1,7 @@
 mod content_tests;
 mod menu_continue;
 mod menu_press;
+mod pointer_time;
 mod selection_disconnect;
 use super::*;
 use crate::core::session::{SessionState, workspace_from_session};
@@ -55,6 +56,7 @@ struct ClientEvents {
     key_edges: Vec<(u32, wl_keyboard::KeyState)>,
     accept_copy: bool,
     drag_events: Vec<&'static str>,
+    drag_motion_times: Vec<u32>,
     pointer_presses: usize,
     observe_frames: bool,
     pointer_events: Vec<wl_pointer::Event>,
@@ -320,6 +322,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for ClientEvents {
                     offer.accept(*serial, Some(MIME.into()));
                     offer.set_actions(DndAction::Copy, DndAction::Copy);
                 }
+                Event::Motion { time, .. } => state.drag_motion_times.push(*time),
                 Event::Drop => state.drag_events.push("drop"),
                 Event::Leave => state.drag_events.push("leave"),
                 _ => {}
@@ -2945,6 +2948,40 @@ mod pointer_drag {
         assert_eq!(t.a.events.key_edges, before);
         assert!(t.b.events.key_edges.is_empty());
         assert_eq!(t.b.events.drag_events, ["enter", "leave"]);
+    }
+
+    #[test]
+    fn drag_retarget_uses_input_clock_without_sending_pointer_motion() {
+        let mut t = Trial::accepted();
+        t.s.handle_pointer_motion((610., 120.).into(), 871);
+        let interval = pointer_time::during_retarget(|| t.s.sync_pointer_focus());
+        t.sync();
+        let [871, retarget] = t.b.events.drag_motion_times[..] else {
+            panic!("拖放运动顺序异常 {:?}", t.b.events.drag_motion_times)
+        };
+        pointer_time::assert_in_interval(retarget, interval);
+        assert!(t.b.events.pointer_events.is_empty());
+        assert_eq!(t.b.events.drag_events, ["enter"]);
+        t.release();
+        assert_eq!(t.b.events.drag_events, ["enter", "drop", "leave"]);
+    }
+
+    #[test]
+    fn drag_retarget_uses_the_waiting_host_event_time() {
+        let mut t = Trial::accepted();
+        t.s.retarget_time = crate::host::tests::scripted(&[872, 999]);
+        let mut queue = t.s.retarget_time.queue();
+        queue.push(WinitEvent::Redraw);
+        t.s.handle_pointer_motion((610., 120.).into(), 871);
+        t.s.sync_pointer_focus();
+        drop(queue);
+        assert_eq!(t.s.retarget_time.millis(), 999);
+        t.sync();
+        assert_eq!(t.b.events.drag_motion_times, [871, 872]);
+        assert!(t.b.events.pointer_events.is_empty());
+        assert_eq!(t.b.events.drag_events, ["enter"]);
+        t.release();
+        assert_eq!(t.b.events.drag_events, ["enter", "drop", "leave"]);
     }
 
     #[test]
