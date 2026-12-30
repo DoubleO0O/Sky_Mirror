@@ -634,17 +634,13 @@ fn check_menu_and_root(
             ..
         },
         Frame,
-        rest @ ..,
     ] = &closed[..]
     else {
-        panic!("未从菜单回到根窗口")
+        panic!("收起菜单应只从菜单切回根窗口一次 {closed:?}")
     };
     assert_eq!(from, &surface);
     assert_eq!(to, &first.0);
     assert_eq!((*surface_x, *surface_y), (104., 124.));
-    if !rest.is_empty() {
-        assert_motion(rest, 0, (104., 124.));
-    }
     shell.destroy();
     surface.destroy();
     assert!(collect(a, d, s, "销毁菜单表面").is_empty());

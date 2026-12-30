@@ -1050,6 +1050,13 @@ impl NestedCompositor {
 
     /// 客户端可直接销毁角色或断连，不能只依赖按钮释放才能恢复父窗口。
     pub(super) fn cleanup_popups(&mut self) {
+        if self.cleanup_popup_state() {
+            self.sync_pointer_focus();
+        }
+    }
+
+    /// 清理弹窗并同步键焦。返回本次是否结束了菜单抓取，指焦由调用方统一重判。
+    fn cleanup_popup_state(&mut self) -> bool {
         self.popups.manager.cleanup();
         if let Some(ActivePopup {
             owner: id, grab, ..
@@ -1064,8 +1071,9 @@ impl NestedCompositor {
             if done {
                 self.finish_popup_grab();
                 self.sync_keyboard_focus();
-                self.sync_pointer_focus();
-            } else if self
+                return true;
+            }
+            if self
                 .seat
                 .get_keyboard()
                 .is_some_and(|k| k.current_focus() != target)
@@ -1073,10 +1081,12 @@ impl NestedCompositor {
                 self.sync_keyboard_focus();
             }
         }
+        false
     }
 
     pub(super) fn popup_changed(&mut self) {
-        self.cleanup_popups();
+        // 无抓弹窗消失也会改变命中。与菜单收尾共用这一次同步。
+        self.cleanup_popup_state();
         self.sync_pointer_focus();
         self.needs_redraw = true;
     }
