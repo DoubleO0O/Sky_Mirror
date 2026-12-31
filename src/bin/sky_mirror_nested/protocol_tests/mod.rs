@@ -73,6 +73,8 @@ struct ClientEvents {
     last_configure: Option<u32>,
     // 首配测试分别确认客户端实收、ACK 和挂图，其他用例沿用即时 ACK。
     manual_ack: bool,
+    // 模式请求回归另核原始状态数组，避免只检查 Activated 漏掉伪造的窗口模式。
+    mode_states: Option<Vec<u8>>,
     frame_done: Vec<u32>,
     barrier: u32,
 }
@@ -239,6 +241,9 @@ impl Dispatch<xdg_toplevel::XdgToplevel, ()> for ClientEvents {
                         (width, height),
                         state.activated,
                     ));
+                }
+                if let Some(raw) = &mut state.mode_states {
+                    *raw = states;
                 }
             }
             _ => {}

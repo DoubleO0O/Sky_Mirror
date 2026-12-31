@@ -2713,7 +2713,15 @@ mod linux_nested {
             configure_toplevel_request(self, surface, false);
         }
 
+        fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+            configure_toplevel_request(self, surface, false);
+        }
+
         fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
+            configure_toplevel_request(self, surface, false);
+        }
+
+        fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
             configure_toplevel_request(self, surface, false);
         }
 
