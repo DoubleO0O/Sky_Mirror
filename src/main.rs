@@ -12,8 +12,31 @@ mod smithay_backend;
 
 use core::event_loop::EventLoop;
 
-/// 创建 compositor 全局状态并进入主事件循环。
+// 只有无参调用能进入原型的启动、会话读取和模拟循环。
 fn main() {
+    use std::io::Write;
+
+    const USAGE: &str = "用法: sky_mirror [--help | -h]";
+    let mut args = std::env::args_os().skip(1);
+    // 即使输出管道已关闭，也按参数返回，不启动模拟器。
+    let error = match (args.next(), args.next()) {
+        (None, None) => return run_prototype(),
+        (Some(flag), None) if flag == "--help" || flag == "-h" => {
+            let _ = writeln!(
+                std::io::stdout(),
+                "{USAGE}\n无参数运行日志原型，模拟输入和绘制，不启动独立会话。"
+            );
+            return;
+        }
+        (Some(flag), None) if flag == "--session" => "sky_mirror 日志原型不支持独立会话。",
+        _ => USAGE,
+    };
+    let _ = writeln!(std::io::stderr(), "{error}");
+    std::process::exit(1);
+}
+
+/// 创建 compositor 全局状态并进入主事件循环。
+fn run_prototype() {
     // 提前输出启动日志，便于区分初始化阶段与后续事件循环日志。
     println!("[Sky Mirror] Starting...");
 
