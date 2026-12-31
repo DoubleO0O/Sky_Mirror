@@ -2,6 +2,8 @@ mod content_tests;
 mod initial_configure;
 mod menu_continue;
 mod menu_press;
+#[cfg(target_os = "linux")]
+mod offscreen;
 mod pointer_time;
 mod selection_disconnect;
 use super::*;
@@ -75,6 +77,9 @@ struct ClientEvents {
     manual_ack: bool,
     // 模式请求回归另核原始状态数组，避免只检查 Activated 漏掉伪造的窗口模式。
     mode_states: Option<Vec<u8>>,
+    // 仅离屏实绘记录真实对象，不改变原帧夹具的计数和屏障语义。
+    #[cfg(target_os = "linux")]
+    offscreen: Option<Box<offscreen::Trace>>,
     frame_done: Vec<u32>,
     barrier: u32,
 }
