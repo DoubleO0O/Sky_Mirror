@@ -60,6 +60,21 @@ pub(super) enum Runtime {
 }
 
 impl Runtime {
+    /// 独立会话只接受调用者自己的真实目录，不探测上游显示或选择临时根。
+    #[cfg(test)]
+    pub(super) fn for_session(raw: Option<std::ffi::OsString>, uid: u32) -> SocketResult<Self> {
+        use std::os::unix::fs::MetadataExt;
+        if uid == 0 {
+            return Err("独立会话不能以 root 运行".into());
+        }
+        let path = PathBuf::from(raw.ok_or("独立会话需要 XDG_RUNTIME_DIR")?);
+        let meta = runtime_metadata(&path, uid)?;
+        if meta.uid() != uid || meta.mode() & 0o7777 != 0o700 {
+            return Err("独立会话运行目录必须属于当前用户且权限为 0700".into());
+        }
+        Ok(Self::Provided(path, meta))
+    }
+
     pub(super) fn from_env() -> SocketResult<Self> {
         use std::os::unix::fs::MetadataExt;
         let Some(raw) = std::env::var_os("XDG_RUNTIME_DIR") else {
