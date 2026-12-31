@@ -236,3 +236,121 @@ fn refused_role_cannot_bypass_admission_with_mode_requests() {
     assert_eq!(c.events.configures, 0);
     assert!(c.events.sizes.is_empty());
 }
+
+// 两种取消请求分别经真实协议派发。若沿用空默认处理，首配后的独立请求收不到配置对。
+#[test]
+fn unset_maximized_replies_across_initial_commit_and_remap() {
+    check_unset(xdg_toplevel::XdgToplevel::unset_maximized);
+}
+
+#[test]
+fn unset_fullscreen_replies_across_initial_commit_and_remap() {
+    check_unset(xdg_toplevel::XdgToplevel::unset_fullscreen);
+}
+
+fn check_unset(unset: fn(&xdg_toplevel::XdgToplevel)) {
+    fn serials(w: &ManagedWindow) -> (Vec<Serial>, Option<Serial>, Option<Serial>) {
+        with_states(w.toplevel.wl_surface(), |states| {
+            let role = states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()
+                .unwrap()
+                .lock()
+                .unwrap();
+            (
+                role.pending_configures().iter().map(|p| p.serial).collect(),
+                role.configure_serial,
+                role.current_serial,
+            )
+        })
+    }
+
+    let (mut d, mut s) = server();
+    alt(&mut s, XKB_KEY_G);
+    let mut c = TestClient::connect(&mut d, &mut s);
+    c.events.manual_ack = true;
+    c.events.blur_trace = Some(Vec::new());
+    c.events.mode_states = Some(Vec::new());
+    let (root, shell, top) = role(&c);
+    unset(&top);
+    assert!(c.sync_frames(&mut d, &mut s).is_empty());
+    let id = s.core.compositor.focus.window.unwrap();
+    waiting(&c, &s.windows[&id]);
+
+    let quiet = |c: &mut TestClient, d: &mut _, s: &mut NestedCompositor| {
+        assert!(c.sync_frames(d, s).is_empty());
+        assert!(c.events.blur_trace.as_ref().unwrap().is_empty());
+        assert!(serials(&s.windows[&id]).0.is_empty());
+    };
+    let mut seen = HashSet::new();
+    let mut reply = |c: &mut TestClient, d: &mut _, s: &mut NestedCompositor, phase: &str| {
+        assert!(c.sync_frames(d, s).is_empty());
+        let (pending, _, current) = serials(&s.windows[&id]);
+        let events = std::mem::take(c.events.blur_trace.as_mut().unwrap());
+        let [Top(t, (384, 284), true), Configure(x, n)] = events.as_slice() else {
+            panic!("{phase} 缺少唯一普通态配置对或顺序错误: {events:?}, pending={pending:?}");
+        };
+        assert_eq!((t, x), (&top, &shell));
+        assert_eq!(
+            std::mem::take(c.events.mode_states.as_mut().unwrap()),
+            (xdg_toplevel::State::Activated as u32).to_ne_bytes()
+        );
+        assert!(seen.insert(*n), "{phase} 重用序号 {n}");
+        let serial = Serial::from(*n);
+        assert_eq!(pending, [serial]);
+        shell.ack_configure(*n);
+        quiet(c, d, s);
+        // ACK 清理待确认项，只有后续根提交才采纳该配置。
+        assert_eq!(serials(&s.windows[&id]), (vec![], Some(serial), current));
+        serial
+    };
+
+    root.commit();
+    reply(&mut c, &mut d, &mut s, "首空交");
+    unset(&top);
+    let first = reply(&mut c, &mut d, &mut s, "首配未挂图");
+    assert!(s.windows[&id].pending_buffer.is_none());
+    let map = |c: &mut TestClient, d: &mut _, s: &mut NestedCompositor, serial| {
+        let pixel = c.shm_buffer(384, 284);
+        root.attach(Some(&pixel), 0, 0);
+        root.commit();
+        quiet(c, d, s);
+        let w = &s.windows[&id];
+        assert_eq!(serials(w).2, Some(serial));
+        assert_eq!(
+            w.pending_buffer.as_ref().unwrap().id().protocol_id(),
+            pixel.id().protocol_id()
+        );
+        assert!(s.pointer_window(id).is_some());
+    };
+    map(&mut c, &mut d, &mut s, first);
+
+    // ACK 和静默屏障隔开两次同值请求，不能按配置内容去重。
+    for phase in ["已挂图", "已挂图重复"] {
+        unset(&top);
+        reply(&mut c, &mut d, &mut s, phase);
+    }
+
+    root.attach(None, 0, 0);
+    root.commit();
+    quiet(&mut c, &mut d, &mut s);
+    assert!(s.windows[&id].explicitly_unmapped && s.windows[&id].remap_armed);
+    unset(&top);
+    let ordinary = reply(&mut c, &mut d, &mut s, "解映间隙");
+    assert!(s.windows[&id].remap_armed && s.pointer_window(id).is_none());
+
+    // 普通回复 S 不替代空交后的 R，也不能在实际挂图之前恢复输入资格。
+    root.commit();
+    let remap = reply(&mut c, &mut d, &mut s, "重挂空交");
+    assert_ne!(remap, ordinary);
+    assert!(!s.windows[&id].remap_armed && s.pointer_window(id).is_none());
+    root.commit();
+    quiet(&mut c, &mut d, &mut s);
+    assert_eq!(serials(&s.windows[&id]).2, Some(remap));
+    unset(&top);
+    let latest = reply(&mut c, &mut d, &mut s, "重挂待图");
+    assert!(s.pointer_window(id).is_none());
+    map(&mut c, &mut d, &mut s, latest);
+    unset(&top);
+    reply(&mut c, &mut d, &mut s, "重挂后");
+}
