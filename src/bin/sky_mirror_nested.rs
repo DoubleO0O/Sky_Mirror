@@ -51,6 +51,8 @@ mod linux_nested {
     #[cfg(test)]
     mod session;
     mod session_lifecycle;
+    mod shutdown;
+    use shutdown::{Sources, finish_nested};
     mod terminal_spawn;
     #[cfg(test)]
     use pointer_routing::{divider_press_allowed, divider_release_owned, pointer_point_in_rect};
@@ -381,14 +383,17 @@ mod linux_nested {
     }
 
     /// 每个 Wayland 客户端的私有数据，持有 Smithay compositor 所需状态。
-    #[derive(Default)]
+    #[cfg_attr(test, derive(Default))]
     struct NestedClientData {
         compositor_state: CompositorClientState,
+        departures: shutdown::Departures,
     }
 
     impl ClientData for NestedClientData {
         fn initialized(&self, _client_id: WlClientId) {}
-        fn disconnected(&self, _client_id: WlClientId, _reason: DisconnectReason) {}
+        fn disconnected(&self, client_id: WlClientId, _reason: DisconnectReason) {
+            self.departures.record(client_id);
+        }
     }
 
     // 四槽各两层可内联保存；更多接收者仍可扩容，不截断过渡。
@@ -539,6 +544,9 @@ mod linux_nested {
         seat: Seat<Self>,
         output: Output,
         display_handle: DisplayHandle,
+        departures: shutdown::Departures,
+        #[cfg(test)]
+        exit_trace: shutdown::Trace,
 
         core: State,
         config: SkyMirrorConfig,
@@ -656,6 +664,9 @@ mod linux_nested {
                 seat,
                 output,
                 display_handle,
+                departures: shutdown::Departures::default(),
+                #[cfg(test)]
+                exit_trace: shutdown::Trace::default(),
                 core,
                 flip_style: config.animation.flip_style,
                 theme_preset: preset_for_theme(config.theme.clone()),
@@ -1266,6 +1277,10 @@ mod linux_nested {
 
         /// 将当前纯数据工作区、布局与焦点状态保存到会话文件。
         fn save_session_to_path(&mut self, path: &Path) -> std::io::Result<()> {
+            #[cfg(test)]
+            {
+                self.exit_trace.saves += 1;
+            }
             if let Some(blocked) = self.cut_gate.as_ref() {
                 return Err(std::io::Error::other(format!(
                     "unsaved removal: {blocked:?}"
@@ -3273,7 +3288,9 @@ mod linux_nested {
             return Err(std::io::Error::other("unresolved peer removal"));
         }
         // SAFETY: 仅分发协议请求，不移动、替换或释放已向 calloop 注册的 Display。
-        unsafe { display.get_mut() }.dispatch_clients(state)?;
+        let result = unsafe { display.get_mut() }.dispatch_clients(state);
+        state.departures.after_dispatch(&state.display_handle);
+        result?;
         state.finish_removals()?;
         state.flush_content_pointer();
         Ok(PostAction::Continue)
@@ -3283,7 +3300,7 @@ mod linux_nested {
     /// 监听器本身失效时返回错误，防止循环空转却不再接受客户端。
     fn accept_clients(
         listener: &ListeningSocket,
-        mut display: DisplayHandle,
+        state: &mut NestedCompositor,
     ) -> std::io::Result<()> {
         loop {
             let stream = match listener.accept() {
@@ -3292,7 +3309,11 @@ mod linux_nested {
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             };
-            match display.insert_client(stream, Arc::new(NestedClientData::default())) {
+            let data = NestedClientData {
+                compositor_state: CompositorClientState::default(),
+                departures: state.departures.clone(),
+            };
+            match state.display_handle.insert_client(stream, Arc::new(data)) {
                 Ok(_) if smoke_evidence_enabled() => println!("SKY_MIRROR_SMOKE_CLIENT_ACCEPTED"),
                 Ok(_) => {}
                 Err(error) => eprintln!("[Sky Mirror] 接入新客户端失败: {error}"),
@@ -3440,29 +3461,22 @@ mod linux_nested {
         let restored = state.load_session_from_path(&session_path);
 
         // 把 Winit 和客户端的可读事件交给同一个 poll，不再让新输入等下一次固定休眠。
-        let mut events = EventLoop::<NestedCompositor>::try_new()?;
-        let handle = events.handle();
-        handle
+        let events = EventLoop::<NestedCompositor>::try_new()?;
+        events
+            .handle()
             .insert_source(
                 crate::host::HostEvents::new(winit_loop, &state.retarget_time),
                 |event, _, state| state.handle_host_event(event),
             )
             .map_err(|error| error.error)?;
-        handle
-            .insert_source(
-                Generic::new(bound.listener, Interest::READ, PollMode::Level),
-                |_, socket, state| {
-                    accept_clients(socket, state.display_handle.clone())?;
-                    Ok(PostAction::Continue)
-                },
-            )
-            .map_err(|error| error.error)?;
-        handle
-            .insert_source(
-                Generic::new(display, Interest::READ, PollMode::Level),
-                |_, display, state| dispatch_wayland(display, state),
-            )
-            .map_err(|error| error.error)?;
+        let (mut events, sources) = Sources::register(
+            events,
+            bound.listener,
+            display,
+            |state| state,
+            dispatch_wayland,
+        )?;
+        let handle = events.handle();
 
         println!("============================================================");
         println!("  Sky Mirror (Nested) 已启动！");
@@ -3536,10 +3550,15 @@ mod linux_nested {
             }
         };
 
-        // 先解除 poll 注册并停止接受连接，再清理子进程并按结果决定是否保存。
-        drop(handle);
-        drop(events);
-        state.finish_session(&session_path, outcome.and(restored))?;
+        finish_nested(
+            handle,
+            events,
+            sources,
+            &mut state,
+            &session_path,
+            outcome,
+            restored,
+        )?;
         println!("[Sky Mirror] 已优雅退出。");
         Ok(())
     }

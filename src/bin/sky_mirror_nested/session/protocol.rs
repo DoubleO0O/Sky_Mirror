@@ -1,4 +1,4 @@
-//! 使用真实私有监听和原 Display 的受控协议测试，不读取或恢复会话。
+//! 使用真实私有监听和原 Display 的受控协议测试。仅退出场使用本例私有的会话路径。
 
 use super::{
     run_session,
@@ -81,8 +81,8 @@ mod windows;
 
 use super::{BoundSocket, Display, NestedCompositor, StartResult};
 use crate::linux_nested::{
-    EventLoop, Generic, Interest, OutputSize, PollMode, PostAction, SkyMirrorConfig, WlClientId,
-    accept_clients, dispatch_wayland,
+    EventLoop, Generic, Interest, OutputSize, PollMode, PostAction, SkyMirrorConfig, Sources,
+    WlClientId, dispatch_wayland,
 };
 use peer::Peer;
 use smithay::reexports::{calloop, rustix, wayland_server::backend::WeakHandle};
@@ -120,31 +120,6 @@ impl AsFd for Unpollable {
     }
 }
 
-// 两种第二源共用同一注册与失败路径。先退循环和已注册监听，再退未接入的源，
-// 只把原错误传回调用者，不能让 InsertError 带着 Display 离开作用域。
-fn register_second<S: AsFd + 'static>(
-    events: EventLoop<'static, LoopData>,
-    source: S,
-    mut dispatch: impl FnMut(
-        &mut calloop::generic::NoIoDrop<S>,
-        &mut LoopData,
-    ) -> io::Result<PostAction>
-    + 'static,
-) -> calloop::Result<EventLoop<'static, LoopData>> {
-    let handle = events.handle();
-    let registration = handle.insert_source(
-        Generic::new(source, Interest::READ, PollMode::Level),
-        move |_, source, data| dispatch(source, data),
-    );
-    drop(handle);
-    if let Err(failure) = registration {
-        drop(events);
-        drop(failure.inserted);
-        return Err(failure.error);
-    }
-    Ok(events)
-}
-
 // 以取权时取得的后端弱引用查表，既能识别错用另一 Display，也不延长连接寿命。
 struct Grant<'a> {
     backend: WeakHandle,
@@ -163,6 +138,7 @@ impl Drop for Grant<'_> {
 struct SessionLoop {
     original: WeakHandle,
     events: EventLoop<'static, LoopData>,
+    sources: Sources<LoopData>,
     data: LoopData,
     limit: Instant,
     // 只保留测试图池的值身份，随 serve 返回，不延长服务端资源寿命。
@@ -250,6 +226,20 @@ impl SessionLoop {
         (peer, id)
     }
 
+    fn fail_dispatch(&mut self) -> StartResult {
+        // 额外可读源在同一个循环中返回可识别的派发错误。
+        let (reader, writer) = rustix::pipe::pipe()?;
+        self.events
+            .handle()
+            .insert_source(
+                Generic::new(reader, Interest::READ, PollMode::Level),
+                |_, _, _| Err(io::Error::other("session dispatch sentinel")),
+            )
+            .map_err(|err| err.error)?;
+        rustix::io::write(&writer, b"x")?;
+        self.turn(self.deadline(), None)
+    }
+
     fn exercise(&mut self, case: Case, socket: &Path, alive: &mut Vec<Peer>) -> StartResult {
         let (mut a, ia) = self.connect(socket, "A1");
         let (mut b, ib) = self.connect(socket, "B1");
@@ -286,17 +276,7 @@ impl SessionLoop {
             }
             Case::DispatchError => {
                 alive.extend([a, b]);
-                // 两端均已完成绑定，额外可读源在同一个循环中返回可识别的派发错误。
-                let (reader, writer) = rustix::pipe::pipe()?;
-                self.events
-                    .handle()
-                    .insert_source(
-                        Generic::new(reader, Interest::READ, PollMode::Level),
-                        |_, _, _| Err(io::Error::other("session dispatch sentinel")),
-                    )
-                    .map_err(|err| err.error)?;
-                rustix::io::write(&writer, b"x")?;
-                self.turn(self.deadline(), None)?;
+                self.fail_dispatch()?;
                 panic!("派发错误未传播");
             }
             Case::RegisterError => unreachable!(),
@@ -325,35 +305,57 @@ fn serve(
             height: 600,
         },
     )?;
+    let mut session = register_loop(
+        original,
+        display,
+        bound.listener,
+        state,
+        case == Case::RegisterError,
+    )?;
+    let result = session.exercise(case, &socket, alive);
+    *pools = session.pools;
+    result
+}
+
+// 两个夹具都把原监听器和原 Display 移入事件源，外层继续持有目录守卫。
+fn register_loop(
+    original: WeakHandle,
+    display: Display<NestedCompositor>,
+    listener: crate::linux_nested::ListeningSocket,
+    state: NestedCompositor,
+    unpollable: bool,
+) -> Result<SessionLoop, Box<dyn std::error::Error>> {
     let events = EventLoop::<LoopData>::try_new()?;
-    let handle = events.handle();
-    handle
-        .insert_source(
-            Generic::new(bound.listener, Interest::READ, PollMode::Level),
-            |_, listener, data| {
-                accept_clients(listener, data.state.display_handle.clone())?;
-                Ok(PostAction::Continue)
-            },
-        )
-        .map_err(|err| err.error)?;
-    drop(handle);
-    let events = if case == Case::RegisterError {
+    if unpollable {
         let second = Unpollable {
             _display: display,
             file: fs::File::open(env::current_exe()?)?,
         };
-        register_second(events, second, |_, _| unreachable!())?
-    } else {
-        register_second(events, display, |display, data| {
+        Sources::register(
+            events,
+            listener,
+            second,
+            |data| &mut data.state,
+            |_, _| unreachable!(),
+        )?;
+        panic!("普通文件意外注册成功");
+    }
+    let (events, sources) = Sources::register(
+        events,
+        listener,
+        display,
+        |data| &mut data.state,
+        |display, data| {
             data.display_calls += 1;
             let action = dispatch_wayland(display, &mut data.state)?;
             data.dispatched = true;
             Ok(action)
-        })?
-    };
-    let mut session = SessionLoop {
+        },
+    )?;
+    Ok(SessionLoop {
         original,
         events,
+        sources,
         data: LoopData {
             state,
             dispatched: false,
@@ -361,10 +363,7 @@ fn serve(
         },
         limit: Instant::now() + Duration::from_secs(20),
         pools: Vec::new(),
-    };
-    let result = session.exercise(case, &socket, alive);
-    *pools = session.pools;
-    result
+    })
 }
 
 fn check(case: Case, name: &str) {
