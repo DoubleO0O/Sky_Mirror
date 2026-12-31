@@ -11,8 +11,25 @@ mod core;
 #[allow(dead_code)]
 mod smithay_backend;
 
-#[cfg(not(feature = "smithay-linux"))]
+// 在读取配置或连接宿主前区分启动方式。只有无参调用能进入原有的 Nested 路径。
 fn main() {
+    const USAGE: &str = "用法: sky_mirror_nested [--help | -h]";
+    let mut args = std::env::args_os().skip(1);
+    let error = match (args.next(), args.next()) {
+        (None, None) => return run_nested(),
+        (Some(flag), None) if flag == "--help" || flag == "-h" => {
+            println!("{USAGE}\n无参数启动 Nested 宿主窗口，需要 Linux 和 smithay-linux 功能。");
+            return;
+        }
+        (Some(flag), None) if flag == "--session" => "sky_mirror_nested 当前不支持独立会话。",
+        _ => USAGE,
+    };
+    eprintln!("{error}");
+    std::process::exit(1);
+}
+
+#[cfg(not(feature = "smithay-linux"))]
+fn run_nested() {
     eprintln!(
         "sky_mirror_nested 需要 Linux 与 `smithay-linux` feature：\n\
          cargo run --features smithay-linux --bin sky_mirror_nested"
@@ -3840,7 +3857,7 @@ mod linux_nested {
 }
 
 #[cfg(feature = "smithay-linux")]
-fn main() {
+fn run_nested() {
     if let Err(err) = linux_nested::run() {
         eprintln!("[Sky Mirror] 运行失败: {err}");
         std::process::exit(1);
