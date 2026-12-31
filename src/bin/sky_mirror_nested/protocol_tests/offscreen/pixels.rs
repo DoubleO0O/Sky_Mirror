@@ -27,7 +27,11 @@ fn independent_rows_and_channels_accept_padding_and_reject_corruption() {
             for i in 0..samples.len() {
                 bytes[offset(i)..offset(i) + 3].copy_from_slice(&raw(i));
             }
-            let read = |data: &[u8], scene| decode(data, stride, format, flip, scene);
+            let read = |data: &[u8], scene| -> Result<_, Fault> {
+                let image = unpack(data, stride, format, flip)?;
+                check(&image, scene)?;
+                Ok(image)
+            };
             let actual = read(&bytes, Pair).unwrap();
             assert_eq!(actual.len(), 800 * 600);
             assert_eq!(actual[56 * 800 + 464], [26, 189, 74]);
@@ -110,11 +114,11 @@ fn independent_rows_and_channels_accept_padding_and_reject_corruption() {
             assert_eq!(read(&bytes[..bytes.len() - 1], Pair).unwrap_err(), Length);
         }
         for (stride, fault) in [(3199, Stride), (usize::MAX, Overflow)] {
-            assert_eq!(decode(&[], stride, format, false, Pair).unwrap_err(), fault);
+            assert_eq!(unpack(&[], stride, format, false).unwrap_err(), fault);
         }
     }
     assert_eq!(
-        decode(&[], 3200, Fourcc::Rgb565, false, Pair).unwrap_err(),
+        unpack(&[], 3200, Fourcc::Rgb565, false).unwrap_err(),
         Format
     );
 }
@@ -135,6 +139,7 @@ pub(super) enum Fault {
     Stride,
     Overflow,
     Length,
+    MissedDraw(Rgb),
     Pixel {
         x: usize,
         y: usize,
@@ -146,12 +151,11 @@ pub(super) enum Fault {
 pub(super) const STRIDE: usize = 800 * 4;
 
 /// 按实际读回格式还原逻辑行序。只比较有效 RGB，忽略 alpha 和行尾填充。
-pub(super) fn decode(
+pub(super) fn unpack(
     bytes: &[u8],
     stride: usize,
     format: Fourcc,
     flipped: bool,
-    scene: Scene,
 ) -> Result<Vec<Rgb>, Fault> {
     let (red, blue) = match format {
         Fourcc::Abgr8888 => (0, 2),
@@ -170,6 +174,14 @@ pub(super) fn decode(
         &bytes[start..start + STRIDE]
     };
     let rgb = |p: &[u8]| [p[red], p[1], p[blue]];
+    let mut image = Vec::with_capacity(800 * 600);
+    for y in 0..600 {
+        image.extend(row(y).chunks_exact(4).map(rgb));
+    }
+    Ok(image)
+}
+
+pub(super) fn check(image: &[Rgb], scene: Scene) -> Result<(), Fault> {
     let probes: &[(usize, usize, Rgb)] = match scene {
         Scene::Empty => &[
             (199, 475, [15, 17, 23]),
@@ -188,14 +200,10 @@ pub(super) fn decode(
         ],
     };
     for &(x, y, want) in probes {
-        let got = rgb(&row(y)[x * 4..]);
+        let got = image[800 * y + x];
         if got != want {
             return Err(Fault::Pixel { x, y, want, got });
         }
     }
-    let mut image = Vec::with_capacity(800 * 600);
-    for y in 0..600 {
-        image.extend(row(y).chunks_exact(4).map(rgb));
-    }
-    Ok(image)
+    Ok(())
 }
