@@ -173,15 +173,21 @@ impl Peer {
         }
     }
 
-    pub(super) fn before_exit_flush(&mut self) {
+    // 两场有窗退出都须实证尾回复尚未到达，只有已提交 B2 的场景才应见 B1.release。
+    pub(super) fn check_window_tail(&mut self, replaced: bool) {
         self.queue.dispatch_pending(&mut self.replies).unwrap();
+        assert!(self.window.is_some());
+        assert_eq!(self.sent.last().unwrap().0, "B-tail");
+        assert_eq!(self.replies.done, self.sent[..self.sent.len() - 1]);
+        self.check_releases(replaced);
+        assert!(!self.readable(Duration::ZERO), "B-tail 在退出刷写前已到达");
+    }
+
+    pub(super) fn before_exit_flush(&mut self) {
         if self.window.is_some() {
-            assert_eq!(self.sent.last().unwrap().0, "B-tail");
-            assert_eq!(self.replies.done, self.sent[..self.sent.len() - 1]);
-            self.check_releases(true);
-            assert!(!self.readable(Duration::ZERO), "B-tail 在退出刷写前已到达");
-            return;
+            return self.check_window_tail(true);
         }
+        self.queue.dispatch_pending(&mut self.replies).unwrap();
         assert_eq!(self.sent.last().unwrap().0, "B3");
         assert_eq!(self.replies.done, self.sent[..2]);
         assert!(!self.readable(Duration::ZERO), "B3 在退出刷写前已到达");

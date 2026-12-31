@@ -11,6 +11,8 @@ use smithay::{
 };
 use wayland_client::Proxy;
 
+mod exit;
+
 // 客户端低号刻意重叠。只留服务端身份值，不能在断连时持有客户 fd 或缓冲 Lease。
 struct Identity {
     owner: WlClientId,
@@ -205,6 +207,53 @@ impl Identity {
     }
 }
 
+// 仅保留完整身份、配置序号和分配进度；两个测试共用至 B2 挂起的全部协议断言。
+struct Pair {
+    first: Identity,
+    second: Identity,
+    serial: u32,
+    next: WindowId,
+}
+
+impl Pair {
+    fn survivor(&self, session: &SessionLoop, b: &Peer, count: usize) {
+        self.first.gone(session);
+        let s = &session.data.state;
+        assert_eq!(session.clients(), [self.second.owner.clone()]);
+        assert_eq!(
+            (
+                s.windows.len(),
+                s.surface_to_window.len(),
+                s.toplevel_to_window.len()
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(s.core.registry.next_id(), self.next);
+        assert_eq!(s.core.compositor.focus.window, Some(self.second.id));
+        self.second.content(s, b, self.serial, count);
+    }
+
+    fn stage_second(&mut self, session: &mut SessionLoop, a: Peer, b: &mut Peer) -> StartResult {
+        // 不预排 B 请求。释放整个 A（含 observer），只有一次真实 Display 回调可完成清退。
+        drop(a);
+        session.turn_checked(session.deadline(), None, |session| {
+            assert_eq!(session.data.display_calls, 1);
+            self.survivor(session, b, 1);
+        })?;
+        b.quiet();
+        self.survivor(session, b, 1);
+        session.sync(b, "B-live")?;
+        self.survivor(session, b, 1);
+
+        let image = b.attach_image(0xc3);
+        session.sync(b, "B-attach")?;
+        self.second.staged(&session.data.state, b);
+        session.pools.push(Pool::bind("B2", image));
+        self.survivor(session, b, 1);
+        Ok(())
+    }
+}
+
 impl SessionLoop {
     fn first_image(
         &mut self,
@@ -234,13 +283,13 @@ impl SessionLoop {
         Ok(serial)
     }
 
-    pub(super) fn windows(
+    fn open_pair(
         &mut self,
-        mut a: Peer,
+        a: &mut Peer,
         ia: WlClientId,
         b: &mut Peer,
         ib: WlClientId,
-    ) -> StartResult {
+    ) -> Result<Pair, Box<dyn std::error::Error>> {
         self.data.state.request_action(Action::SetLayoutGrid);
         self.data.state.sync_layout_and_configure();
         assert_eq!(
@@ -254,8 +303,8 @@ impl SessionLoop {
             LayoutMode::Grid
         );
         a.open_window();
-        self.sync(&mut a, "A-role")?;
-        let mut first = Identity::capture(&self.data.state, &a, ia, 0);
+        self.sync(a, "A-role")?;
+        let mut first = Identity::capture(&self.data.state, a, ia, 0);
         b.open_window();
         self.sync(b, "B-role")?;
         let mut second = Identity::capture(&self.data.state, b, ib, 1);
@@ -268,64 +317,48 @@ impl SessionLoop {
             self.data.state.core.compositor.focus.window,
             Some(second.id)
         );
-        let sa = self.first_image(&mut a, &mut first, 0x21)?;
+        let sa = self.first_image(a, &mut first, 0x21)?;
         second.waiting(&self.data.state, b);
         let sb = self.first_image(b, &mut second, 0x72)?;
         a.quiet();
         b.quiet();
-        first.content(&self.data.state, &a, sa, 1);
+        first.content(&self.data.state, a, sa, 1);
         second.content(&self.data.state, b, sb, 1);
         assert!(self.active(&first.owner) && self.active(&second.owner));
         assert_eq!(self.clients().len(), 2);
         let next = self.data.state.core.registry.next_id();
+        Ok(Pair {
+            first,
+            second,
+            serial: sb,
+            next,
+        })
+    }
 
-        // 不预排 B 请求。释放整个 A（含 observer），只有一次真实 Display 回调可完成清退。
-        let survivor = |session: &SessionLoop, b: &Peer, second: &Identity, count| {
-            first.gone(session);
-            let s = &session.data.state;
-            assert_eq!(session.clients(), [second.owner.clone()]);
-            assert_eq!(
-                (
-                    s.windows.len(),
-                    s.surface_to_window.len(),
-                    s.toplevel_to_window.len()
-                ),
-                (1, 1, 1)
-            );
-            assert_eq!(s.core.registry.next_id(), next);
-            assert_eq!(s.core.compositor.focus.window, Some(second.id));
-            second.content(s, b, sb, count);
-        };
-        drop(a);
-        self.turn_checked(self.deadline(), None, |session| {
-            assert_eq!(session.data.display_calls, 1);
-            survivor(session, b, &second, 1);
-        })?;
-        b.quiet();
-        survivor(self, b, &second, 1);
-        self.sync(b, "B-live")?;
-        survivor(self, b, &second, 1);
-
-        // 从同一根另建独立池。缺最后一次 commit 时必须在本轮因收不到 B1.release 失败。
-        let image = b.attach_image(0xc3);
-        self.sync(b, "B-attach")?;
-        second.staged(&self.data.state, b);
-        self.pools.push(Pool::bind("B2", image));
-        survivor(self, b, &second, 1);
+    pub(super) fn windows(
+        &mut self,
+        mut a: Peer,
+        ia: WlClientId,
+        b: &mut Peer,
+        ib: WlClientId,
+    ) -> StartResult {
+        let mut pair = self.open_pair(&mut a, ia, b, ib)?;
+        pair.stage_second(self, a, b)?;
+        // 缺最后一次 commit 时必须在本轮因收不到 B1.release 失败。
         let deadline = self.deadline();
         b.role().root.commit();
         b.send("B-commit");
         self.turn(deadline, None)?;
         assert_eq!(self.data.display_calls, 1);
         b.receive_replacement(deadline);
-        survivor(self, b, &second, 2);
+        pair.survivor(self, b, 2);
 
         // 末轮纯 sync 只走原退出刷写，不派发下一轮。原 check 负责 EOF 与资源复核。
         let deadline = self.deadline();
         b.send("B-tail");
         self.turn(deadline, Some(b))?;
         assert_eq!(self.data.display_calls, 1);
-        survivor(self, b, &second, 2);
+        pair.survivor(self, b, 2);
         Ok(())
     }
 }
