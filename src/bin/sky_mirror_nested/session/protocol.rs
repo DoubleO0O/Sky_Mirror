@@ -76,6 +76,7 @@ fn only_success_transfers_the_original_resources() {
 }
 
 mod peer;
+mod pool_fd;
 mod windows;
 
 use super::{BoundSocket, Display, NestedCompositor, StartResult};
@@ -164,6 +165,8 @@ struct SessionLoop {
     events: EventLoop<'static, LoopData>,
     data: LoopData,
     limit: Instant,
+    // 只保留测试图池的值身份，随 serve 返回，不延长服务端资源寿命。
+    pools: Vec<pool_fd::Pool>,
 }
 
 impl SessionLoop {
@@ -310,6 +313,7 @@ fn serve(
     display: Display<NestedCompositor>,
     bound: BoundSocket,
     alive: &mut Vec<Peer>,
+    pools: &mut Vec<pool_fd::Pool>,
 ) -> StartResult {
     let socket = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").unwrap()).join(&bound.name);
     let state = NestedCompositor::new(
@@ -356,8 +360,11 @@ fn serve(
             display_calls: 0,
         },
         limit: Instant::now() + Duration::from_secs(20),
+        pools: Vec::new(),
     };
-    session.exercise(case, &socket, alive)
+    let result = session.exercise(case, &socket, alive);
+    *pools = session.pools;
+    result
 }
 
 fn check(case: Case, name: &str) {
@@ -366,6 +373,8 @@ fn check(case: Case, name: &str) {
     }
     let dir = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").unwrap());
     let before = descriptors();
+    let window_base = (case == Case::Windows).then(|| pool_fd::baseline(&before));
+    let mut pools = Vec::new();
     let mut alive = Vec::new();
     let mut acquired = 0;
     let mut served = 0;
@@ -385,7 +394,14 @@ fn check(case: Case, name: &str) {
             served += 1;
             assert_eq!(ticket.display, display.as_fd().as_raw_fd());
             assert_eq!(ticket.listener, bound.listener.as_fd().as_raw_fd());
-            let result = serve(case, ticket.backend.clone(), display, bound, &mut alive);
+            let result = serve(
+                case,
+                ticket.backend.clone(),
+                display,
+                bound,
+                &mut alive,
+                &mut pools,
+            );
             assert!(ticket.backend.upgrade().is_none(), "Display 仍有持有者");
             result
         },
@@ -399,6 +415,10 @@ fn check(case: Case, name: &str) {
     assert_eq!(alive.len(), expected);
     for peer in alive {
         peer.eof();
+    }
+    // 只在正常完成双窗链时容许已登记池异步退场。出错仍走原严格检查并保留 result。
+    if let (Some(base), Ok(())) = (window_base, &result) {
+        pool_fd::after_eof(&base, &pools);
     }
     // 保留原返回值，防止错误携带尚未释放的源，直到 fd 核对与同名重绑都通过。
     assert_eq!(descriptors(), before);
@@ -440,6 +460,13 @@ fn disconnect_then_sync() {
 #[test]
 fn windows_disconnect_then_commit() {
     check(Case::Windows, "windows_disconnect_then_commit");
+}
+
+#[test]
+fn session_image_fd_controls() {
+    if !isolated("session_image_fd_controls") {
+        pool_fd::controls();
+    }
 }
 
 #[test]

@@ -1,11 +1,17 @@
 use super::*;
 use crate::linux_nested::{NestedClientData, runtime_socket::with_private_test_dir};
-use smithay::reexports::rustix::fs::inotify;
+use smithay::reexports::rustix::{
+    fs::inotify,
+    io::{FdFlags, fcntl_getfd},
+};
 use std::{
     collections::BTreeMap,
-    env, fs,
-    io::{self, Read},
+    env,
+    ffi::OsStr,
+    fmt, fs,
+    io::{self, Read, Write},
     os::unix::{
+        ffi::OsStrExt,
         fs::{DirBuilderExt, FileTypeExt, symlink},
         net::UnixStream,
     },
@@ -47,18 +53,115 @@ fn isolated(root: &Path, runtime: Option<&Path>, case: &str) {
     );
 }
 
+// 父级持有两个原始写句柄。并发 fork 可能暂时共享同一打开文件，CLOEXEC 只在
+// exec 时生效，因此须由父级把最后一次关闭明确留在静默窗和两次读回正控之后。
+fn seed_config(config: &Path) -> ([PathBuf; 2], [fs::File; 2]) {
+    let files = [config.join("session.json"), config.join("session-kms.json")];
+    let seeds = files.each_ref().map(|path| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .unwrap();
+        assert!(fcntl_getfd(&file).unwrap().contains(FdFlags::CLOEXEC));
+        file.write_all(b"keep").unwrap();
+        file
+    });
+    (files, seeds)
+}
+
+fn watch_config(config: &Path) -> (fs::File, i32) {
+    let watch =
+        inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC).unwrap();
+    let wd = inotify::add_watch(&watch, config, inotify::WatchFlags::ALL_EVENTS).unwrap();
+    (fs::File::from(watch), wd)
+}
+
+struct WatchRead {
+    read: io::Result<usize>,
+    raw: Vec<u8>,
+}
+
+impl WatchRead {
+    // 单次非阻塞读取。成功读到零字节也不得当作静默，不重试、不筛选事件。
+    fn once(events: &mut fs::File) -> Self {
+        let mut raw = vec![0; 4096];
+        let read = events.read(&mut raw);
+        raw.truncate(read.as_ref().copied().unwrap_or(0));
+        Self { read, raw }
+    }
+
+    fn quiet(&self) -> bool {
+        matches!(&self.read, Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+    }
+}
+
+struct WatchEvent<'a> {
+    wd: i32,
+    mask: u32,
+    cookie: u32,
+    len: u32,
+    name: &'a OsStr,
+}
+
+// Linux inotify_event 固定头为四个本机序的 32 位字段，len 含名称终止符和填充。
+// 先验完整头部再取定长字段。截断或缺少终止符时保留整条未解码尾部。
+fn decode_events(mut raw: &[u8]) -> (Vec<WatchEvent<'_>>, &[u8]) {
+    let mut records = Vec::new();
+    while let Some((header, body)) = raw.split_first_chunk::<16>() {
+        let wd = i32::from_ne_bytes(header[0..4].try_into().unwrap());
+        let mask = u32::from_ne_bytes(header[4..8].try_into().unwrap());
+        let cookie = u32::from_ne_bytes(header[8..12].try_into().unwrap());
+        let len = u32::from_ne_bytes(header[12..16].try_into().unwrap());
+        let Some((padded, rest)) = body.split_at_checked(len as usize) else {
+            break;
+        };
+        let name = if padded.is_empty() {
+            OsStr::new("")
+        } else if let Some(end) = padded.iter().position(|&b| b == 0) {
+            OsStr::from_bytes(&padded[..end])
+        } else {
+            break;
+        };
+        records.push(WatchEvent {
+            wd,
+            mask,
+            cookie,
+            len,
+            name,
+        });
+        raw = rest;
+    }
+    (records, raw)
+}
+
+impl fmt::Debug for WatchRead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "read={:?} raw={:02x?}", self.read, self.raw)?;
+        let (records, tail) = decode_events(&self.raw);
+        for WatchEvent {
+            wd,
+            mask,
+            cookie,
+            len,
+            name,
+        } in records
+        {
+            write!(
+                f,
+                " [wd={wd} mask={mask:#010x} cookie={cookie} len={len} name={name:?}]"
+            )?;
+        }
+        write!(f, " undecoded={:02x?}", tail)
+    }
+}
+
 // 一个用例独占进程、私有配置和运行目录，子进程只运行指定测试。
 pub(super) fn isolated_case(root: &Path, runtime: Option<&Path>, case: &str, test: &str) {
     let config = root.join("sky-mirror");
     mkdir(&config);
-    let files = [config.join("session.json"), config.join("session-kms.json")];
-    for file in &files {
-        fs::write(file, b"keep").unwrap();
-    }
-    let watch =
-        inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC).unwrap();
-    inotify::add_watch(&watch, &config, inotify::WatchFlags::ALL_EVENTS).unwrap();
-    let mut events = fs::File::from(watch);
+    let (files, seeds) = seed_config(&config);
+    let (mut events, _) = watch_config(&config);
     let mut child = Command::new("timeout");
     child
         .env_clear()
@@ -72,24 +175,84 @@ pub(super) fn isolated_case(root: &Path, runtime: Option<&Path>, case: &str, tes
     if let Some(dir) = runtime {
         child.env("XDG_RUNTIME_DIR", dir);
     }
-    let output = child.output().unwrap();
-    let mut buf = [0; 4096];
-    assert_eq!(
-        events.read(&mut buf).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
+    let output = child
+        .output()
+        .unwrap_or_else(|e| panic!("SESSION_WATCH case={case} test={test} child={e:?}"));
+    let first = WatchRead::once(&mut events);
+    // 子进程的两个输出流按原字节保留，避免非 UTF-8 内容在诊断时丢失。
+    let evidence = || {
+        format!(
+            "SESSION_WATCH case={case} test={test} status={:?} stdout={:?} stderr={:?} {first:?}",
+            output.status, output.stdout, output.stderr
+        )
+    };
+    assert!(first.quiet(), "{}", evidence());
     for file in &files {
-        assert_eq!(fs::read(file).unwrap(), b"keep");
-        assert!(events.read(&mut buf).unwrap() > 0);
+        let content = fs::read(file).unwrap_or_else(|e| panic!("{} {file:?}: {e:?}", evidence()));
+        assert_eq!(content, b"keep", "{} {file:?}", evidence());
+        let control = WatchRead::once(&mut events);
+        assert!(
+            matches!(control.read, Ok(n) if n > 0),
+            "{} {file:?} control={control:?}",
+            evidence()
+        );
     }
+    drop(seeds);
     for file in files {
-        fs::remove_file(file).unwrap();
+        fs::remove_file(&file).unwrap_or_else(|e| panic!("{} unlink {file:?}: {e:?}", evidence()));
     }
-    fs::remove_dir(config).unwrap();
+    fs::remove_dir(&config).unwrap_or_else(|e| panic!("{} rmdir {config:?}: {e:?}", evidence()));
     assert!(
         output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-        "{case}: {output:?}"
+        "{} output={output:?}",
+        evidence()
     );
+}
+
+// 两次各用全新目录和队列。负控独立 open 后写回相同内容，不能靠读回 keep 判静默。
+// 原件和额外写句柄都保留至单读后，检查 OPEN、MODIFY，不依赖并发 fork 下的最后关闭时刻。
+#[test]
+fn config_watch_rejects_independent_write() {
+    for write in [false, true] {
+        with_private_test_dir(|dir| {
+            let (files, seeds) = seed_config(dir);
+            let (mut events, wd) = watch_config(dir);
+            let writer = write.then(|| {
+                let mut file = fs::OpenOptions::new().write(true).open(&files[0]).unwrap();
+                file.write_all(b"keep").unwrap();
+                file
+            });
+            let sample = WatchRead::once(&mut events);
+            if write {
+                assert!(
+                    !sample.quiet() && matches!(sample.read, Ok(n) if n > 0),
+                    "{sample:?}"
+                );
+                let (records, tail) = decode_events(&sample.raw);
+                assert!(tail.is_empty(), "{sample:?}");
+                let mut seen = inotify::ReadFlags::empty();
+                for event in records {
+                    if event.wd == wd && event.name == "session.json" {
+                        seen |= inotify::ReadFlags::from_bits_retain(event.mask);
+                    }
+                }
+                assert!(
+                    seen.contains(inotify::ReadFlags::OPEN | inotify::ReadFlags::MODIFY),
+                    "{sample:?}"
+                );
+                eprintln!(
+                    "SESSION_WATCH control=independent_write result=rejected name=session.json open=true modify=true"
+                );
+            } else {
+                assert!(sample.quiet(), "{sample:?}");
+                eprintln!("SESSION_WATCH control=quiet result=WouldBlock");
+            }
+            drop((writer, seeds));
+            for file in files {
+                fs::remove_file(file).unwrap();
+            }
+        });
+    }
 }
 
 // 只有测试借用监听器执行 connect、accept 和 Display 插入。未派发任何协议请求。
