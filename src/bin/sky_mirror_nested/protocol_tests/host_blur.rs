@@ -68,7 +68,7 @@ fn host_blur_two_roots_eof_restore() {
     let (mut d, mut s) = server();
     alt(&mut s, XKB_KEY_G);
     let mut a = TestClient::connect_with_frames(&mut d, &mut s, true);
-    let mut b = TestClient::connect_with_frames(&mut d, &mut s, true);
+    let (mut b, watch) = TestClient::connect_watched(&mut d, &mut s, true);
     a.events.blur_trace = Some(Vec::new());
     b.events.blur_trace = Some(Vec::new());
     let _pa = a
@@ -170,6 +170,8 @@ fn host_blur_two_roots_eof_restore() {
     // 整连接 EOF，不显式销毁任一角色。只派发一次，先核离表和双根解绑，再结算尾批次。
     eprintln!("BLUR EOF {dead:?}");
     drop((kb, b2, b3, b));
+    assert_eq!(watch.peer, dead);
+    watch.wait(&d);
     d.dispatch_clients(&mut s).unwrap();
     assert!(backend.get_client_data(dead.clone()).is_err());
     assert!(backend.get_client_data(a.server_id.clone()).is_ok());

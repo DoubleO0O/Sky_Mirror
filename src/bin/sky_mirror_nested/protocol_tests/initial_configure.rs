@@ -199,7 +199,7 @@ fn destroyed_uncommitted_role_cannot_publish_for_a_replacement() {
 #[test]
 fn disconnect_before_initial_commit_discards_only_that_role() {
     let (mut d, mut s) = server();
-    let mut a = TestClient::connect(&mut d, &mut s);
+    let (mut a, watch) = TestClient::connect_watched(&mut d, &mut s, false);
     let window = role(&a);
     a.sync_frames(&mut d, &mut s);
     let id = s.core.compositor.focus.window.unwrap();
@@ -210,7 +210,7 @@ fn disconnect_before_initial_commit_discards_only_that_role() {
     assert_ne!(id, survivor);
     let peer = a.server_id.clone();
     drop((window, a));
-    b.receive_peer_eof(&mut d, &mut s, &peer);
+    b.receive_peer_eof(&mut d, &mut s, &peer, watch);
     s.prune_disconnected_windows();
     assert!(!s.windows.contains_key(&id) && !s.core.registry.is_alive(id));
     waiting(&b, &s.windows[&survivor]);

@@ -193,7 +193,7 @@ fn run_disconnect(layout: Layout, delayed: bool) {
     let mut a = TestClient::connect(&mut d, &mut s);
     a.events.selection_trace = Some(Trace::default());
     let _receiver = a.bind_data_device();
-    let mut b = TestClient::connect(&mut d, &mut s);
+    let (mut b, watch) = TestClient::connect_watched(&mut d, &mut s, false);
     b.events.selection_trace = Some(Trace::default());
     let device = b.bind_data_device();
 
@@ -327,7 +327,7 @@ fn run_disconnect(layout: Layout, delayed: bool) {
         id(&survivor.0)
     );
     drop((first, source, last, device, b));
-    a.receive_peer_eof(&mut d, &mut s, &peer);
+    a.receive_peer_eof(&mut d, &mut s, &peer, watch);
     check_survivor(&mut a, &mut d, &mut s, &survivor, size);
 }
 
