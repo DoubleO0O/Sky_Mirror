@@ -1,5 +1,5 @@
 //! 单一监听上的双窗口协议验收。只观察已提交资源，不导入纹理或完成帧。
-use super::{NestedCompositor, Peer, SessionLoop, StartResult, WlClientId};
+use super::{NestedCompositor, Peer, SessionLoop, StartResult, WlClientId, pool_fd::Pool};
 use crate::linux_nested::{
     Action, BufferAssignment, LayoutMode, ManagedWindow, ObjectId, Resource, Serial,
     SurfaceAttributes, WindowId, with_states,
@@ -222,9 +222,11 @@ impl SessionLoop {
         c.role().shell.ack_configure(serial);
         self.sync(c, "ack")?;
         key.content(&self.data.state, c, serial, 0);
-        c.attach_image(shade);
+        let image = c.attach_image(shade);
         self.sync(c, "attach")?;
         key.staged(&self.data.state, c);
+        self.pools
+            .push(Pool::bind(if key.slot == 0 { "A1" } else { "B1" }, image));
         key.content(&self.data.state, c, serial, 0);
         c.role().root.commit();
         self.sync(c, "commit")?;
@@ -305,9 +307,10 @@ impl SessionLoop {
         survivor(self, b, &second, 1);
 
         // 从同一根另建独立池。缺最后一次 commit 时必须在本轮因收不到 B1.release 失败。
-        b.attach_image(0xc3);
+        let image = b.attach_image(0xc3);
         self.sync(b, "B-attach")?;
         second.staged(&self.data.state, b);
+        self.pools.push(Pool::bind("B2", image));
         survivor(self, b, &second, 1);
         let deadline = self.deadline();
         b.role().root.commit();

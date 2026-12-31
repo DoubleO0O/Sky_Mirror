@@ -1,4 +1,5 @@
 //! 测试客户只持有本连接的代理。帧回调与 Display 屏障使用不同的用户数据和队列。
+use super::super::pool_fd;
 use super::*;
 use smithay::reexports::rustix::fs::{MemfdFlags, memfd_create};
 use std::{
@@ -191,13 +192,14 @@ impl Peer {
     }
 
     // 每图独立 memfd 与池。只准备下一次提交，调用者另过屏障后才 commit。
-    pub(in super::super) fn attach_image(&mut self, shade: u8) {
+    pub(in super::super) fn attach_image(&mut self, shade: u8) -> pool_fd::Entry {
         let q = self.queue.handle();
         let w = self.window.as_mut().unwrap();
         assert_eq!(self.replies.windows.xrgb, [w.shm.id()]);
         let file = File::from(memfd_create(c"session-image", MemfdFlags::CLOEXEC).unwrap());
         let size = 384 * 284 * 4;
         file.write_all_at(&vec![shade; size as usize], 0).unwrap();
+        let identity = pool_fd::created(&file);
         let pool = w.shm.create_pool(file.as_fd(), size, &q, ());
         let pixel = pool.create_buffer(0, 384, 284, 384 * 4, wl_shm::Format::Xrgb8888, &q, ());
         pool.destroy();
@@ -205,6 +207,7 @@ impl Peer {
         w.root.damage(0, 0, 384, 284);
         let frame = w.root.frame(&q, Frame);
         w.images.push((pixel, frame));
+        identity
     }
 
     pub(in super::super) fn receive_replacement(&mut self, deadline: Instant) {
