@@ -76,6 +76,7 @@ fn only_success_transfers_the_original_resources() {
 }
 
 mod peer;
+mod windows;
 
 use super::{BoundSocket, Display, NestedCompositor, StartResult};
 use crate::linux_nested::{
@@ -94,6 +95,7 @@ use std::{
 #[derive(Clone, Copy, PartialEq)]
 enum Case {
     Disconnect,
+    Windows,
     Exit,
     RegisterError,
     DispatchError,
@@ -102,6 +104,7 @@ enum Case {
 struct LoopData {
     state: NestedCompositor,
     dispatched: bool,
+    display_calls: usize,
 }
 
 // 测试第二源保有原 Display，但向 poll 暴露普通文件。Linux epoll 的注册应实际失败。
@@ -188,11 +191,23 @@ impl SessionLoop {
     // 常规轮先判退出，再按主线清理和刷写。退出轮在同一轮已分发后才置位，
     // 刷前、刷后均不靠下一次 dispatch 推进客户端。
     fn turn(&mut self, deadline: Instant, exiting: Option<&mut Peer>) -> StartResult {
+        self.turn_checked(deadline, exiting, |_| {})
+    }
+
+    // 在常规清扫有机会修补现场前，直接核验本轮真实 Display 回调的结果。
+    fn turn_checked(
+        &mut self,
+        deadline: Instant,
+        exiting: Option<&mut Peer>,
+        before_prune: impl FnOnce(&Self),
+    ) -> StartResult {
         self.data.dispatched = false;
+        self.data.display_calls = 0;
         let timeout = deadline
             .checked_duration_since(Instant::now())
             .expect("会话轮已超时");
         self.events.dispatch(timeout, &mut self.data)?;
+        before_prune(self);
         let state = &mut self.data.state;
         if let Some(peer) = exiting {
             assert!(self.data.dispatched, "末轮尚未派发 Display");
@@ -237,12 +252,15 @@ impl SessionLoop {
         let (mut b, ib) = self.connect(socket, "B1");
         assert_ne!(ia, ib);
         assert!(self.active(&ia) && self.active(&ib));
-        a.bind();
-        self.sync(&mut a, "A2")?;
-        b.bind();
-        self.sync(&mut b, "B2")?;
+        if case != Case::Windows {
+            a.bind();
+            self.sync(&mut a, "A2")?;
+            b.bind();
+            self.sync(&mut b, "B2")?;
+        }
         assert!(self.active(&ia) && self.active(&ib));
         match case {
+            Case::Windows => self.windows(a, ia, &mut b, ib)?,
             Case::Disconnect => {
                 // 含观察副本，全部主动关闭。普通派发确认 A 离表，之后才能发 B3。
                 drop(a);
@@ -323,6 +341,7 @@ fn serve(
         register_second(events, second, |_, _| unreachable!())?
     } else {
         register_second(events, display, |display, data| {
+            data.display_calls += 1;
             let action = dispatch_wayland(display, &mut data.state)?;
             data.dispatched = true;
             Ok(action)
@@ -334,6 +353,7 @@ fn serve(
         data: LoopData {
             state,
             dispatched: false,
+            display_calls: 0,
         },
         limit: Instant::now() + Duration::from_secs(20),
     };
@@ -372,7 +392,7 @@ fn check(case: Case, name: &str) {
     );
     assert_eq!((acquired, served, releases.get()), (1, 1, 1));
     let expected = match case {
-        Case::Disconnect => 1,
+        Case::Disconnect | Case::Windows => 1,
         Case::RegisterError => 0,
         Case::Exit | Case::DispatchError => 2,
     };
@@ -391,7 +411,7 @@ fn check(case: Case, name: &str) {
     assert_eq!(rebound.unwrap_err().to_string(), "rebound");
     assert_eq!(descriptors(), before);
     match case {
-        Case::Disconnect | Case::Exit => result.unwrap(),
+        Case::Disconnect | Case::Exit | Case::Windows => result.unwrap(),
         Case::RegisterError | Case::DispatchError => {
             let err = result.unwrap_err().downcast::<calloop::Error>().unwrap();
             match (case, *err) {
@@ -415,6 +435,11 @@ fn check(case: Case, name: &str) {
 #[test]
 fn disconnect_then_sync() {
     check(Case::Disconnect, "disconnect_then_sync");
+}
+
+#[test]
+fn windows_disconnect_then_commit() {
+    check(Case::Windows, "windows_disconnect_then_commit");
 }
 
 #[test]

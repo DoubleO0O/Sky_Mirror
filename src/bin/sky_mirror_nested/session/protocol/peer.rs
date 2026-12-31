@@ -14,10 +14,13 @@ use wayland_client::{
 };
 use wayland_protocols::xdg::shell::client::xdg_wm_base::{self, XdgWmBase};
 
+mod window;
+
 #[derive(Default)]
 struct Replies {
     globals: Vec<(u32, String, u32)>,
     done: Vec<(&'static str, ObjectId)>,
+    windows: window::Events,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Replies {
@@ -71,6 +74,7 @@ impl Dispatch<XdgWmBase, ()> for Replies {
 
 /// 每条连接有自己的事件队列、创建序列和最终 EOF 观察端。
 pub(super) struct Peer {
+    pub(super) window: Option<window::Window>,
     connection: Connection,
     queue: EventQueue<Replies>,
     observer: UnixStream,
@@ -86,6 +90,7 @@ impl Peer {
         let queue = connection.new_event_queue();
         let registry = connection.display().get_registry(&queue.handle(), ());
         Self {
+            window: None,
             connection,
             queue,
             observer,
@@ -106,14 +111,16 @@ impl Peer {
         (*name, (*version).min(interface.version))
     }
 
-    pub(super) fn bind(&self) {
+    pub(super) fn bind(&self) -> (WlCompositor, XdgWmBase) {
         assert_eq!(self.replies.done.len(), 1);
         let q = self.queue.handle();
         let (name, version) = self.advertised::<WlCompositor>();
-        self.registry
+        let compositor = self
+            .registry
             .bind::<WlCompositor, _, _>(name, version, &q, ());
         let (name, version) = self.advertised::<XdgWmBase>();
-        self.registry.bind::<XdgWmBase, _, _>(name, version, &q, ());
+        let shell = self.registry.bind::<XdgWmBase, _, _>(name, version, &q, ());
+        (compositor, shell)
     }
 
     pub(super) fn send(&mut self, tag: &'static str) {
@@ -136,13 +143,25 @@ impl Peer {
 
     // 只能在服务端资源仍活、没有下一轮派发或额外刷写时调用。
     pub(super) fn receive(&mut self, deadline: Instant) {
-        while self.replies.done.len() < self.sent.len() {
+        self.receive_until(deadline, |_| true);
+    }
+
+    // 新图的 release 与 sync 可以分包。始终沿用发请求前的期限，只从本端读取。
+    fn receive_until(&mut self, deadline: Instant, ready: impl Fn(&Replies) -> bool) {
+        while self.replies.done.len() < self.sent.len() || !ready(&self.replies) {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !remaining.is_zero() && self.readable(remaining),
-                "未收到 {:?}",
-                self.sent.last()
-            );
+            if self.replies.done == self.sent && !ready(&self.replies) {
+                assert!(
+                    !remaining.is_zero() && self.readable(remaining),
+                    "B2 已收到同步回复，缺少 B1.release"
+                );
+            } else {
+                assert!(
+                    !remaining.is_zero() && self.readable(remaining),
+                    "未收到 {:?}",
+                    self.sent.last()
+                );
+            }
             let reader = self.queue.prepare_read().expect("已有未派发事件");
             reader.read().unwrap();
             self.queue.dispatch_pending(&mut self.replies).unwrap();
@@ -156,6 +175,13 @@ impl Peer {
 
     pub(super) fn before_exit_flush(&mut self) {
         self.queue.dispatch_pending(&mut self.replies).unwrap();
+        if self.window.is_some() {
+            assert_eq!(self.sent.last().unwrap().0, "B-tail");
+            assert_eq!(self.replies.done, self.sent[..self.sent.len() - 1]);
+            self.check_releases(true);
+            assert!(!self.readable(Duration::ZERO), "B-tail 在退出刷写前已到达");
+            return;
+        }
         assert_eq!(self.sent.last().unwrap().0, "B3");
         assert_eq!(self.replies.done, self.sent[..2]);
         assert!(!self.readable(Duration::ZERO), "B3 在退出刷写前已到达");
