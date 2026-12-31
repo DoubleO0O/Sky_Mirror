@@ -101,7 +101,7 @@ mod linux_nested {
                 },
                 protocol::{
                     wl_buffer::WlBuffer, wl_callback::WlCallback, wl_data_source::WlDataSource,
-                    wl_seat::WlSeat, wl_surface::WlSurface,
+                    wl_output::WlOutput, wl_seat::WlSeat, wl_surface::WlSurface,
                 },
             },
         },
@@ -145,7 +145,7 @@ mod linux_nested {
             OverlayRect, clip_to_output, empty_desktop_panel, focus_glow_layers_rect,
             help_panel_geometry, outer_frame_edges,
         },
-        workspace::WindowId,
+        workspace::{WindowId, Workspace},
     };
 
     /// Evdev 扫描码 + 8 = XKB keycode（Smithay Winit 键盘事件返回 xkb keycode）。
@@ -399,6 +399,8 @@ mod linux_nested {
         surface_id: ObjectId,
         pending_buffer: Option<content::Lease>,
         content: content::Root,
+        // 建角即接入，但首轮布局只暂存。首次无挂载变更的根提交才发出这份配置。
+        initial: Option<WindowConfigureDecision>,
         // 仅表示此前显式提交了空挂载，不能从纹理或待导入缓冲是否为空推断。
         explicitly_unmapped: bool,
         // A buffer commit arms one handshake for the next unmap cycle.
@@ -814,6 +816,13 @@ mod linux_nested {
 
                 let is_focused = self.host_focused && focused_win == Some(win_id);
 
+                if let Some(initial) = &mut managed.initial {
+                    // 等待首交期间隐藏也保留最近尺寸（包括输出变化），不提前写实发缓存和位置证据。
+                    initial.size = placement_size.or(resized_bounds).or(initial.size);
+                    initial.activated = placement_size.is_some() && is_focused;
+                    continue;
+                }
+
                 let decision = if let Some(bounds) = resized_bounds {
                     Some(WindowConfigureDecision {
                         size: Some(placement_size.unwrap_or(bounds)),
@@ -835,23 +844,14 @@ mod linux_nested {
                 }
                 // 只有通过本轮角色与双向登记校验的窗可以留证。输出变化也会配置隐藏窗，
                 // 因此必须在配置之后记录旧尺寸，不能拿揭示目标的尺寸作历史凭据。
-                if let Some(&p) = placement {
-                    use crate::core::workspace::SlotContent;
-                    if let Some(ws) = self.core.compositor.current_workspace()
-                        && let Some(slot) = ws.slots.get(p.slot as usize)
-                        && slot.id == p.slot
-                        && matches!(slot.content, SlotContent::Single(id) if id == win_id)
-                    {
-                        managed.placement_stamp = Some(PlacementStamp::Visible(p));
-                    }
-                } else if let Some(size) = managed.last_configured_size
-                    && managed.last_configured_activated == Some(false)
-                {
-                    managed.placement_stamp = Some(PlacementStamp::Hidden { size, cover: None });
-                }
+                managed.placement_stamp = Self::placement_evidence(
+                    self.core.compositor.current_workspace(),
+                    managed,
+                    placement.copied(),
+                );
             }
             if self.layout_stamp.is_some() {
-                self.remember_covered(&placements);
+                self.remember_covered(&placements, None);
             }
             self.reconcile_popups();
             self.sync_keyboard_focus();
@@ -903,6 +903,79 @@ mod linux_nested {
             managed.last_configured_activated = Some(decision.activated);
         }
 
+        // 在根提交回调退出 with_states 后才能发送。建角和初交之间可能已有多轮布局。
+        fn publish_initial(&mut self, id: WindowId, sid: &ObjectId) {
+            let Some(w) = self.windows.get_mut(&id) else {
+                return;
+            };
+            if w.window_id != id
+                || w.surface_id != *sid
+                || self.surface_to_window.get(sid) != Some(&id)
+                || self.toplevel_to_window.get(&w.toplevel.xdg_toplevel().id()) != Some(&id)
+                || !w.publishable(&self.display_handle)
+            {
+                return;
+            }
+            let Some(decision) = w.initial.take() else {
+                return;
+            };
+            Self::publish_configuration(w, decision);
+
+            // 只为本次实发的窗口补记交接凭据。沿用最近完整同步的摘要，不推进删除批次或重派焦点。
+            if self.cut_gate.is_some()
+                || self.tail.is_some()
+                || self.layout_stamp.is_none()
+                || self.layout_stamp != self.capture_layout()
+            {
+                return;
+            }
+            let placements = self.core.compositor.current_layout(self.output_size);
+            let placement = placements
+                .iter()
+                .find(|p| p.window == id)
+                .copied()
+                .map(|mut p| {
+                    p.rect = self.inset_rect(p.rect);
+                    p
+                });
+            let Some(w) = self.windows.get_mut(&id) else {
+                return;
+            };
+            if let Some(p) = placement {
+                if decision.size == Some(Self::placement_size(p.rect)) {
+                    w.placement_stamp = Self::placement_evidence(
+                        self.core.compositor.current_workspace(),
+                        w,
+                        Some(p),
+                    );
+                }
+            } else {
+                // 由当前槽的实际成员和遮挡根共同证明，不能只凭不在可见列表中就建立遮挡关系。
+                self.remember_covered(&placements, Some(id));
+            }
+        }
+
+        fn placement_evidence(
+            workspace: Option<&Workspace>,
+            w: &ManagedWindow,
+            placement: Option<WindowPlacement>,
+        ) -> Option<PlacementStamp> {
+            use crate::core::workspace::SlotContent;
+            if let Some(p) = placement {
+                let slot = workspace?.slots.get(p.slot as usize)?;
+                (slot.id == p.slot
+                    && matches!(slot.content, SlotContent::Single(id) if id == w.window_id))
+                .then_some(PlacementStamp::Visible(p))
+            } else if w.last_configured_activated == Some(false) {
+                Some(PlacementStamp::Hidden {
+                    size: w.last_configured_size?,
+                    cover: None,
+                })
+            } else {
+                None
+            }
+        }
+
         fn capture_layout(&self) -> Option<LayoutStamp> {
             let core = &self.core.compositor;
             let ws = core.current_workspace()?;
@@ -931,7 +1004,7 @@ mod linux_nested {
 
         // 全屏只认实际占屏根，其他布局只认同槽的可见栈顶。
         // 按槽遍历成员一次，避免为每扇隐藏窗反复搜索深栈。
-        fn remember_covered(&mut self, placements: &[WindowPlacement]) {
+        fn remember_covered(&mut self, placements: &[WindowPlacement], only: Option<WindowId>) {
             use crate::core::workspace::SlotContent;
             let Some(ws) = self.core.compositor.current_workspace() else {
                 return;
@@ -949,10 +1022,17 @@ mod linux_nested {
                     SlotContent::Stack(stack) => stack.windows.as_slice(),
                 };
                 for &id in members {
-                    if id != cover.window
-                        && let Some(w) = self.windows.get_mut(&id)
-                        && let Some(PlacementStamp::Hidden { cover: witness, .. }) =
-                            &mut w.placement_stamp
+                    if id == cover.window || only.is_some_and(|target| target != id) {
+                        continue;
+                    }
+                    let Some(w) = self.windows.get_mut(&id) else {
+                        continue;
+                    };
+                    if only.is_some() {
+                        w.placement_stamp = Self::placement_evidence(Some(ws), w, None);
+                    }
+                    if let Some(PlacementStamp::Hidden { cover: witness, .. }) =
+                        &mut w.placement_stamp
                     {
                         *witness = Some((slot.id, cover.slot, cover.window));
                     }
@@ -2455,11 +2535,13 @@ mod linux_nested {
 
             let was_unmapped = managed.explicitly_unmapped;
             let old_input = managed.content.custom_input();
-            let configure_remap = with_states(surface, |states| {
+            let (configure_initial, configure_remap) = with_states(surface, |states| {
                 let mut attrs = states.cached_state.get::<SurfaceAttributes>();
                 let current = attrs.current();
                 let assignment = current.buffer.take();
-                let configure = assignment.is_none()
+                let initial = assignment.is_none() && managed.initial.is_some();
+                let remap = assignment.is_none()
+                    && !initial
                     && managed.explicitly_unmapped
                     && std::mem::take(&mut managed.remap_armed);
                 if let Some(assignment) = assignment {
@@ -2490,7 +2572,7 @@ mod linux_nested {
                 managed
                     .pending_callbacks
                     .append(&mut current.frame_callbacks);
-                configure
+                (initial, remap)
             });
 
             // Smithay re-enters surface state when resetting and sending configure.
@@ -2503,6 +2585,9 @@ mod linux_nested {
             let now_unmapped = managed.explicitly_unmapped;
             let changed_input =
                 managed.pending_buffer.is_none() && (old_input || managed.content.custom_input());
+            if configure_initial {
+                self.publish_initial(win_id, &sid);
+            }
             if now_unmapped && !was_unmapped {
                 self.before_drag_destroy(surface.id());
             }
@@ -2598,6 +2683,10 @@ mod linux_nested {
                     surface_id,
                     pending_buffer: None,
                     content: content::Root::default(),
+                    initial: Some(WindowConfigureDecision {
+                        size: None,
+                        activated: false,
+                    }),
                     explicitly_unmapped: false,
                     remap_armed: false,
                     texture: None,
@@ -2617,6 +2706,15 @@ mod linux_nested {
             }
 
             self.sync_layout_and_configure();
+        }
+
+        // 保留默认策略：确认请求而不改变窗口模式。首交前由初配统一回复。
+        fn maximize_request(&mut self, surface: ToplevelSurface) {
+            configure_toplevel_request(self, surface, false);
+        }
+
+        fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
+            configure_toplevel_request(self, surface, false);
         }
 
         fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
@@ -2660,7 +2758,11 @@ mod linux_nested {
         }
     }
 
-    fn configure_server_decoration(state: &mut NestedCompositor, toplevel: ToplevelSurface) {
+    fn configure_toplevel_request(
+        state: &mut NestedCompositor,
+        toplevel: ToplevelSurface,
+        decoration: bool,
+    ) {
         if state.cut_gate.is_some() {
             state.stop_interleaving();
             return;
@@ -2672,27 +2774,36 @@ mod linux_nested {
         let Some(w) = state.windows.get(id) else {
             return;
         };
-        if w.surface_id != toplevel.wl_surface().id() || !w.publishable(&state.display_handle) {
+        if w.window_id != *id
+            || w.surface_id != toplevel.wl_surface().id()
+            || w.toplevel.xdg_toplevel().id() != tid
+            || state.surface_to_window.get(&w.surface_id) != Some(id)
+            || !w.publishable(&state.display_handle)
+        {
             return;
         }
-        toplevel.with_pending_state(|pending| {
-            pending.decoration_mode = Some(DecorationMode::ServerSide)
-        });
-        // set_mode / unset_mode 即使未改变有效模式，也要回复 xdg_surface.configure。
-        toplevel.send_configure();
+        if decoration {
+            toplevel.with_pending_state(|pending| {
+                pending.decoration_mode = Some(DecorationMode::ServerSide)
+            });
+        }
+        // 初配后即使还没有缓冲或有效模式未变，也要回复独立请求。
+        if w.initial.is_none() {
+            toplevel.send_configure();
+        }
     }
 
     impl XdgDecorationHandler for NestedCompositor {
         fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-            configure_server_decoration(self, toplevel);
+            configure_toplevel_request(self, toplevel, true);
         }
 
         fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: DecorationMode) {
-            configure_server_decoration(self, toplevel);
+            configure_toplevel_request(self, toplevel, true);
         }
 
         fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-            configure_server_decoration(self, toplevel);
+            configure_toplevel_request(self, toplevel, true);
         }
     }
 

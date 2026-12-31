@@ -1,4 +1,5 @@
 mod content_tests;
+mod initial_configure;
 mod menu_continue;
 mod menu_press;
 mod pointer_time;
@@ -70,6 +71,8 @@ struct ClientEvents {
     repositioned: Vec<u32>,
     configures: usize,
     last_configure: Option<u32>,
+    // 首配测试分别确认客户端实收、ACK 和挂图，其他用例沿用即时 ACK。
+    manual_ack: bool,
     frame_done: Vec<u32>,
     barrier: u32,
 }
@@ -200,7 +203,9 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for ClientEvents {
             }
             state.configures += 1;
             state.last_configure = Some(serial);
-            surface.ack_configure(serial);
+            if !state.manual_ack {
+                surface.ack_configure(serial);
+            }
         }
     }
 }

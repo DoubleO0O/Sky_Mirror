@@ -172,7 +172,21 @@ fn triplet(offer: u32) -> [Received; 3] {
     ]
 }
 
+#[test]
+fn initial_configure_after_fullscreen_cover_preserves_handoff() {
+    run_disconnect(Layout::Fullscreen, true);
+}
+
+#[test]
+fn initial_configure_after_stack_cover_preserves_handoff() {
+    run_disconnect(Layout::GridStack, true);
+}
+
 fn disconnect(layout: Layout) {
+    run_disconnect(layout, false);
+}
+
+fn run_disconnect(layout: Layout, delayed: bool) {
     let (mut d, mut s) = server();
     s.config.animation.enabled = false;
     alt(&mut s, XKB_KEY_G);
@@ -183,10 +197,20 @@ fn disconnect(layout: Layout) {
     b.events.selection_trace = Some(Trace::default());
     let device = b.bind_data_device();
 
-    // 全屏和分屏从 B1/A2/B3 开始，堆叠从 A1/B2/B3 开始。先逐窗完成
-    // configure、ACK 和共享内存提交。B 的两个角色之间分配唯一的选择源。
+    // 全屏和分屏从 B1/A2/B3 开始，堆叠从 A1/B2/B3 开始。B 的两个角色之间分配
+    // 唯一的选择源。延迟组让 A 先登记，等 B 完成遮挡后再初交，其余次序相同。
     let stack = layout == Layout::GridStack;
-    let early = stack.then(|| map_grid(&mut a, &mut d, &mut s));
+    let open_a =
+        |d: &mut Display<NestedCompositor>, s: &mut NestedCompositor, a: &mut TestClient| {
+            if !delayed {
+                return map_grid(a, d, s);
+            }
+            let (root, shell) = a.xdg_surface();
+            let top = shell.get_toplevel(&a.queue.handle(), ());
+            sync(a, d, s);
+            (root, shell, top)
+        };
+    let early = stack.then(|| open_a(&mut d, &mut s, &mut a));
     let first = map_grid(&mut b, &mut d, &mut s);
     let source = b
         .events
@@ -195,7 +219,7 @@ fn disconnect(layout: Layout) {
         .unwrap()
         .create_data_source(&b.queue.handle(), ());
     source.offer(MIME.into());
-    let survivor = early.unwrap_or_else(|| map_grid(&mut a, &mut d, &mut s));
+    let survivor = early.unwrap_or_else(|| open_a(&mut d, &mut s, &mut a));
     let last = map_grid(&mut b, &mut d, &mut s);
     let ids = (id(&first.2), id(&source), id(&last.2));
     assert!(
@@ -244,6 +268,31 @@ fn disconnect(layout: Layout) {
             attach(&mut a, &mut d, &mut s, &survivor, size);
         }
         Layout::GridStack => {}
+    }
+
+    if delayed {
+        let (window, w) = s
+            .windows
+            .iter()
+            .find(|(_, w)| w._client_id.as_ref() == Some(&a.server_id))
+            .unwrap();
+        let window = *window;
+        assert!(w.placement_stamp.is_none() && w.last_configured_size.is_none());
+        assert_eq!(a.events.configures, 0);
+        survivor.0.commit();
+        sync(&mut a, &mut d, &mut s);
+        assert_eq!(a.events.configures, 1);
+        assert_eq!(a.events.sizes, [GRID_SIZE]);
+        assert!(!a.events.activated);
+        assert!(matches!(
+            s.windows[&window].placement_stamp,
+            Some(PlacementStamp::Hidden {
+                size: GRID_SIZE,
+                cover: Some(_)
+            })
+        ));
+        // 后续不再触发布局。首配若没留下旧尺寸与遮挡，断连首段就无法完成交接。
+        attach(&mut a, &mut d, &mut s, &survivor, GRID_SIZE);
     }
 
     // 只用 B 实收的首根 enter 序号。要求 B 收到完整同号三元组，A 没有旧选择。
