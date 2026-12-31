@@ -48,6 +48,8 @@ mod linux_nested {
     mod pointer_routing;
     mod popups;
     mod runtime_socket;
+    #[cfg(test)]
+    mod session;
     mod session_lifecycle;
     mod terminal_spawn;
     #[cfg(test)]
@@ -3262,6 +3264,21 @@ mod linux_nested {
     smithay::delegate_seat!(NestedCompositor);
     smithay::delegate_output!(NestedCompositor);
 
+    /// 已注册的 Display 仅在可读回调内借用。两个入口共用同一轮协议结算。
+    fn dispatch_wayland(
+        display: &mut smithay::reexports::calloop::generic::NoIoDrop<Display<NestedCompositor>>,
+        state: &mut NestedCompositor,
+    ) -> io::Result<PostAction> {
+        if state.cut_gate.is_some() {
+            return Err(std::io::Error::other("unresolved peer removal"));
+        }
+        // SAFETY: 仅分发协议请求，不移动、替换或释放已向 calloop 注册的 Display。
+        unsafe { display.get_mut() }.dispatch_clients(state)?;
+        state.finish_removals()?;
+        state.flush_content_pointer();
+        Ok(PostAction::Continue)
+    }
+
     /// 直接使用非阻塞监听器接入客户端。单个客户端注册失败只拒绝该连接；
     /// 监听器本身失效时返回错误，防止循环空转却不再接受客户端。
     fn accept_clients(
@@ -3443,16 +3460,7 @@ mod linux_nested {
         handle
             .insert_source(
                 Generic::new(display, Interest::READ, PollMode::Level),
-                |_, display, state| {
-                    if state.cut_gate.is_some() {
-                        return Err(std::io::Error::other("unresolved peer removal"));
-                    }
-                    // SAFETY: 仅分发协议请求，不移动、替换或释放已向 calloop 注册的 Display。
-                    unsafe { display.get_mut() }.dispatch_clients(state)?;
-                    state.finish_removals()?;
-                    state.flush_content_pointer();
-                    Ok(PostAction::Continue)
-                },
+                |_, display, state| dispatch_wayland(display, state),
             )
             .map_err(|error| error.error)?;
 
