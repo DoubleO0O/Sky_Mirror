@@ -168,11 +168,12 @@ fn map_window(c: &TestClient, win: &PointerWindow, (w, h): (i32, i32)) {
 fn split_clients(
     d: &mut Display<NestedCompositor>,
     s: &mut NestedCompositor,
-) -> [(TestClient, PointerWindow); 2] {
-    s.config.animation.enabled = false;
-    alt(s, XKB_KEY_G);
-    let [(mut a, first), (mut b, second)] = std::array::from_fn(|_| {
-        let mut c = TestClient::connect_with_frames(d, s, true);
+) -> ([(TestClient, PointerWindow); 2], PeerEof) {
+    fn setup(
+        mut c: TestClient,
+        d: &mut Display<NestedCompositor>,
+        s: &mut NestedCompositor,
+    ) -> (TestClient, PointerWindow) {
         let seat = c.events.seat.as_ref().unwrap();
         seat.get_pointer(&c.queue.handle(), ());
         seat.get_keyboard(&c.queue.handle(), ());
@@ -180,7 +181,14 @@ fn split_clients(
         map_window(&c, &win, *c.events.sizes.last().unwrap());
         c.sync_frames(d, s);
         (c, win)
-    });
+    }
+
+    s.config.animation.enabled = false;
+    alt(s, XKB_KEY_G);
+    let a = TestClient::connect_with_frames(d, s, true);
+    let (mut a, first) = setup(a, d, s);
+    let (b, watch) = TestClient::connect_watched(d, s, true);
+    let (mut b, second) = setup(b, d, s);
     alt(s, XKB_KEY_S);
     alt(s, XKB_KEY_1);
 
@@ -192,7 +200,7 @@ fn split_clients(
         map_window(c, win, (w, h));
         c.sync_frames(d, s);
     }
-    [(a, first), (b, second)]
+    ([(a, first), (b, second)], watch)
 }
 
 struct Menu {
@@ -443,7 +451,7 @@ fn continue_menu(exit: PeerExit) {
 
     let regrab = !matches!(exit, PeerExit::RootOnly);
     let (mut d, mut s) = server();
-    let [(mut a, first), (mut b, second)] = split_clients(&mut d, &mut s);
+    let ([(mut a, first), (mut b, second)], watch) = split_clients(&mut d, &mut s);
     // 两个独立子面分别在菜单首次提交和附着缓冲时撤销角色。
     let q = a.queue.handle();
     let bind = SubcompositorBind::default();
@@ -547,6 +555,8 @@ fn continue_menu(exit: PeerExit) {
     assert!(online(&d, &id_b));
     s.retarget_time = crate::host::RetargetTime::new(|| 15);
     drop((peer_popup, second, b));
+    assert_eq!(watch.peer, id_b);
+    watch.wait(&d);
     d.dispatch_clients(&mut s).unwrap();
     assert!(!online(&d, &id_b));
     assert!(online(&d, &id_a));

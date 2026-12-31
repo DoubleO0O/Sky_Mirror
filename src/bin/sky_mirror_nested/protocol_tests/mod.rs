@@ -1,4 +1,5 @@
 mod content_tests;
+mod initial_configure;
 mod menu_continue;
 mod menu_press;
 mod pointer_time;
@@ -70,6 +71,8 @@ struct ClientEvents {
     repositioned: Vec<u32>,
     configures: usize,
     last_configure: Option<u32>,
+    // 首配测试分别确认客户端实收、ACK 和挂图，其他用例沿用即时 ACK。
+    manual_ack: bool,
     frame_done: Vec<u32>,
     barrier: u32,
 }
@@ -200,7 +203,9 @@ impl Dispatch<xdg_surface::XdgSurface, ()> for ClientEvents {
             }
             state.configures += 1;
             state.last_configure = Some(serial);
-            surface.ack_configure(serial);
+            if !state.manual_ack {
+                surface.ack_configure(serial);
+            }
         }
     }
 }
@@ -361,6 +366,61 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for ClientEvents {
     }
 }
 
+/// 仅在断连测试中保留指定客户的服务端套接字副本，不持有客户端端点。
+struct PeerEof {
+    peer: WlClientId,
+    socket: UnixStream,
+}
+
+impl PeerEof {
+    // 并行测试可能短暂继承客户端端点。drop 返回并不保证零超时派发已经能看到 EOF。
+    fn wait(self, display: &Display<NestedCompositor>) {
+        use smithay::reexports::rustix::{
+            event::{PollFd, PollFlags, poll},
+            io::Errno,
+            net::{RecvFlags, recv},
+        };
+
+        fn ready(fd: &impl AsFd, deadline: Instant, label: &str) -> PollFlags {
+            let mut fds = [PollFd::new(fd, PollFlags::IN)];
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "{label} 等待超时");
+                match poll(&mut fds, Some(&remaining.try_into().unwrap())) {
+                    Err(Errno::INTR) => continue,
+                    Err(e) => panic!("{label} poll 失败: {e}"),
+                    Ok(0) => panic!("{label} 等待超时"),
+                    Ok(_) => {
+                        let flags = fds[0].revents();
+                        assert!(
+                            !flags.intersects(PollFlags::ERR | PollFlags::NVAL),
+                            "{label} 异常: {flags:?}"
+                        );
+                        return flags;
+                    }
+                }
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let flags = ready(&self.socket, deadline, "目标客户 EOF");
+        assert!(flags.intersects(PollFlags::IN | PollFlags::HUP));
+        // 非空缓冲区的零返回才证明 EOF。不能消费、跳过或替客户派发任何残留请求。
+        match recv(
+            &self.socket,
+            &mut [0_u8; 1][..],
+            RecvFlags::PEEK | RecvFlags::DONTWAIT,
+        ) {
+            Ok((_, 0)) => {}
+            Ok(_) => panic!("目标客户仍有未读请求: {:?}", self.peer),
+            Err(e) => panic!("目标客户 EOF 检查失败: {e}"),
+        }
+        // Display 就绪只能作为附加条件，不能单靠另一客户的可读事件判定本端断连。
+        let flags = ready(display, deadline, "Display");
+        assert!(flags.contains(PollFlags::IN) && !flags.contains(PollFlags::HUP));
+    }
+}
+
 struct TestClient {
     conn: Connection,
     server_id: WlClientId,
@@ -379,7 +439,27 @@ impl TestClient {
         state: &mut NestedCompositor,
         observe_frames: bool,
     ) -> Self {
-        let (server, client) = UnixStream::pair().unwrap();
+        Self::from_pair(display, state, observe_frames, UnixStream::pair().unwrap())
+    }
+
+    fn connect_watched(
+        display: &mut Display<NestedCompositor>,
+        state: &mut NestedCompositor,
+        observe_frames: bool,
+    ) -> (Self, PeerEof) {
+        let pair = UnixStream::pair().unwrap();
+        let socket = pair.0.try_clone().unwrap();
+        let client = Self::from_pair(display, state, observe_frames, pair);
+        let peer = client.server_id.clone();
+        (client, PeerEof { peer, socket })
+    }
+
+    fn from_pair(
+        display: &mut Display<NestedCompositor>,
+        state: &mut NestedCompositor,
+        observe_frames: bool,
+        (server, client): (UnixStream, UnixStream),
+    ) -> Self {
         let server_id = display
             .handle()
             .insert_client(server, Arc::new(NestedClientData::default()))
@@ -421,7 +501,10 @@ impl TestClient {
         display: &mut Display<NestedCompositor>,
         state: &mut NestedCompositor,
         peer: &WlClientId,
+        watch: PeerEof,
     ) {
+        assert_eq!(&watch.peer, peer);
+        watch.wait(display);
         display.dispatch_clients(state).unwrap();
         let handle = display.handle().backend_handle();
         assert!(handle.get_client_data(peer.clone()).is_err());
