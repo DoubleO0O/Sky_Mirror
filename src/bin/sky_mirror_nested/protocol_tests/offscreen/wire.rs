@@ -1,4 +1,6 @@
 //! 每端独立的真实 SHM、回调和屏障。只借用原夹具建连、处理配置和读取就绪事件。
+pub(super) mod switch;
+
 use super::*;
 use smithay::reexports::rustix::{
     event::{PollFd, PollFlags, poll},
@@ -19,26 +21,43 @@ enum Side {
     B,
 }
 
+// 同一连接的回调数字编号可以复用，记录图次并同时核对完整代理身份。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Image {
+    A1,
+    B1,
+    B2,
+}
+
+impl Side {
+    fn first(self) -> Image {
+        match self {
+            Self::A => Image::A1,
+            Self::B => Image::B1,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Done {
-    Frame(Side),
+    Frame(Image),
     Sync(Side, usize),
 }
 
 /// 完整累计记录可发现重复回调，不能用覆盖式的最后一个序号代替。
 #[derive(Default)]
 pub(in super::super) struct Trace {
-    releases: Vec<(Side, ClientObject)>,
-    frames: Vec<(Side, ClientObject)>,
+    releases: Vec<(Image, ClientObject)>,
+    frames: Vec<(Image, ClientObject)>,
     syncs: Vec<(Side, usize, ClientObject)>,
 }
 
-impl Dispatch<wl_buffer::WlBuffer, Side> for ClientEvents {
+impl Dispatch<wl_buffer::WlBuffer, Image> for ClientEvents {
     fn event(
         state: &mut Self,
         buffer: &wl_buffer::WlBuffer,
         event: wl_buffer::Event,
-        side: &Side,
+        image: &Image,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
@@ -48,7 +67,7 @@ impl Dispatch<wl_buffer::WlBuffer, Side> for ClientEvents {
             .as_mut()
             .unwrap()
             .releases
-            .push((*side, buffer.id()));
+            .push((*image, buffer.id()));
     }
 }
 
@@ -64,7 +83,7 @@ impl Dispatch<wl_callback::WlCallback, Done> for ClientEvents {
         assert!(matches!(event, wl_callback::Event::Done { .. }));
         let trace = state.offscreen.as_mut().unwrap();
         match *tag {
-            Done::Frame(side) => trace.frames.push((side, cb.id())),
+            Done::Frame(image) => trace.frames.push((image, cb.id())),
             Done::Sync(side, n) => trace.syncs.push((side, n, cb.id())),
         }
     }
@@ -149,16 +168,20 @@ impl Peer {
         assert_eq!(self.client.events.configures, count);
     }
 
-    fn image(&self) -> wl_buffer::WlBuffer {
+    fn image(&self, image: Image) -> wl_buffer::WlBuffer {
         // Wayland XRGB8888 为本机字序，按 u32 写入，标块刻意偏离上下对称轴。
-        let (main, mark): (u32, u32) = match self.side {
-            Side::A => (0xff21_3345, 0xffeb_3111),
-            Side::B => (0xff72_8496, 0xff1a_bd4a),
+        let (main, mark): (u32, u32) = match image {
+            Image::A1 => (0xff21_3345, 0xffeb_3111),
+            Image::B1 => (0xff72_8496, 0xff1a_bd4a),
+            Image::B2 => (0xffc3_d5e7, 0xff2f_58ef),
         };
         let mut bytes = Vec::with_capacity(384 * 284 * 4);
         for y in 0..284 {
             for x in 0..384 {
-                let block = (32..80).contains(&x) && (32..64).contains(&y);
+                let block = match image {
+                    Image::B2 => (272..320).contains(&x) && (192..224).contains(&y),
+                    Image::A1 | Image::B1 => (32..80).contains(&x) && (32..64).contains(&y),
+                };
                 let color = if block { mark } else { main };
                 bytes.extend_from_slice(&color.to_ne_bytes());
             }
@@ -169,17 +192,19 @@ impl Peer {
         let shm = self.client.events.shm.as_ref().unwrap();
         let q = self.client.queue.handle();
         let pool = shm.create_pool(file.as_fd(), bytes.len().try_into().unwrap(), &q, TestPixel);
-        let buffer = pool.create_buffer(0, 384, 284, 1536, wl_shm::Format::Xrgb8888, &q, self.side);
+        let buffer = pool.create_buffer(0, 384, 284, 1536, wl_shm::Format::Xrgb8888, &q, image);
         pool.destroy();
         buffer
     }
 }
 
-/// 每条连接只提交一次图和 frame。保留原代理直至自然断连，不持有服务器端缓冲租约。
+/// 保留原根和首图代理直至自然断连，服务端只记身份，不延长缓冲租约。
 pub(super) struct Window {
     peer: Peer,
     pub(super) id: WindowId,
+    surface: wl_surface::WlSurface,
     root: ObjectId,
+    first_buffer: ObjectId,
     top: ObjectId,
     buffer: wl_buffer::WlBuffer,
     frame: wl_callback::WlCallback,
@@ -211,10 +236,10 @@ impl Window {
         assert_eq!(top.protocol_id(), role.id().protocol_id());
         assert!(w.pending_buffer.is_none() && w.pending_callbacks.is_empty());
 
-        let buffer = peer.image();
+        let buffer = peer.image(side.first());
         surface.attach(Some(&buffer), 0, 0);
         surface.damage(0, 0, 384, 284);
-        let frame = surface.frame(&peer.client.queue.handle(), Done::Frame(side));
+        let frame = surface.frame(&peer.client.queue.handle(), Done::Frame(side.first()));
         surface.commit();
         peer.seal(d, s);
         let w = &s.windows[&id];
@@ -227,7 +252,9 @@ impl Window {
         Self {
             peer,
             id,
+            surface,
             root,
+            first_buffer: w.pending_buffer.as_ref().unwrap().id(),
             top,
             buffer,
             frame,
@@ -249,6 +276,7 @@ impl Window {
     fn pending(&self, s: &NestedCompositor) {
         let w = self.live(s);
         let pixel = w.pending_buffer.as_ref().unwrap();
+        assert_eq!(pixel.id(), self.first_buffer);
         assert!(pixel.is_alive() && pixel.id().same_client_as(&self.root));
         assert_eq!(pixel.id().protocol_id(), self.buffer.id().protocol_id());
         assert!(w.texture.is_none() && w.last_buffer_error.is_none());
@@ -269,14 +297,16 @@ impl Window {
                 s.needs_redraw,
             )
             .unwrap_or_else(|why| panic!("{side:?} {stage:?} {why:?}"));
-        assert_eq!(trace.releases, [(side, self.buffer.id())]);
+        assert_eq!(trace.releases, [(side.first(), self.buffer.id())]);
         match stage {
             Stage::Failed => {
                 let cb = &w.pending_callbacks[0];
                 assert!(cb.is_alive());
                 assert_eq!(cb.id(), self.queued);
             }
-            Stage::Retried => assert_eq!(trace.frames, [(side, self.frame.id())]),
+            Stage::Retried | Stage::Presented => {
+                assert_eq!(trace.frames, [(side.first(), self.frame.id())])
+            }
         }
     }
 }
@@ -322,6 +352,7 @@ pub(super) fn receive(
         w.peer.receive(deadline, |trace| match stage {
             Stage::Failed => !trace.releases.is_empty(),
             Stage::Retried => !trace.frames.is_empty(),
+            Stage::Presented => !trace.releases.is_empty() && !trace.frames.is_empty(),
         });
     }
     // 屏障本身也会驱动服务端，先核实两端原状态，不能让随后的派发修正缺失。
@@ -334,6 +365,25 @@ pub(super) fn receive(
     for w in &*windows {
         w.check(s, stage);
     }
+}
+
+fn placement(b: &Window, s: &NestedCompositor) {
+    b.live(s);
+    assert_eq!(
+        s.current_placements(),
+        [(
+            1,
+            b.id,
+            Rect {
+                x: 408,
+                y: 8,
+                width: 384,
+                height: 284
+            }
+        )]
+    );
+    assert_eq!(s.core.compositor.focus.window, Some(b.id));
+    assert_eq!(s.core.compositor.focus.slot, 1);
 }
 
 fn check_exit(s: &NestedCompositor, ids: [WindowId; 2], survivor: Option<&Window>) {
@@ -362,7 +412,9 @@ fn check_exit(s: &NestedCompositor, ids: [WindowId; 2], survivor: Option<&Window
         survivor.map(|w| w.root.clone())
     );
     if let Some(b) = survivor {
-        let w = b.live(s);
+        // 单次派发后就在原位，不能依赖 finish 或 B 的下一个屏障纠正布局。
+        placement(b, s);
+        let w = &s.windows[&b.id];
         assert!(w.texture.is_some() && w.pending_buffer.is_none());
         assert!(w.pending_callbacks.is_empty() && w.last_buffer_error.is_none());
     }
@@ -383,7 +435,7 @@ fn disconnect(
     let id = leaving.peer.client.server_id.clone();
     let Peer { client, watch, .. } = leaving.peer;
     assert_eq!(watch.peer, id);
-    drop((leaving.buffer, leaving.frame, client));
+    drop((leaving.surface, leaving.buffer, leaving.frame, client));
     let deadline = Instant::now() + Duration::from_secs(2);
     watch.wait(d);
     assert!(Instant::now() < deadline, "服务端等待 EOF 超时");
@@ -396,15 +448,16 @@ fn disconnect(
     check_exit(s, ids, survivor);
 }
 
-pub(super) fn close(
+fn leave_first(
     d: &mut Display<NestedCompositor>,
     s: &mut NestedCompositor,
     mut windows: [Window; 2],
-) {
+    stage: Stage,
+) -> ([WindowId; 2], Window) {
     // 成功后的额外屏障，排净配置 ACK，确认没有迟到的 release 或 done。
     for w in &mut windows {
         w.peer.settle(d, s);
-        w.check(s, Stage::Retried);
+        w.check(s, stage);
     }
     let [a, mut b] = windows;
     let ids = [a.id, b.id];
@@ -414,7 +467,16 @@ pub(super) fn close(
     b.peer.settle(d, s);
     check_exit(s, ids, Some(&b));
     let trace = b.peer.trace();
-    assert_eq!(trace.releases, [(Side::B, b.buffer.id())]);
-    assert_eq!(trace.frames, [(Side::B, b.frame.id())]);
+    assert_eq!(trace.releases, [(Image::B1, b.buffer.id())]);
+    assert_eq!(trace.frames, [(Image::B1, b.frame.id())]);
+    (ids, b)
+}
+
+pub(super) fn close(
+    d: &mut Display<NestedCompositor>,
+    s: &mut NestedCompositor,
+    windows: [Window; 2],
+) {
+    let (ids, b) = leave_first(d, s, windows, Stage::Retried);
     disconnect(d, s, b, ids, None);
 }

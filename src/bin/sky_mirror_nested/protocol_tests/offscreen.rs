@@ -8,6 +8,7 @@
 //!   LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe "$TEST_BIN" --ignored --exact \
 //!   linux_nested::protocol_tests::offscreen::three_frames --test-threads=1 --nocapture
 //! ```
+//! 另一个独立进程只将全名换为 linux_nested::protocol_tests::offscreen::switch_after_disconnect。
 
 mod pixels;
 mod wire;
@@ -28,55 +29,77 @@ pub(super) use wire::Trace;
 
 const CASE: &str = "linux_nested::protocol_tests::offscreen::three_frames";
 
+const SWITCH: &str = "linux_nested::protocol_tests::offscreen::switch_after_disconnect";
+
 #[test]
 fn only_one_exact_ignored_test_can_use_egl() {
-    let args = [CASE, "--ignored", "--exact", "--test-threads=1"];
-    assert!(exclusive(&args));
-    assert!(exclusive(&[
-        "--nocapture",
-        "--exact",
-        "--test-threads=1",
-        CASE,
-        "--ignored"
-    ]));
-    for i in 0..args.len() {
-        let mut missing = args.to_vec();
-        missing.remove(i);
-        assert!(!exclusive(&missing));
-        let mut duplicate = args.to_vec();
-        duplicate.push(args[i]);
-        assert!(!exclusive(&duplicate));
+    for (case, other) in [(CASE, SWITCH), (SWITCH, CASE)] {
+        let args = [case, "--ignored", "--exact", "--test-threads=1"];
+        assert!(exclusive(case, &args));
+        assert!(exclusive(
+            case,
+            &[
+                "--nocapture",
+                "--exact",
+                "--test-threads=1",
+                case,
+                "--ignored"
+            ]
+        ));
+        for i in 0..args.len() {
+            let mut missing = args.to_vec();
+            missing.remove(i);
+            assert!(!exclusive(case, &missing));
+            let mut duplicate = args.to_vec();
+            duplicate.push(args[i]);
+            assert!(!exclusive(case, &duplicate));
+        }
+        for extra in [
+            "--include-ignored",
+            "another_case",
+            "--test-threads=2",
+            "--skip",
+            "",
+        ] {
+            let mut more = args.to_vec();
+            more.push(extra);
+            assert!(!exclusive(case, &more));
+        }
+        assert!(!exclusive(
+            case,
+            &[case, "--include-ignored", "--exact", "--test-threads=1"]
+        ));
+        assert!(!exclusive(
+            case,
+            &[
+                case,
+                "--ignored",
+                "--exact",
+                "--test-threads=1",
+                "--nocapture",
+                "--nocapture"
+            ]
+        ));
+        for name in [
+            other,
+            "linux_nested::protocol_tests::offscreen",
+            "switch_after_disconnect",
+        ] {
+            assert!(!exclusive(
+                case,
+                &[name, "--ignored", "--exact", "--test-threads=1"]
+            ));
+        }
+        assert!(!exclusive(
+            case,
+            &[case, other, "--ignored", "--exact", "--test-threads=1"]
+        ));
     }
-    for extra in [
-        "--include-ignored",
-        "another_case",
-        "--test-threads=2",
-        "--skip",
-        "",
-    ] {
-        let mut more = args.to_vec();
-        more.push(extra);
-        assert!(!exclusive(&more));
-    }
-    assert!(!exclusive(&[
-        CASE,
-        "--include-ignored",
-        "--exact",
-        "--test-threads=1"
-    ]));
-    assert!(!exclusive(&[
-        CASE,
-        "--ignored",
-        "--exact",
-        "--test-threads=1",
-        "--nocapture",
-        "--nocapture"
-    ]));
 }
 
 // 唯一允许的可选项不改变筛选。不能依赖环境线程数或子串匹配。
-fn exclusive(args: &[&str]) -> bool {
-    let mut allowed = vec![CASE, "--ignored", "--exact", "--test-threads=1"];
+fn exclusive(case: &str, args: &[&str]) -> bool {
+    let mut allowed = vec![case, "--ignored", "--exact", "--test-threads=1"];
     if args.contains(&"--nocapture") {
         allowed.push("--nocapture");
     }
@@ -102,6 +125,7 @@ fn failed_submit_distinguishes_early_done_from_lost_damage() {
 enum Stage {
     Failed,
     Retried,
+    Presented,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -120,21 +144,21 @@ impl Stage {
             Self::Failed if done != 0 => Err(EarlyDone),
             Self::Failed if queued != 1 => Err(Queue),
             Self::Failed if !dirty => Err(EarlyClean),
-            Self::Retried if done != 1 => Err(DoneCount),
-            Self::Retried if queued != 0 => Err(Queue),
-            Self::Retried if dirty => Err(StillDirty),
+            Self::Retried | Self::Presented if done != 1 => Err(DoneCount),
+            Self::Retried | Self::Presented if queued != 0 => Err(Queue),
+            Self::Retried | Self::Presented if dirty => Err(StillDirty),
             _ => Ok(()),
         }
     }
 }
 
-fn require_isolation() {
+fn require_isolation(case: &str) {
     use std::{env, os::unix::fs::MetadataExt};
     static USED: AtomicBool = AtomicBool::new(false);
 
     let args: Vec<_> = env::args().skip(1).collect();
     assert!(
-        exclusive(&args.iter().map(String::as_str).collect::<Vec<_>>()),
+        exclusive(case, &args.iter().map(String::as_str).collect::<Vec<_>>()),
         "离屏测试须以唯一全名 --exact --ignored --test-threads=1 独占进程"
     );
     assert!(
@@ -187,7 +211,17 @@ fn require_isolation() {
 #[test]
 #[ignore = "需单独进程、无显示和设备、私有目录及 Mesa surfaceless llvmpipe"]
 fn three_frames() {
-    require_isolation();
+    software(CASE, exercise);
+}
+
+#[test]
+#[ignore = "需单独进程、无显示和设备、私有目录及 Mesa surfaceless llvmpipe"]
+fn switch_after_disconnect() {
+    software(SWITCH, wire::switch::exercise);
+}
+
+fn software(case: &str, run_case: fn(&mut GlesRenderer)) {
+    require_isolation(case);
     // SAFETY: 专用单项进程和不可重置的入口守卫已核。仅 Smithay 取得此
     // surfaceless display，没有外部创建者或提前 eglTerminate 的别名。
     let display = unsafe { EGLDisplay::new(EGLSurfacelessDisplay) }.expect("surfaceless EGL");
@@ -220,7 +254,7 @@ fn three_frames() {
             .unwrap();
         eprintln!("EGL software={software}, GL_RENDERER={name}");
         assert_eq!(name.split_whitespace().next(), Some("llvmpipe"));
-        exercise(&mut renderer);
+        run_case(&mut renderer);
     }));
     if let Err(err) = renderer.cleanup_texture_cache() {
         if run.is_ok() {
@@ -236,7 +270,7 @@ fn three_frames() {
 }
 
 // 锁版 GLES 用 4 字节像素紧排读回。只有驱动明确拒绝首选格式才能换用另一种。
-fn readback(renderer: &mut GlesRenderer, target: &GlesTarget<'_>, scene: Scene) -> Vec<[u8; 3]> {
+fn readback(renderer: &mut GlesRenderer, target: &GlesTarget<'_>) -> Vec<[u8; 3]> {
     let region = Rectangle::from_size((800, 600).into());
     let (mapping, requested) = match renderer.copy_framebuffer(target, region, Fourcc::Abgr8888) {
         Ok(mapping) => (mapping, Fourcc::Abgr8888),
@@ -259,7 +293,7 @@ fn readback(renderer: &mut GlesRenderer, target: &GlesTarget<'_>, scene: Scene) 
         pixels::STRIDE,
         bytes.len()
     );
-    pixels::decode(bytes, pixels::STRIDE, format, flip, scene).unwrap()
+    pixels::unpack(bytes, pixels::STRIDE, format, flip).unwrap()
 }
 
 // paint_scene 已执行真实导入、绘制和 finish。保持原批次，读回后直接交还，
@@ -280,7 +314,8 @@ fn draw(
     assert_eq!(batch.roots.len(), expected.len());
     assert!(expected.iter().all(|id| batch.roots.contains(id)));
     assert!(batch.changes.invalid.is_empty());
-    let image = readback(renderer, target, scene);
+    let image = readback(renderer, target);
+    pixels::check(&image, scene).unwrap();
     let result = s.complete_frame(batch, submitted);
     (image, result)
 }
