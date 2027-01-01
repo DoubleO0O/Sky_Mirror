@@ -166,6 +166,18 @@ impl CompositorState {
         LayoutEngine::compute_workspace_with_focus(workspace, Some(self.focus.slot), output)
     }
 
+    /// 按当前布局的可见顺序查找指定槽，只为命中项计算矩形，不校准焦点。
+    pub(crate) fn visible_slot_placement(
+        &self,
+        slot: u8,
+        output: OutputSize,
+    ) -> Option<WindowPlacement> {
+        let ws = self.current_workspace()?;
+        let target = LayoutEngine::visible_windows(ws, Some(self.focus.slot))
+            .find(|&(visible_slot, _)| visible_slot == slot)?;
+        Some(LayoutEngine::placement(ws, output, target))
+    }
+
     /// 在向客户端同步布局前，以本次实际显示的窗口校准焦点。
     ///
     /// 普通槽位导航只关心是否有窗口，分屏却可能隐藏整个非空槽位。
@@ -1979,6 +1991,14 @@ mod tests {
         let result = state.layout_and_stack_summaries(output);
         assert_eq!(result.0, state.compositor.current_layout(output));
         assert_eq!(result.1, state.fixed_slot_stack_summaries());
+        for slot in [0, 1, 2, 3, u8::MAX] {
+            let expected = result.0.iter().find(|p| p.slot == slot).copied();
+            assert_eq!(
+                state.compositor.visible_slot_placement(slot, output),
+                expected,
+                "slot {slot}"
+            );
+        }
         result
     }
 
@@ -2037,6 +2057,12 @@ mod tests {
         assert_eq!(summaries.map(|s| s.slot), [2, 1, 0, 3]);
         assert!(summaries.iter().all(|s| !s.is_focused));
 
+        assert_ne!(output, state.compositor.current_output_size());
+        state.compositor.focus.slot = 1;
+        let (focused, _) = checked_paint_query(&state, output);
+        assert_eq!((focused[0].slot, focused[0].window), (1, 2));
+        assert_eq!(state.compositor.focus.window, None);
+
         state.compositor.focus.slot = 3;
         let (fallback, _) = checked_paint_query(&state, output);
         assert_eq!((fallback[0].slot, fallback[0].window), (2, 3));
@@ -2091,6 +2117,13 @@ mod tests {
         assert_eq!((grid[3].slot, grid[3].window), (3, 11));
         let rect = grid[3].rect;
         assert_eq!((rect.x, rect.y, rect.width, rect.height), (8, 4, 9, 5));
+
+        let flip = state
+            .cycle_focused_stack(StackCycleDirection::Next)
+            .unwrap();
+        assert_eq!((flip.slot, flip.from_window, flip.to_window), (3, 11, 12));
+        let (after, _) = checked_paint_query(&state, output);
+        assert_eq!((after[3].window, after[3].rect), (12, rect));
     }
 
     /// 验证 State 摘要会标记当前焦点 stack，并暴露 active window 与总数。

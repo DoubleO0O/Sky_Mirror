@@ -1846,6 +1846,8 @@ fn frame_callbacks_keep_four_flips_inline_without_truncating_extra_layers() {
 fn unmapped_flip_endpoint_stays_out_until_new_buffer() {
     let (mut display, mut state) = server();
     state.config.animation.enabled = true;
+    state.config.theme.slot_gap_px = 6;
+    state.flip_style = CardFlipStyle::CardDeck;
     alt(&mut state, XKB_KEY_G);
     let mut client = TestClient::connect(&mut display, &mut state);
     let qh = client.queue.handle();
@@ -1875,6 +1877,11 @@ fn unmapped_flip_endpoint_stays_out_until_new_buffer() {
     };
     alt(&mut state, XKB_KEY_J);
     check(&state, first, 2);
+    // 首拍的入场偏移取自翻卡时的目标尺寸。Grid 的 400×300 每边内缩 6。
+    let cards = state.anim.sample_slot_cards(0, first, AnimRect::default());
+    let incoming = cards.iter().find(|card| card.window_id == first).unwrap();
+    assert_eq!(incoming.offset_x, 388.0 * 0.14);
+    assert_eq!(incoming.offset_y, 288.0 * 0.22);
     let before = state.visit_frame_cards(&state.current_placements(), |_| {});
     let root = before.iter().find(|r| r.window == first).unwrap();
     let (generation, count) = root.prefix.as_ref().unwrap();
