@@ -337,7 +337,11 @@ fn paint(
         .unwrap();
     let count = batch.roots.len();
     assert_eq!(count, roots.len());
-    assert!(roots.iter().all(|id| batch.roots.contains(id)));
+    assert!(
+        roots
+            .iter()
+            .all(|id| batch.roots.iter().any(|r| r.window == *id))
+    );
     assert!(batch.changes.invalid.is_empty());
     let image = readback(renderer, &target);
     step.check(&image).unwrap();

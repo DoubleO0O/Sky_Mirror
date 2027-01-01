@@ -328,7 +328,11 @@ fn draw(
     };
     let batch = s.paint_scene(renderer, target, (800, 600).into()).unwrap();
     assert_eq!(batch.roots.len(), expected.len());
-    assert!(expected.iter().all(|id| batch.roots.contains(id)));
+    assert!(
+        expected
+            .iter()
+            .all(|id| batch.roots.iter().any(|r| r.window == *id))
+    );
     assert!(batch.changes.invalid.is_empty());
     let image = readback(renderer, target);
     pixels::check(&image, scene).unwrap();

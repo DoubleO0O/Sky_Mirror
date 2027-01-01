@@ -6,6 +6,7 @@ mod menu_press;
 mod offscreen;
 mod pointer_time;
 mod reposition;
+mod root_frames;
 mod selection_disconnect;
 use super::*;
 use crate::core::session::{SessionState, workspace_from_session};
@@ -1203,6 +1204,78 @@ fn frame_callbacks_wait_for_visible_slot_without_new_commit() {
 }
 
 #[test]
+fn root_frame_completes_only_the_captured_prefix() {
+    let (mut d, mut s) = server();
+    s.config.animation.enabled = false;
+    let mut c = TestClient::connect(&mut d, &mut s);
+    let (surface, _xdg, _top) = c.frame_window(&mut d, &mut s);
+    let id = s.core.compositor.focus.window.unwrap();
+    let capture = |s: &NestedCompositor, expected: usize| {
+        let mut layers = Vec::new();
+        let batch = s.visit_frame_cards(&s.current_placements(), |card| {
+            layers.push((card.window_id, card.opacity));
+        });
+        assert_eq!(layers, [(id, 1.0)]);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(s.windows[&id].pending_callbacks.len(), expected);
+        batch
+    };
+
+    // 同一根连续挂图，采样之后的第二批请求不能借第一帧完成。
+    let first = c.test_pixel();
+    surface.attach(Some(&first), 0, 0);
+    c.request_frames(&surface, &[101, 102]);
+    assert!(c.sync_frames(&mut d, &mut s).is_empty());
+    let batch = capture(&s, 2);
+    let next = c.test_pixel();
+    surface.attach(Some(&next), 0, 0);
+    c.request_frames(&surface, &[201, 202]);
+    assert!(c.sync_frames(&mut d, &mut s).is_empty());
+    assert_eq!(s.windows[&id].pending_callbacks.len(), 4);
+    s.complete_frame(batch, Ok(())).unwrap();
+    assert_eq!(c.sync_frames(&mut d, &mut s), [101, 102]);
+    assert_eq!(s.windows[&id].pending_callbacks.len(), 2);
+    // 只驱动采样及模拟提交成功，不依赖事件循环自动重绘。
+    assert_eq!(submitted_frame(&mut s), [(id, 1.0)]);
+    assert_eq!(c.sync_frames(&mut d, &mut s), [201, 202]);
+
+    let empty = capture(&s, 0);
+    c.request_frames(&surface, &[301]);
+    assert!(c.sync_frames(&mut d, &mut s).is_empty());
+    s.complete_frame(empty, Ok(())).unwrap();
+    assert!(c.sync_frames(&mut d, &mut s).is_empty());
+
+    // 同一角色完成解映、空交、配置确认及重挂，旧批已无资格，请求仍在。
+    let stale = capture(&s, 1);
+    let before = c.events.configures;
+    surface.attach(None, 0, 0);
+    surface.commit();
+    assert!(c.sync_frames(&mut d, &mut s).is_empty());
+    assert!(s.windows[&id].explicitly_unmapped);
+    assert_eq!(c.events.configures, before);
+    surface.commit();
+    assert!(c.sync_frames(&mut d, &mut s).is_empty());
+    assert_eq!(c.events.configures, before + 1);
+    assert!(c.sync_frames(&mut d, &mut s).is_empty());
+    let remap = c.test_pixel();
+    surface.attach(Some(&remap), 0, 0);
+    c.request_frames(&surface, &[302]);
+    assert!(c.sync_frames(&mut d, &mut s).is_empty());
+    assert_eq!(s.core.compositor.focus.window, Some(id));
+    assert!(!s.windows[&id].explicitly_unmapped);
+    assert!(s.windows[&id].pending_buffer.is_some());
+    assert_eq!(s.windows[&id].pending_callbacks.len(), 2);
+    s.complete_frame(stale, Ok(())).unwrap();
+    assert!(c.sync_frames(&mut d, &mut s).is_empty());
+    assert_eq!(s.windows[&id].pending_callbacks.len(), 2);
+    assert_eq!(submitted_frame(&mut s), [(id, 1.0)]);
+    assert_eq!(c.sync_frames(&mut d, &mut s), [301, 302]);
+    assert!(s.windows[&id].pending_callbacks.is_empty());
+    submitted_frame(&mut s);
+    assert!(c.sync_frames(&mut d, &mut s).is_empty());
+}
+
+#[test]
 fn frame_callbacks_survive_failed_submit_before_first_buffer() {
     use smithay::backend::SwapBuffersError::AlreadySwapped;
     let (mut d, mut s) = server();
@@ -1630,6 +1703,27 @@ fn frame_callbacks_wait_for_reattach_and_do_not_transfer_on_destroy() {
     submitted_frame(&mut s);
     assert!(c.sync_frames(&mut d, &mut s).is_empty());
     assert_eq!(s.windows[&id].pending_callbacks.len(), 2);
+    // 上一帧已完成。保留解映期间采样的这一批，跨过重挂后再提交成功。
+    let pending = |s: &NestedCompositor| {
+        let w = &s.windows[&id];
+        let [first, second] = w.pending_callbacks.as_slice() else {
+            panic!("应保留两个原回调");
+        };
+        assert!(first.is_alive() && second.is_alive());
+        assert_ne!(first.id(), second.id());
+        (
+            w.toplevel.wl_surface().id(),
+            w.toplevel.xdg_toplevel().id(),
+            [first.id(), second.id()],
+        )
+    };
+    let original = pending(&s);
+    assert!(s.windows[&id].explicitly_unmapped);
+    let gap = s.visit_frame_cards(&s.current_placements(), |_| {});
+    assert_eq!(gap.len(), 1);
+    assert_eq!(gap[0].window, id);
+    assert!(gap[0].prefix.is_none());
+    assert_eq!(pending(&s), original);
     // 由实际尺寸改变触发新的 configure，确认 ack 后再重挂。
     let serial = c.events.last_configure.unwrap();
     s.resize_host((1000, 700).into());
@@ -1640,8 +1734,16 @@ fn frame_callbacks_wait_for_reattach_and_do_not_transfer_on_destroy() {
     a.0.commit();
     assert!(c.sync_frames(&mut d, &mut s).is_empty());
     assert!(s.windows[&id].pending_buffer.is_some());
+    assert!(!s.windows[&id].explicitly_unmapped);
+    assert_eq!(pending(&s), original);
+    s.complete_frame(gap, Ok(())).unwrap();
+    assert!(c.sync_frames(&mut d, &mut s).is_empty());
+    assert!(c.sync_frames(&mut d, &mut s).is_empty());
+    assert_eq!(pending(&s), original);
     submitted_frame(&mut s);
     assert_eq!(c.sync_frames(&mut d, &mut s), [101, 102]);
+    assert!(s.windows[&id].pending_callbacks.is_empty());
+    assert!(c.sync_frames(&mut d, &mut s).is_empty());
 
     let b = c.frame_window(&mut d, &mut s);
     assert!(s.core.move_focused_window_to_slot(0));
@@ -1699,7 +1801,7 @@ fn frame_sampling_uses_active_layout_only_for_missing_rects() {
         // 帧内缺失的离场矩形跟随活动窗插值，公开接口仍按调用方指定的原始矩形回退。
         let mut layers = Vec::new();
         let ids = s.visit_frame_cards(&[(0, 2, raw)], |c| layers.push((c.window_id, c.rect.x)));
-        assert_eq!(ids.as_slice(), &[2, 1]);
+        assert!(ids.iter().map(|r| r.window).eq([2, 1]));
         assert_eq!(layers, [(1, expected_x), (2, 112.0)]);
         let public = s.anim.sample_slot_cards(0, 2, goal);
         assert_eq!(public[0].rect.x, outgoing.map_or(128.0, |_| expected_x));
@@ -1735,8 +1837,8 @@ fn frame_callbacks_keep_four_flips_inline_without_truncating_extra_layers() {
         if count == 4 {
             assert!(!ids.spilled());
         }
-        ids.sort_unstable();
-        assert!(ids.into_iter().eq(1..=2 * count as u64));
+        ids.sort_unstable_by_key(|r| r.window);
+        assert!(ids.into_iter().map(|r| r.window).eq(1..=2 * count as u64));
     }
 }
 
@@ -1773,11 +1875,20 @@ fn unmapped_flip_endpoint_stays_out_until_new_buffer() {
     };
     alt(&mut state, XKB_KEY_J);
     check(&state, first, 2);
+    let before = state.visit_frame_cards(&state.current_placements(), |_| {});
+    let root = before.iter().find(|r| r.window == first).unwrap();
+    let (generation, count) = root.prefix.as_ref().unwrap();
+    assert_eq!((*count, generation.strong_count()), (0, 1));
     surface.attach(None, 0, 0);
     surface.commit();
     client.pump(&mut display, &mut state);
     assert!(state.windows[&first].pending_buffer.is_none());
     check(&state, first, 1);
+    assert_eq!(generation.strong_count(), 0);
+    drop(before);
+    let gap = state.visit_frame_cards(&state.current_placements(), |_| {});
+    assert!(gap.iter().any(|r| r.window == first && r.prefix.is_none()));
+    drop(gap);
 
     // 空提交不代表重挂。翻出、翻回都应正常选卡，但不生成失效过渡。
     surface.commit();
