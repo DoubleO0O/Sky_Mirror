@@ -61,6 +61,7 @@ mod linux_nested {
         collections::{HashMap, HashSet},
         io::{self, ErrorKind, Write},
         path::{Path, PathBuf},
+        rc::Rc,
         sync::Arc,
         time::{Duration, Instant},
     };
@@ -396,8 +397,14 @@ mod linux_nested {
         }
     }
 
+    struct RootRecipient {
+        window: WindowId,
+        // 采样到的卡片可能没有可用根。零请求的有效根仍保留本次资格。
+        prefix: Option<(std::rc::Weak<()>, usize)>,
+    }
+
     // 四槽各两层可内联保存；更多接收者仍可扩容，不截断过渡。
-    type FrameRecipients = SmallVec<[WindowId; 8]>;
+    type FrameRecipients = SmallVec<[RootRecipient; 8]>;
 
     /// 单个已接入客户端窗口在合成器侧的运行时资源。
     struct ManagedWindow {
@@ -414,6 +421,8 @@ mod linux_nested {
         remap_armed: bool,
         texture: Option<GlesTexture>,
         last_buffer_error: Option<String>,
+        // 由当前角色独持。显式解映撤销旧帧资格，普通换图不换代。
+        frame_generation: Rc<()>,
         pending_callbacks: Vec<WlCallback>,
         last_configured_size: Option<(i32, i32)>,
         last_configured_activated: Option<bool>,
@@ -2213,9 +2222,18 @@ mod linux_nested {
         ) -> FrameRecipients {
             let mut recipients = FrameRecipients::new();
             let mut include = |id| {
-                if !recipients.contains(&id) {
-                    recipients.push(id);
+                if recipients.iter().any(|r| r.window == id) {
+                    return;
                 }
+                let prefix = self
+                    .windows
+                    .get(&id)
+                    .filter(|w| !w.explicitly_unmapped)
+                    .map(|w| {
+                        let count = w.pending_callbacks.len();
+                        (Rc::downgrade(&w.frame_generation), count)
+                    });
+                recipients.push(RootRecipient { window: id, prefix });
             };
             for (slot, active_win, raw_rect) in placements {
                 include(*active_win);
@@ -2261,17 +2279,23 @@ mod linux_nested {
                 self.content_changed(&[]);
             }
             batch.complete_children(elapsed_ms);
-            for id in batch.roots {
-                let Some(managed) = self.windows.get_mut(&id) else {
+            // 同一时刻只允许一批在途，采样后同根的队列只会追加。
+            for root in batch.roots {
+                let Some((generation, count)) = root.prefix else {
                     continue;
                 };
-                if managed.explicitly_unmapped
+                let Some(managed) = self.windows.get_mut(&root.window) else {
+                    continue;
+                };
+                if !generation.ptr_eq(&Rc::downgrade(&managed.frame_generation))
+                    || count > managed.pending_callbacks.len()
+                    || managed.explicitly_unmapped
                     || !managed.toplevel.alive()
                     || !managed.toplevel.wl_surface().is_alive()
                 {
                     continue;
                 }
-                for cb in managed.pending_callbacks.drain(..) {
+                for cb in managed.pending_callbacks.drain(..count) {
                     cb.done(elapsed_ms);
                     if smoke_evidence_enabled() {
                         println!(
@@ -2573,6 +2597,9 @@ mod linux_nested {
                             }
                         }
                         BufferAssignment::Removed => {
+                            if !was_unmapped {
+                                managed.frame_generation = Rc::new(());
+                            }
                             managed.explicitly_unmapped = true;
                             self.anim.cancel_flips_for_window(win_id);
                             if let Some(old) = managed.pending_buffer.take() {
@@ -2708,6 +2735,7 @@ mod linux_nested {
                     remap_armed: false,
                     texture: None,
                     last_buffer_error: None,
+                    frame_generation: Rc::new(()),
                     pending_callbacks: Vec::new(),
                     last_configured_size: None,
                     last_configured_activated: None,

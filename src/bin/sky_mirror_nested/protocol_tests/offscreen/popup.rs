@@ -77,7 +77,13 @@ pub(super) fn exercise(renderer: &mut GlesRenderer) {
 
         let batch = s.paint_scene(renderer, &mut target, size).unwrap();
         let roots = if phase == Hidden { &ids[..1] } else { &ids[..] };
-        assert_eq!(batch.roots.as_slice(), roots);
+        assert!(
+            batch
+                .roots
+                .iter()
+                .map(|r| r.window)
+                .eq(roots.iter().copied())
+        );
         assert!(batch.changes.invalid.is_empty());
         let tex = imported(s, right);
         let original = first.get_or_insert_with(|| (*tex).clone());
