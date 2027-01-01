@@ -11,6 +11,7 @@
 //! 另一个独立进程只将全名换为 linux_nested::protocol_tests::offscreen::switch_after_disconnect。
 
 mod pixels;
+mod popup;
 mod wire;
 
 use super::*;
@@ -30,10 +31,18 @@ pub(super) use wire::Trace;
 const CASE: &str = "linux_nested::protocol_tests::offscreen::three_frames";
 
 const SWITCH: &str = "linux_nested::protocol_tests::offscreen::switch_after_disconnect";
+const REPOSITION: &str = "linux_nested::protocol_tests::offscreen::reposition_after_import";
 
 #[test]
 fn only_one_exact_ignored_test_can_use_egl() {
-    for (case, other) in [(CASE, SWITCH), (SWITCH, CASE)] {
+    for (case, other) in [
+        (CASE, SWITCH),
+        (SWITCH, CASE),
+        (REPOSITION, CASE),
+        (REPOSITION, SWITCH),
+        (CASE, REPOSITION),
+        (SWITCH, REPOSITION),
+    ] {
         let args = [case, "--ignored", "--exact", "--test-threads=1"];
         assert!(exclusive(case, &args));
         assert!(exclusive(
@@ -84,6 +93,7 @@ fn only_one_exact_ignored_test_can_use_egl() {
             other,
             "linux_nested::protocol_tests::offscreen",
             "switch_after_disconnect",
+            "reposition_after_import",
         ] {
             assert!(!exclusive(
                 case,
@@ -218,6 +228,12 @@ fn three_frames() {
 #[ignore = "需单独进程、无显示和设备、私有目录及 Mesa surfaceless llvmpipe"]
 fn switch_after_disconnect() {
     software(SWITCH, wire::switch::exercise);
+}
+
+#[test]
+#[ignore = "需单独进程、无显示和设备、私有目录及 Mesa surfaceless llvmpipe"]
+fn reposition_after_import() {
+    software(REPOSITION, popup::exercise);
 }
 
 fn software(case: &str, run_case: fn(&mut GlesRenderer)) {

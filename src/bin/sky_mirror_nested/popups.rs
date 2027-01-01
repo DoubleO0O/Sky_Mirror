@@ -868,6 +868,81 @@ impl NestedCompositor {
         });
     }
 
+    // 栈下的根必须在当前区唯一归属，且同一槽的另一栈顶确在本轮布局中。
+    fn behind_placed_top(ws: &Workspace, id: WindowId, placed: &[(u8, WindowId, Rect)]) -> bool {
+        use crate::core::workspace::SlotContent;
+        let mut owner = None;
+        for slot in &ws.slots {
+            let members = match &slot.content {
+                SlotContent::Empty => continue,
+                SlotContent::Single(one) => std::slice::from_ref(one),
+                SlotContent::Stack(stack) => stack.windows.as_slice(),
+            };
+            for &member in members {
+                if member == id && owner.replace(slot).is_some() {
+                    return false;
+                }
+            }
+        }
+        let Some(slot) = owner else {
+            return false;
+        };
+        let SlotContent::Stack(stack) = &slot.content else {
+            return false;
+        };
+        if ws.slots.iter().filter(|other| other.id == slot.id).count() != 1 {
+            return false;
+        }
+        stack
+            .active_window()
+            .is_some_and(|top| top != id && placed.iter().any(|p| p.0 == slot.id && p.1 == top))
+    }
+
+    // 直接弹窗在初次定位后才登记，申请过抓取即移除。
+    fn mapped_hidden_popup(
+        &self,
+        id: WindowId,
+        surface: &PopupSurface,
+        placed: &[(u8, WindowId, Rect)],
+    ) -> bool {
+        use smithay::wayland::shell::xdg::XdgPopupSurfaceData;
+        let Some(w) = self.windows.get(&id) else {
+            return false;
+        };
+        let Some(origin) = w.direct_popups.get(&surface.xdg_popup().id()) else {
+            return false;
+        };
+        // 根由本端接管缓冲，导入后只留纹理。弹窗由 Smithay 管理，click_owner
+        // 同时检查其缓冲视图、管理树和可发布的未解映父根，不要求父根持有焦点。
+        surface.alive()
+            && origin.owner == id
+            && w.window_id == id
+            && self.toplevel_to_window.get(&w.toplevel.xdg_toplevel().id()) == Some(&id)
+            && origin.matches(surface)
+            && same_object(origin.parent.xdg_toplevel(), w.toplevel.xdg_toplevel())
+            && w.initial.is_none()
+            && w.remap_armed
+            && w.last_buffer_error.is_none()
+            && (w.pending_buffer.as_ref().is_some_and(|b| b.is_alive()) || w.texture.is_some())
+            && self.core.registry.is_alive(id)
+            && self.core.compositor.current_workspace().is_some_and(|ws| {
+                ws.slots
+                    .iter()
+                    .any(|slot| ws.slot_window(slot.id) == Some(id))
+                    || Self::behind_placed_top(ws, id, placed)
+            })
+            && self.click_owner(surface.wl_surface()) == Some(id)
+            && with_states(surface.wl_surface(), |states| {
+                states
+                    .data_map
+                    .get::<XdgPopupSurfaceData>()
+                    .and_then(|data| data.lock().ok())
+                    .is_some_and(|role| {
+                        role.initial_configure_sent && role.current_serial.is_some()
+                    })
+            })
+    }
+
     /// xdg_positioner 坐标以父窗口的 window_geometry 原点为准。
     /// 使用整个输出作为可调整区域，菜单可以越过分屏边界。
     pub(super) fn position_popup(&self, surface: &PopupSurface, positioner: PositionerState) {
@@ -878,11 +953,18 @@ impl NestedCompositor {
         let Some(&id) = self.surface_to_window.get(&root.id()) else {
             return;
         };
-        let Some((_, _, rect)) = self
-            .current_placements()
-            .into_iter()
-            .find(|(_, w, _)| *w == id)
-        else {
+        let placed = self.current_placements();
+        let Some((_, _, rect)) = placed.iter().copied().find(|(_, w, _)| *w == id) else {
+            // 无调整且不随父窗变化时只需父窗局部坐标，隐藏时没有可用的输出边界。
+            if positioner.constraint_adjustment.is_empty()
+                && !positioner.reactive
+                && self.mapped_hidden_popup(id, surface, &placed)
+            {
+                surface.with_pending_state(|pending| {
+                    pending.positioner = positioner;
+                    pending.geometry = positioner.get_geometry();
+                });
+            }
             return;
         };
         let parent = window_origin(&root, rect) + get_popup_toplevel_coords(&kind);
