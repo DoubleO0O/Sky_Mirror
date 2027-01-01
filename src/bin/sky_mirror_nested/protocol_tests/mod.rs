@@ -5,6 +5,7 @@ mod menu_press;
 #[cfg(target_os = "linux")]
 mod offscreen;
 mod pointer_time;
+mod reposition;
 mod selection_disconnect;
 use super::*;
 use crate::core::session::{SessionState, workspace_from_session};
@@ -71,6 +72,7 @@ struct ClientEvents {
     popup_geometry: Vec<(i32, i32, i32, i32)>,
     popup_done: usize,
     repositioned: Vec<u32>,
+    popup_wire: Vec<reposition::Wire>,
     configures: usize,
     last_configure: Option<u32>,
     // 首配测试分别确认客户端实收、ACK 和挂图，其他用例沿用即时 ACK。
