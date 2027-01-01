@@ -21,6 +21,8 @@ use std::{
     time::Duration,
 };
 
+mod rename;
+
 const CASE: &str = "SM_TEST_SESSION_ACQUIRE";
 
 fn mkdir(dir: &Path) {
