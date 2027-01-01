@@ -1,4 +1,5 @@
 //! 只跟踪本例的两个角色对象。父窗仍用原夹具自动 ACK。
+mod reactive;
 mod stack;
 use super::*;
 use smithay::{
