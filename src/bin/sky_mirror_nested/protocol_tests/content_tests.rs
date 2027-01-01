@@ -586,6 +586,110 @@ fn popup_child_with_size(
 }
 
 #[test]
+fn popup_child_retry_respects_parent_commit() {
+    use smithay::{
+        backend::{
+            SwapBuffersError::AlreadySwapped,
+            renderer::{element::Element, test::DummyRenderer},
+        },
+        wayland::compositor::{get_parent, is_sync_subsurface},
+    };
+    use wayland_client::Proxy;
+
+    let (mut t, menu, _role) = popup_child();
+    let q = t.c.queue.handle();
+    let [popup] = t.s.xdg_shell_state.popup_surfaces() else {
+        panic!("应恰有一层弹窗");
+    };
+    let parent = popup.wl_surface().clone();
+    let child = server_child(&parent);
+    assert_eq!(child.client().unwrap().id(), t.c.server_id);
+    assert!(parent.id().same_client_as(&child.id()));
+    assert_eq!(parent.id().protocol_id(), menu.id().protocol_id());
+    assert_eq!(child.id().protocol_id(), t.x.id().protocol_id());
+
+    let settle = |t: &mut Tree, expected: &[u32]| {
+        assert_eq!(t.sync(), expected);
+        assert!(t.sync().is_empty());
+        assert_eq!(t.c.events.popup_done, 0);
+        assert_eq!(get_parent(&child).as_ref(), Some(&parent));
+        assert!(is_sync_subsurface(&child));
+    };
+    // 仅借读 Smithay 当前帧请求，不从子面的任何队列取走回调。
+    let current = || {
+        with_states(&child, |st| {
+            let mut attrs = st.cached_state.get::<SurfaceAttributes>();
+            match attrs.current().frame_callbacks.as_slice() {
+                [] => None,
+                [cb] => {
+                    assert!(cb.is_alive() && cb.id().same_client_as(&child.id()));
+                    Some(cb.id())
+                }
+                _ => panic!("同步子面混入了其他回调"),
+            }
+        })
+    };
+    let submit = |t: &mut Tree, expected: Option<&ObjectId>, result| {
+        let placements = t.s.current_placements();
+        let elements = t.s.popup_elements(&mut DummyRenderer, &placements);
+        // 唯一弹层的最前元素就是子面，完全落在输出内，前方没有遮挡。
+        let [front, back] = elements.as_slice() else {
+            panic!("应恰有子面和弹层父面两个元素");
+        };
+        assert_eq!(front.id(), &Id::from_wayland_resource(&child));
+        assert_eq!(back.id(), &Id::from_wayland_resource(&parent));
+        assert_eq!(front.alpha(), 1.0);
+        let rect = front.geometry(1.0.into());
+        let size = t.s.output_size;
+        let output =
+            Rectangle::<i32, Physical>::from_size((size.width as i32, size.height as i32).into());
+        assert_eq!((rect.size.w, rect.size.h), (16, 16));
+        assert!(output.contains_rect(rect));
+        assert_eq!(current().as_ref(), expected);
+        t.s.complete_frame(FrameRecipients::new(), result)
+    };
+
+    settle(&mut t, &[]);
+    let a = t.x.frame(&q, CallbackTag::Frame(101));
+    t.x.commit();
+    settle(&mut t, &[]);
+    assert!(current().is_none());
+    menu.commit();
+    settle(&mut t, &[]);
+    let first = current().unwrap();
+    assert!(a.is_alive());
+    assert_eq!(first.protocol_id(), a.id().protocol_id());
+    assert!(matches!(
+        submit(&mut t, Some(&first), Err(AlreadySwapped)),
+        Err(AlreadySwapped)
+    ));
+    settle(&mut t, &[]);
+    assert_eq!(current().as_ref(), Some(&first));
+
+    // B 已在相同子面提交，父面尚未再次提交。重试只能兑现 A。
+    let b = t.x.frame(&q, CallbackTag::Frame(202));
+    t.x.commit();
+    settle(&mut t, &[]);
+    assert!(a.is_alive() && b.is_alive());
+    assert_ne!(first.protocol_id(), b.id().protocol_id());
+    assert_eq!(current().as_ref(), Some(&first));
+    submit(&mut t, Some(&first), Ok(())).unwrap();
+    settle(&mut t, &[101]);
+    assert!(current().is_none());
+
+    menu.commit();
+    settle(&mut t, &[]);
+    let second = current().unwrap();
+    assert!(b.is_alive());
+    assert_eq!(second.protocol_id(), b.id().protocol_id());
+    submit(&mut t, Some(&second), Ok(())).unwrap();
+    settle(&mut t, &[202]);
+    assert!(current().is_none());
+    submit(&mut t, None, Ok(())).unwrap();
+    settle(&mut t, &[]);
+}
+
+#[test]
 fn popup_detach_retargets_hover_and_balances_the_next_click() {
     use wl_pointer::Event::{Enter, Leave};
     let (mut t, menu, role) = popup_child();
