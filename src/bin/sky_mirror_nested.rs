@@ -1230,11 +1230,12 @@ mod linux_nested {
                         .is_some_and(|window| !window.explicitly_unmapped)
                 })
             {
-                if let Some((_, _, rect)) = self
-                    .current_placements()
-                    .into_iter()
-                    .find(|(slot, _, _)| *slot == outcome.slot)
+                if let Some(placement) = self
+                    .core
+                    .compositor
+                    .visible_slot_placement(outcome.slot, self.output_size)
                 {
+                    let rect = self.inset_rect(placement.rect);
                     let anim_dir = match outcome.direction {
                         StackCycleDirection::Next => CardFlipDirection::Next,
                         StackCycleDirection::Prev => CardFlipDirection::Prev,
