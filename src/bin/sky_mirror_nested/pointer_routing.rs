@@ -3,7 +3,7 @@
 use super::{BTN_LEFT, ManagedWindow, NestedCompositor, PointerTarget, popups::PopupPress};
 use crate::core::{
     action::Action,
-    layout::Rect,
+    layout::{Rect, WindowPlacement},
     pointer_geometry::{hit_divider, ratio_from_drag_x},
     workspace::{LayoutMode, WindowId},
 };
@@ -293,7 +293,7 @@ impl NestedCompositor {
     }
 
     /// 失焦时立即撤销。表面仍活不代表顶层角色、弹窗或可见布局仍有效。
-    pub(super) fn revoke_stale_click(&mut self, placed: Option<&[(WindowId, (i32, i32))]>) -> bool {
+    pub(super) fn revoke_stale_click(&mut self, placed: Option<&[WindowPlacement]>) -> bool {
         if self.seat_buttons.is_empty() {
             return false;
         }
@@ -306,7 +306,7 @@ impl NestedCompositor {
                 && start.focus.is_none_or(|(surface, _)| {
                     self.click_owner(&surface).is_some_and(|id| {
                         // 可见性变化在布局同步时处理。高频物理输入只核对表面身份。
-                        placed.is_none_or(|sizes| sizes.iter().any(|(win, _)| *win == id))
+                        placed.is_none_or(|windows| windows.iter().any(|p| p.window == id))
                     })
                 })
             {

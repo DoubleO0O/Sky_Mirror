@@ -807,8 +807,6 @@ mod linux_nested {
                 .compositor
                 .layout_with_visible_focus(size, previous);
             let focused_win = self.core.compositor.focus.window;
-            let mut placed_sizes: Vec<(WindowId, (i32, i32))> =
-                Vec::with_capacity(placements.len());
 
             for placement in &mut placements {
                 let win_id = placement.window;
@@ -817,7 +815,6 @@ mod linux_nested {
                 if self.config.animation.enabled {
                     self.anim.set_layout_target(win_id, rect_to_anim(rect));
                 }
-                placed_sizes.push((win_id, Self::placement_size(rect)));
             }
 
             self.layout_stamp = self.capture_layout();
@@ -878,8 +875,8 @@ mod linux_nested {
             self.reconcile_popups();
             self.sync_keyboard_focus();
             // 布局会在静止指针下移动或隐藏窗口，下一次点击不会自带 motion。
-            self.revoke_stale_click(Some(&placed_sizes));
-            self.revoke_hidden_content(&placed_sizes);
+            self.revoke_stale_click(Some(&placements));
+            self.revoke_hidden_content(&placements);
             if self.click_map.is_none() || self.click_start().is_none() {
                 let popup = self.deferred_popup();
                 if self.tail.is_some() || popup {
@@ -3086,11 +3083,11 @@ mod linux_nested {
         }
 
         impl NestedCompositor {
-            pub(super) fn revoke_hidden_content(&mut self, placed: &[(WindowId, (i32, i32))]) {
+            pub(super) fn revoke_hidden_content(&mut self, placed: &[WindowPlacement]) {
                 let Some(drag) = self.pointer_drag.as_ref() else {
                     return;
                 };
-                let hidden = |id: &WindowId| !placed.iter().any(|(w, _)| w == id);
+                let hidden = |id: &WindowId| !placed.iter().any(|p| p.window == *id);
                 let origin = self.drag_owner(&drag.origin);
                 let start = self
                     .seat

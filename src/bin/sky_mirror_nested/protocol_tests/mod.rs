@@ -3198,6 +3198,111 @@ mod pointer_drag {
     }
 
     #[test]
+    fn hiding_drag_origin_in_fullscreen_cancels_before_late_release() {
+        let mut t = Trial::accepted();
+        // 让源端数据设备也记录意外投递，不清空已有协商记录。
+        t.a.events.accept_copy = true;
+        let pointer = t.s.seat.get_pointer().unwrap();
+        let keyboard = t.s.seat.get_keyboard().unwrap();
+        let pos = t.s.pointer_location;
+        let ws = t.s.core.compositor.current_workspace().unwrap();
+        let [a, b] = [0, 1].map(|slot| ws.slot_window(slot).unwrap());
+        let [origin, dest] = [a, b].map(|id| t.s.windows[&id].toplevel.wl_surface().clone());
+        assert_eq!(origin.client().unwrap().id(), t.a.server_id);
+        assert_eq!(dest.client().unwrap().id(), t.b.server_id);
+        let scene = |t: &Trial, layout: LayoutMode, visible: &[WindowId]| {
+            assert!(t.s.host_focused);
+            assert_eq!(t.s.windows.len(), 2);
+            assert_eq!(t.s.pointer_location, pos);
+            assert_eq!(t.s.surface_under(pos).unwrap().0, dest);
+            let ws = t.s.core.compositor.current_workspace().unwrap();
+            assert_eq!(ws.layout, layout);
+            assert_eq!([ws.slot_window(0), ws.slot_window(1)], [Some(a), Some(b)]);
+            let placed = t.s.current_placements();
+            assert!(placed.iter().map(|p| p.1).eq(visible.iter().copied()));
+            for (id, root) in [(a, &origin), (b, &dest)] {
+                let w = t.s.pointer_window(id).unwrap();
+                assert_eq!(w.toplevel.wl_surface(), root);
+                assert_eq!(t.s.surface_to_window.get(&root.id()), Some(&id));
+                assert!(w.remap_armed && w.pending_buffer.is_some());
+            }
+        };
+        let dragging = |t: &Trial| {
+            let serial = Serial::from(t.serial);
+            assert_eq!(t.s.seat_buttons.as_slice(), &[BTN_LEFT]);
+            assert_eq!(
+                pointer.with_grab(|id, g| id == serial && g.is::<DnDGrab<NestedCompositor>>()),
+                Some(true)
+            );
+            assert_eq!(pointer.grab_start_data().unwrap().focus.unwrap().0, origin);
+            assert_eq!(
+                t.s.pointer_drag.as_ref().unwrap().target,
+                Some((dest.clone(), Some(b)))
+            );
+            assert_eq!(t.a.events.drag_events, ["copy"]);
+            assert_eq!(t.b.events.drag_events, ["enter"]);
+        };
+        scene(&t, LayoutMode::Split, &[a, b]);
+        dragging(&t);
+        assert_eq!(t.s.core.compositor.focus.window, Some(a));
+        let motions = t.b.events.drag_motion_times.len();
+        alt(&mut t.s, XKB_KEY_2);
+        t.sync();
+        scene(&t, LayoutMode::Split, &[a, b]);
+        dragging(&t);
+        assert!(t.b.events.drag_motion_times.len() > motions);
+
+        let focused = |t: &Trial| {
+            assert_eq!(t.s.core.compositor.focus.slot, 1);
+            assert_eq!(t.s.core.compositor.focus.window, Some(b));
+            assert_eq!(keyboard.current_focus().as_ref(), Some(&dest));
+            assert!(!t.a.events.activated && t.b.events.activated);
+        };
+        focused(&t);
+        let stopped = |t: &Trial| {
+            assert!(t.s.pointer_drag.is_none() && t.s.seat_buttons.is_empty());
+            assert!(!pointer.is_grabbed());
+        };
+        let cancelled = |t: &Trial| {
+            stopped(t);
+            focused(t);
+            assert_eq!(pointer.current_focus().as_ref(), Some(&dest));
+            assert_eq!(t.a.events.drag_events, ["copy", "cancelled"]);
+            assert_eq!(t.b.events.drag_events, ["enter", "leave"]);
+            let buttons = [&t.a.events, &t.b.events].map(|e| {
+                e.pointer_events
+                    .iter()
+                    .filter(|ev| matches!(ev, wl_pointer::Event::Button { .. }))
+                    .count()
+            });
+            assert_eq!(buttons, [1, 0]);
+        };
+
+        // 不移动也不松键。布局同步返回时必须已撤抓，不能等下一次客户派发。
+        alt(&mut t.s, XKB_KEY_F);
+        stopped(&t);
+        t.sync();
+        scene(&t, LayoutMode::Fullscreen, &[b]);
+        cancelled(&t);
+
+        alt(&mut t.s, XKB_KEY_S);
+        t.sync();
+        scene(&t, LayoutMode::Split, &[a, b]);
+        cancelled(&t);
+        let counts = |t: &Trial| {
+            [&t.a.events, &t.b.events].map(|e| {
+                assert!(e.observe_frames && e.accept_copy);
+                (e.pointer_events.len(), e.drag_motion_times.len())
+            })
+        };
+        let before = counts(&t);
+        t.release();
+        scene(&t, LayoutMode::Split, &[a, b]);
+        cancelled(&t);
+        assert_eq!(counts(&t), before);
+    }
+
+    #[test]
     fn valid_copy_waits_for_last_release() {
         let mut t = Trial::accepted();
         t.s.handle_pointer_button(273, ButtonState::Pressed, 3);
