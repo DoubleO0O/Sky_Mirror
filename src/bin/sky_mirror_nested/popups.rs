@@ -968,6 +968,18 @@ impl NestedCompositor {
             return;
         };
         let parent = window_origin(&root, rect) + get_popup_toplevel_coords(&kind);
+        let geometry = self.popup_geometry(parent, positioner);
+        surface.with_pending_state(|pending| {
+            pending.positioner = positioner;
+            pending.geometry = geometry;
+        });
+    }
+
+    fn popup_geometry(
+        &self,
+        parent: Origin,
+        positioner: PositionerState,
+    ) -> Rectangle<i32, Logical> {
         let bounds = Rectangle::new(
             (-parent.x, -parent.y).into(),
             (
@@ -976,10 +988,127 @@ impl NestedCompositor {
             )
                 .into(),
         );
-        surface.with_pending_state(|pending| {
-            pending.positioner = positioner;
-            pending.geometry = positioner.get_unconstrained_geometry(bounds);
-        });
+        positioner.get_unconstrained_geometry(bounds)
+    }
+
+    // 布局同步直接给出已内缩矩形。单面提交只查当前根所在的可见槽，
+    // 避免为每帧构造全布局，也不能把栈下窗口或隐藏槽当作可见根。
+    fn reactive_root(&self, id: WindowId, inset: Option<Rect>) -> Option<(&ManagedWindow, Rect)> {
+        let w = self.windows.get(&id)?;
+        if w.direct_popups.is_empty()
+            || w.window_id != id
+            || w.initial.is_some()
+            || !w.remap_armed
+            || w.last_buffer_error.is_some()
+            || !(w.pending_buffer.as_ref().is_some_and(|b| b.is_alive()) || w.texture.is_some())
+            || self.surface_to_window.get(&w.surface_id) != Some(&id)
+            || self.toplevel_to_window.get(&w.toplevel.xdg_toplevel().id()) != Some(&id)
+            || !self.core.registry.is_alive(id)
+            || self.pointer_window(id).is_none()
+        {
+            return None;
+        }
+        let rect = inset.or_else(|| {
+            let ws = self.core.compositor.current_workspace()?;
+            let slot = ws.slots.iter().find(|s| ws.slot_window(s.id) == Some(id))?;
+            let placed = self
+                .core
+                .compositor
+                .visible_slot_placement(slot.id, self.output_size)?;
+            (placed.window == id).then(|| self.inset_rect(placed.rect))
+        })?;
+        Some((w, rect))
+    }
+
+    /// 父窗移动或提交后，仅复查仍在该根的 Smithay 弹窗树中的直系角色。
+    pub(super) fn reconstrain_popups(&self, id: WindowId, inset: Option<Rect>) {
+        let Some((w, rect)) = self.reactive_root(id, inset) else {
+            return;
+        };
+        for (kind, _) in PopupManager::popups_for_surface(w.toplevel.wl_surface()) {
+            if let PopupKind::Xdg(popup) = kind {
+                self.reconstrain_popup(w, &popup, rect);
+            }
+        }
+    }
+
+    fn reconstrain_popup(&self, w: &ManagedWindow, popup: &PopupSurface, rect: Rect) {
+        use smithay::backend::renderer::utils::with_renderer_surface_state;
+        use smithay::wayland::shell::xdg::{XDG_POPUP_ROLE, XdgPopupSurfaceData};
+
+        // 申请过 grab（包括被拒）即失去登记。角色和父面均按原对象核对。
+        let Some(origin) = w.direct_popups.get(&popup.xdg_popup().id()) else {
+            return;
+        };
+        let root = w.toplevel.wl_surface();
+        if !popup.alive()
+            || popup.xdg_popup().version() < 3
+            || origin.owner != w.window_id
+            || w._client_id.as_ref() != Some(&origin.client)
+            || !origin.matches(popup)
+            || !same_object(origin.parent.wl_surface(), root)
+            || !same_object(origin.parent.xdg_toplevel(), w.toplevel.xdg_toplevel())
+            || !self.local_role(popup.wl_surface(), popup.xdg_popup(), &origin.client)
+            || with_renderer_surface_state(popup.wl_surface(), |s| s.view().is_some()) != Some(true)
+        {
+            return;
+        }
+
+        // 两个入口都已从管理树取得活角色，直系父面在锁内核对，不再逐个遍历
+        // 全部弹窗。渲染视图与父原点必须在弹窗角色锁外读取。
+        let parent = window_origin(root, rect);
+        let Some(draft) = with_states(popup.wl_surface(), |states| {
+            let mut role = states.data_map.get::<XdgPopupSurfaceData>()?.lock().ok()?;
+            if states.role != Some(XDG_POPUP_ROLE)
+                || !same_object(role.parent.as_ref()?, root)
+                || !role.initial_configure_sent
+                || role.current_serial.is_none()
+                || !role.current.positioner.reactive
+                || role.server_pending.is_some()
+            {
+                return None;
+            }
+            // 已发队尾优先于已 ACK 未提交项及 current。快移反转时，即使回到
+            // current 也可能需要新配置；显式 reposition 的位置器必须原样延续。
+            let mut next = *role.current_server_state();
+            if !next.positioner.reactive {
+                return None;
+            }
+            let geometry = self.popup_geometry(parent, next.positioner);
+            if geometry == next.geometry {
+                return None;
+            }
+            next.geometry = geometry;
+            role.server_pending = Some(next);
+            Some(next)
+        }) else {
+            return;
+        };
+
+        // 单线程派发中从空槽新建，解锁后直接同步发送，中间不派发其他请求。
+        // Smithay 仅在实发时取走草稿。未发时只撤同代角色上仍等于本次的草稿。
+        match popup.send_pending_configure() {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(error) => eprintln!("[Sky Mirror] 弹窗自动定位配置失败: {error}"),
+        }
+        if popup.alive()
+            && self
+                .xdg_shell_state
+                .get_popup(popup.xdg_popup())
+                .is_some_and(|p| origin.matches(&p))
+        {
+            with_states(popup.wl_surface(), |states| {
+                if states.role == Some(XDG_POPUP_ROLE)
+                    && let Some(data) = states.data_map.get::<XdgPopupSurfaceData>()
+                    && let Ok(mut role) = data.lock()
+                    && role.parent.as_ref().is_some_and(|p| same_object(p, root))
+                    && role.server_pending == Some(draft)
+                {
+                    role.server_pending = None;
+                }
+            });
+        }
     }
 
     pub(super) fn track_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
@@ -1202,11 +1331,18 @@ impl NestedCompositor {
         };
         self.popup_buffers(surface);
         self.expire_menu_presses(None);
-        if surface == &parent
-            && !popup.is_initial_configure_sent()
-            && let Err(error) = popup.send_configure()
-        {
-            eprintln!("[Sky Mirror] 弹窗首次配置失败: {error}");
+        if surface == &parent {
+            if !popup.is_initial_configure_sent() {
+                if let Err(error) = popup.send_configure() {
+                    eprintln!("[Sky Mirror] 弹窗首次配置失败: {error}");
+                }
+            } else if let Some(root) = popup.get_parent_surface()
+                && let Some(&id) = self.surface_to_window.get(&root.id())
+                && let Some((w, rect)) = self.reactive_root(id, None)
+            {
+                // 首次映射或显式切换到 reactive 要等提交生效，只补判本弹窗。
+                self.reconstrain_popup(w, &popup, rect);
+            }
         }
         self.needs_redraw = true;
         self.sync_pointer_focus();

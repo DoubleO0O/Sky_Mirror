@@ -873,6 +873,10 @@ mod linux_nested {
                 self.remember_covered(&placements, None);
             }
             self.reconcile_popups();
+            // 即使尺寸和焦点不变，槽位平移也会改变弹窗相对输出的边界。
+            for placement in &placements {
+                self.reconstrain_popups(placement.window, Some(placement.rect));
+            }
             self.sync_keyboard_focus();
             // 布局会在静止指针下移动或隐藏窗口，下一次点击不会自带 motion。
             self.revoke_stale_click(Some(&placements));
@@ -2634,6 +2638,8 @@ mod linux_nested {
                 self.before_drag_destroy(surface.id());
             }
             self.apply_content(surface, false);
+            // 仅提交 window_geometry 也会移动弹窗原点。此处已释放父面的状态锁。
+            self.reconstrain_popups(win_id, None);
             if changed_input && was_unmapped == now_unmapped {
                 self.content_changed(&[]);
             }
