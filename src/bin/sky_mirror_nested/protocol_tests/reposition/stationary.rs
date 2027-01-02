@@ -1239,12 +1239,121 @@ fn popup_with_peer(state: PeerState) {
 
 #[test]
 fn idle_popup_does_not_repeat_motion_on_another_clients_root() {
+    check_peer_root(false);
+}
+
+#[test]
+fn idle_popup_ignores_a_third_clients_unmapped_subsurface() {
+    check_peer_root(true);
+}
+
+// C 保持独立客户端连接和服务端资源，按连接解析客户端数字 ID。只绑定 compositor 和 subcompositor。
+struct EmptyPeer {
+    client: TestClient,
+    parent: WlSurface,
+    child: WlSurface,
+    role: smithay::reexports::wayland_server::protocol::wl_subsurface::WlSubsurface,
+}
+
+fn empty_peer_subsurface(d: &mut Display<NestedCompositor>, s: &mut NestedCompositor) -> EmptyPeer {
+    use smithay::reexports::wayland_server::protocol::wl_subsurface::WlSubsurface;
+    let (server, socket) = UnixStream::pair().unwrap();
+    let owner = d
+        .handle()
+        .insert_client(server, Arc::new(NestedClientData::default()))
+        .unwrap();
+    let conn = Connection::from_socket(socket).unwrap();
+    let queue = conn.new_event_queue();
+    let q = queue.handle();
+    let bind = super::super::content_tests::BindSub::default();
+    let _registry = conn.display().get_registry(&q, bind.clone());
+    let mut client = TestClient {
+        conn,
+        queue,
+        server_id: owner.id(),
+        events: ClientEvents::default(),
+    };
+    settle(&mut client, d, s);
+    let compositor = client.events.compositor.as_ref().unwrap();
+    let p = compositor.create_surface(&q, ());
+    let c = compositor.create_surface(&q, ());
+    let link = bind.0.get().unwrap().get_subsurface(&c, &p, &q, TestPixel);
+    settle(&mut client, d, s);
+    let parent = owner
+        .object_from_protocol_id::<WlSurface>(&s.display_handle, p.id().protocol_id())
+        .unwrap();
+    let child = owner
+        .object_from_protocol_id::<WlSurface>(&s.display_handle, c.id().protocol_id())
+        .unwrap();
+    let role = owner
+        .object_from_protocol_id::<WlSubsurface>(&s.display_handle, link.id().protocol_id())
+        .unwrap();
+    EmptyPeer {
+        client,
+        parent,
+        child,
+        role,
+    }
+}
+
+impl EmptyPeer {
+    fn intact(&self, s: &NestedCompositor) -> bool {
+        use smithay::wayland::compositor::{
+            SUBSURFACE_ROLE, SubsurfaceUserData, get_children, get_parent, get_role,
+        };
+        let id = &self.client.server_id;
+        let bare = |surface: &WlSurface| {
+            surface.client().is_some_and(|owner| &owner.id() == id)
+                && !s.surface_to_window.contains_key(&surface.id())
+                && with_states(surface, |st| {
+                    let mut attrs = st.cached_state.get::<SurfaceAttributes>();
+                    attrs.current().buffer.is_none() && attrs.pending().buffer.is_none()
+                })
+                && with_renderer_surface_state(surface, |r| {
+                    r.buffer().is_none() && r.view().is_none()
+                })
+                .unwrap_or(true)
+        };
+        s.subsurface_roles == 1
+            && self.role.client().is_some_and(|owner| &owner.id() == id)
+            && self
+                .role
+                .data::<SubsurfaceUserData>()
+                .is_some_and(|r| r.surface() == &self.child)
+            && self.parent != self.child
+            && bare(&self.parent)
+            && bare(&self.child)
+            && get_role(&self.parent).is_none()
+            && get_role(&self.child) == Some(SUBSURFACE_ROLE)
+            && get_parent(&self.parent).is_none()
+            && get_parent(&self.child).as_ref() == Some(&self.parent)
+            && get_children(&self.parent) == [self.child.clone()]
+            && get_children(&self.child).is_empty()
+            && s.xdg_shell_state
+                .toplevel_surfaces()
+                .iter()
+                .all(|t| !t.wl_surface().id().same_client_as(&self.parent.id()))
+            && s.xdg_shell_state
+                .popup_surfaces()
+                .iter()
+                .all(|p| !p.wl_surface().id().same_client_as(&self.parent.id()))
+    }
+}
+
+fn check_peer_root(with_third: bool) {
     use smithay::wayland::compositor::{get_children, get_parent};
     use wl_pointer::Event::{Enter, Frame, Leave};
 
     let (mut d, mut s, [mut a, mut b], [left, right]) = split_pointer_windows();
     assert_ne!(a.server_id, b.server_id);
     assert_eq!(b.events.seat.as_ref().unwrap().version(), 5);
+    assert_eq!(s.subsurface_roles, 0);
+    let third = with_third.then(|| empty_peer_subsurface(&mut d, &mut s));
+    if let Some(c) = &third {
+        assert_ne!(c.client.server_id, a.server_id);
+        assert_ne!(c.client.server_id, b.server_id);
+        assert!(c.intact(&s));
+    }
     // B 只持有简单根面，连未映射的弹窗角色也不创建。
     let (menu, xdg, popup) = create_peer_popup(&a, &left);
     settle(&mut a, &mut d, &mut s);
@@ -1345,12 +1454,16 @@ fn idle_popup_does_not_repeat_motion_on_another_clients_root() {
                 .is_some_and(|w| w.direct_popups.contains_key(&role.xdg_popup().id()))
             && get_parent(surface).is_none()
             && get_children(surface).is_empty();
+        let third_ok = third.as_ref().is_some_and(|c| c.intact(&s));
         let simple = s.pointer_window(right_id).is_some_and(|w| {
             w.toplevel.wl_surface() == &root
                 && !w.content.custom_input()
                 && w.direct_popups.is_empty()
         }) && get_children(&root).is_empty()
-            && s.subsurface_roles == 0;
+            && match &third {
+                None => s.subsurface_roles == 0,
+                Some(_) => third_ok,
+            };
         let free = s.host_focused
             && !pointer.is_grabbed()
             && !s.seat.get_keyboard().unwrap().is_grabbed()
@@ -1392,9 +1505,18 @@ fn idle_popup_does_not_repeat_motion_on_another_clients_root() {
             && b.events.popup_wire.is_empty();
         stable &= valid;
         counts.push((a.events.pointer_events.len(), b.events.pointer_events.len()));
+        let third_ids = third.as_ref().map(|c| {
+            (
+                &c.client.server_id,
+                c.parent.id(),
+                c.child.id(),
+                c.role.id(),
+                third_ok,
+            )
+        });
         snapshots.push(format!(
-            "{stage} valid={valid} registered={registered} simple={simple} free={free} current={current:?} image={now:?} focus={focus:?} hit={hit:?} side={side:?} last={:?} A barrier={} wire={:?} events={:?} B barrier={} wire={:?} events={:?}",
-            s.last_under,a.events.barrier,a.events.popup_wire,a.events.pointer_events,b.events.barrier,b.events.popup_wire,b.events.pointer_events
+            "{stage} third={third_ids:?} roles={} valid={valid} registered={registered} simple={simple} free={free} current={current:?} image={now:?} focus={focus:?} hit={hit:?} side={side:?} last={:?} A barrier={} wire={:?} events={:?} B barrier={} wire={:?} events={:?}",
+            s.subsurface_roles,s.last_under,a.events.barrier,a.events.popup_wire,a.events.pointer_events,b.events.barrier,b.events.popup_wire,b.events.pointer_events
         ));
     }
     assert!(

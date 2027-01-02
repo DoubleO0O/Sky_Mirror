@@ -11,7 +11,7 @@ use wayland_client::protocol::{
 };
 
 #[derive(Clone, Default)]
-struct BindSub(Arc<OnceLock<WlSubcompositor>>);
+pub(super) struct BindSub(pub(super) Arc<OnceLock<WlSubcompositor>>);
 impl Dispatch<wl_registry::WlRegistry, BindSub> for ClientEvents {
     fn event(
         state: &mut Self,
