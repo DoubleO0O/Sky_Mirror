@@ -451,8 +451,75 @@ fn parent_geometry_commit_reconstrains_mapped_popup() {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum TraceStep {
+    Mapped,
+    Left,
+    Right,
+    Offset,
+    Enable,
+    Ack(usize),
+    Commit,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlacementRule {
+    Fixed,
+    Reactive,
+    Shifted,
+}
+
+// 动作、槽位、累计事件数、未 ACK 队列、最近 ACK、已提交。数字仅作实际序号的下标。
+type TraceRow = (TraceStep, u8, usize, &'static [usize], usize, usize);
+
 #[test]
 fn rapid_reversals_keep_latest_reposition_across_partial_ack() {
+    use PlacementRule::{Reactive, Shifted};
+    use TraceStep::*;
+    let plan: [TraceRow; 11] = [
+        (Mapped, 1, 2, &[], 0, 0),
+        (Left, 0, 4, &[1], 0, 0),
+        (Right, 1, 6, &[1, 2], 0, 0),
+        (Offset, 1, 9, &[1, 2, 3], 0, 0),
+        (Ack(2), 1, 9, &[3], 2, 0),
+        (Left, 0, 11, &[3, 4], 2, 0),
+        (Ack(4), 0, 11, &[], 4, 0),
+        (Right, 1, 13, &[5], 4, 0),
+        (Commit, 1, 13, &[5], 4, 4),
+        (Ack(5), 1, 13, &[], 5, 4),
+        (Commit, 1, 13, &[], 5, 5),
+    ];
+    let states = [
+        (296, Reactive),
+        (360, Reactive),
+        (296, Reactive),
+        (296, Shifted),
+        (356, Shifted),
+        (296, Shifted),
+    ];
+    check_popup_trace(&plan, &states, 3);
+}
+
+#[test]
+fn first_reactive_commit_rechecks_move_before_ack() {
+    use PlacementRule::{Fixed, Reactive};
+    use TraceStep::*;
+    let plan: [TraceRow; 7] = [
+        (Mapped, 0, 2, &[], 0, 0),
+        (Enable, 0, 5, &[1], 0, 0),
+        (Right, 1, 5, &[1], 0, 0),
+        (Ack(1), 1, 5, &[], 1, 0),
+        (Commit, 1, 7, &[2], 1, 1),
+        (Ack(2), 1, 7, &[], 2, 1),
+        (Commit, 1, 7, &[], 2, 2),
+    ];
+    let states = [(360, Fixed), (360, Reactive), (296, Reactive)];
+    check_popup_trace(&plan, &states, 1);
+}
+
+fn check_popup_trace(plan: &[TraceRow], states: &[(i32, PlacementRule)], token_index: usize) {
+    use PlacementRule::{Fixed, Shifted};
+    use TraceStep::*;
     use smithay::wayland::shell::xdg::{PopupState, PositionerState, SurfaceCachedState};
     fn move_left(s: &mut NestedCompositor) {
         use KeyState::{Pressed, Released};
@@ -528,9 +595,11 @@ fn rapid_reversals_keep_latest_reposition_across_partial_ack() {
         assert!(!s.seat.get_pointer().unwrap().is_grabbed());
     };
     parent_at(&s, 0, 0);
-    move_right(&mut s);
-    settle(&mut c, &mut d, &mut s);
-    parent_at(&s, 1, 0);
+    if plan[0].1 == 1 {
+        move_right(&mut s);
+        settle(&mut c, &mut d, &mut s);
+        parent_at(&s, 1, 0);
+    }
     let q = c.queue.handle();
     let surface = c.events.compositor.as_ref().unwrap().create_surface(&q, ());
     let shell = c.events.shell.as_ref().unwrap();
@@ -543,14 +612,16 @@ fn rapid_reversals_keep_latest_reposition_across_partial_ack() {
     pos.set_anchor(xdg_positioner::Anchor::BottomRight);
     pos.set_gravity(xdg_positioner::Gravity::BottomRight);
     pos.set_constraint_adjustment(xdg_positioner::ConstraintAdjustment::SlideX);
-    pos.set_reactive();
+    if states[0].1 != Fixed {
+        pos.set_reactive();
+    }
     let popup = xdg.get_popup(Some(&parent), &pos, &q, Manual);
     assert_eq!(popup.version(), 3);
     surface.commit();
     settle(&mut c, &mut d, &mut s);
     let s0 = serial(&c);
     let mut expected = vec![
-        Wire::Geometry(popup.id(), (296, 60, 96, 40)),
+        Wire::Geometry(popup.id(), (states[0].0, 60, 96, 40)),
         Wire::Configure(xdg.id(), s0),
     ];
     assert_eq!(c.events.popup_wire, expected);
@@ -574,53 +645,34 @@ fn rapid_reversals_keep_latest_reposition_across_partial_ack() {
     let tile_id = with_renderer_surface_state(menu, |r| r.buffer().unwrap().id()).unwrap();
     assert_eq!(tile_id.protocol_id(), tile.id().protocol_id());
 
-    let xs = [296, 360, 296, 296, 356, 296];
     let config = |i: usize| PopupState {
-        geometry: Rectangle::new((xs[i], 60).into(), (96, 40).into()),
+        geometry: Rectangle::new((states[i].0, 60).into(), (96, 40).into()),
         positioner: PositionerState {
             rect_size: (96, 40).into(),
             anchor_rect: Rectangle::new((350, 50).into(), (10, 10).into()),
             anchor_edges: server_pos::Anchor::BottomRight,
             gravity: server_pos::Gravity::BottomRight,
             constraint_adjustment: server_pos::ConstraintAdjustment::SlideX,
-            offset: (if i >= 3 { -4 } else { 0 }, 0).into(),
-            reactive: true,
+            offset: (if states[i].1 == Shifted { -4 } else { 0 }, 0).into(),
+            reactive: states[i].1 != Fixed,
             parent_size: None,
             parent_configure: None,
         },
     };
-    #[derive(Clone, Copy, Debug)]
-    enum Step {
-        Mapped,
-        Left,
-        Right,
-        Reposition,
-        Ack(usize),
-        Commit,
-    }
-    use Step::*;
-    // 动作、槽位、累计事件数、未 ACK 队列、最近 ACK、已提交。数字只作真实序号的下标。
-    let plan: [(Step, u8, usize, &[usize], usize, usize); 11] = [
-        (Mapped, 1, 2, &[], 0, 0),
-        (Left, 0, 4, &[1], 0, 0),
-        (Right, 1, 6, &[1, 2], 0, 0),
-        (Reposition, 1, 9, &[1, 2, 3], 0, 0),
-        (Ack(2), 1, 9, &[3], 2, 0),
-        (Left, 0, 11, &[3, 4], 2, 0),
-        (Ack(4), 0, 11, &[], 4, 0),
-        (Right, 1, 13, &[5], 4, 0),
-        (Commit, 1, 13, &[5], 4, 4),
-        (Ack(5), 1, 13, &[], 5, 4),
-        (Commit, 1, 13, &[], 5, 5),
-    ];
+
     let mut ids = vec![s0];
-    for (step, slot, count, queue, ack, current) in plan {
+    let mut checks = 0;
+    for &(step, slot, count, queue, ack, current) in plan {
         match step {
             Mapped => {}
             Left => move_left(&mut s),
             Right => move_right(&mut s),
-            Reposition => {
+            Offset => {
                 pos.set_offset(-4, 0);
+                popup.reposition(&pos, 42);
+            }
+            Enable => {
+                pos.set_reactive();
                 popup.reposition(&pos, 42);
             }
             Ack(i) => xdg.ack_configure(ids[i]),
@@ -628,27 +680,12 @@ fn rapid_reversals_keep_latest_reposition_across_partial_ack() {
         }
         settle(&mut c, &mut d, &mut s);
         eprintln!("step={step:?} ids={ids:?} wire={:?}", c.events.popup_wire);
-        assert_eq!(c.events.popup_wire.len(), count);
-        if matches!(step, Left | Right | Reposition) {
-            let next = serial(&c);
-            assert!(!ids.contains(&next));
-            let i = ids.len();
-            if i == 3 {
-                expected.push(Wire::Token(popup.id(), 42));
-            }
-            expected.extend([
-                Wire::Geometry(popup.id(), (xs[i], 60, 96, 40)),
-                Wire::Configure(xdg.id(), next),
-            ]);
-            ids.push(next);
-        }
-        // 首次检查必须先于额外同步，避免补发掩盖原路径漏发。
+        // 先检查原动作，禁止补发掩盖漏发。每步两次独立取样。
         for repeat in [false, true] {
             if repeat {
                 s.sync_layout_and_configure();
                 settle(&mut c, &mut d, &mut s);
             }
-            assert_eq!(c.events.popup_wire, expected, "{step:?} repeat={repeat}");
             parent_at(&s, slot, 0);
             assert!(role.alive());
             assert_eq!(role.get_parent_surface().unwrap().id(), sid);
@@ -663,7 +700,7 @@ fn rapid_reversals_keep_latest_reposition_across_partial_ack() {
             })
             .unwrap();
 
-            let (pending, acked, applied) = with_states(menu, |st| {
+            let (pending, acked, applied, draft) = with_states(menu, |st| {
                 let data = st.data_map.get::<XdgPopupSurfaceData>().unwrap();
                 let r = data.lock().unwrap();
                 (
@@ -673,29 +710,58 @@ fn rapid_reversals_keep_latest_reposition_across_partial_ack() {
                         .collect::<Vec<_>>(),
                     (r.configure_serial, r.last_acked),
                     (r.current_serial, r.current),
+                    r.server_pending,
                 )
             });
-            let want = queue
-                .iter()
-                .map(|&i| (Serial::from(ids[i]), config(i), (i == 3).then_some(42u32)))
-                .collect::<Vec<_>>();
-            assert_eq!(pending, want);
+
+            // NotReactive 可能未上发却留下草稿，必须连同 Some(同值) 一起拒绝。
+            assert_eq!(draft, None, "{step:?} repeat={repeat}");
+            checks += 1;
             assert_eq!(acked, (Some(Serial::from(ids[ack])), Some(config(ack))));
             assert_eq!(applied, (Some(Serial::from(ids[current])), config(current)));
-            let left = 8 + 400 * i32::from(slot) + xs[current];
+            let left = 8 + 400 * i32::from(slot) + states[current].0;
             let target: PointerTarget = (menu.clone(), (f64::from(left), 68.).into());
             assert_eq!(
                 s.popup_under((f64::from(left) + 1., 80.).into()),
                 Some(target.clone())
             );
             // 提交 s4 后 764 命中 766，错用旧偏移得到 768 则漏。s5 恢复 704。
-            for x in [720, 766] {
+            for x in [720, 766, 780] {
                 assert_eq!(
                     s.popup_under((f64::from(x), 80.).into()),
                     (left..left + 96).contains(&x).then(|| target.clone())
                 );
             }
+
+            // 提交切换前后先证 current 与命中，再判断是否漏发。
+            assert_eq!(c.events.popup_wire.len(), count, "{step:?} repeat={repeat}");
+            if !repeat && count > expected.len() {
+                let next = serial(&c);
+                assert!(!ids.contains(&next));
+                let i = ids.len();
+                if i == token_index {
+                    expected.push(Wire::Token(popup.id(), 42));
+                }
+                expected.extend([
+                    Wire::Geometry(popup.id(), (states[i].0, 60, 96, 40)),
+                    Wire::Configure(xdg.id(), next),
+                ]);
+                ids.push(next);
+            }
+            assert_eq!(c.events.popup_wire, expected, "{step:?} repeat={repeat}");
+            let want = queue
+                .iter()
+                .map(|&i| {
+                    (
+                        Serial::from(ids[i]),
+                        config(i),
+                        (i == token_index).then_some(42u32),
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(pending, want, "{step:?} repeat={repeat}");
         }
     }
-    assert_eq!(ids.len(), 6);
+    assert_eq!(ids.len(), states.len());
+    assert_eq!(checks, 2 * plan.len());
 }
