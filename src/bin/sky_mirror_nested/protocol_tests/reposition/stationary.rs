@@ -12,10 +12,22 @@ fn explicit_popup_commits_retarget_stationary_pointer() {
     stationary(Trigger::Explicit);
 }
 
+#[test]
+fn first_press_after_parent_geometry_targets_root_before_ack() {
+    stationary(Trigger::Press);
+}
+
+#[test]
+fn fixed_popup_follows_parent_without_configure_at_stationary_pointer() {
+    stationary(Trigger::FixedParent);
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Trigger {
     Parent,
     Explicit,
+    Press,
+    FixedParent,
 }
 
 fn move_right(s: &mut NestedCompositor) {
@@ -110,7 +122,10 @@ fn stationary(trigger: Trigger) {
     pos.set_anchor(xdg_positioner::Anchor::BottomRight);
     pos.set_gravity(xdg_positioner::Gravity::BottomRight);
     pos.set_constraint_adjustment(xdg_positioner::ConstraintAdjustment::SlideX);
-    pos.set_reactive();
+    let reactive = !matches!(trigger, Trigger::FixedParent);
+    if reactive {
+        pos.set_reactive();
+    }
     let popup = xdg.get_popup(Some(&parent), &pos, &q, Manual);
     assert_eq!(popup.version(), 3);
     surface.commit();
@@ -177,7 +192,7 @@ fn stationary(trigger: Trigger) {
             let r = data.lock().unwrap();
             assert_eq!(r.configure_serial, Some(Serial::from(ack)));
             assert_eq!(r.current_serial, Some(Serial::from(current)));
-            assert!(r.current.positioner.reactive);
+            assert_eq!(r.current.positioner.reactive, reactive);
             assert_eq!(
                 r.current.positioner.anchor_edges,
                 server_pos::Anchor::BottomRight
@@ -289,8 +304,47 @@ fn stationary(trigger: Trigger) {
     check(&s, 0, s0, s0, 290, &c, 2);
     assert_eq!(c.events.popup_wire, expected);
 
+    if matches!(trigger, Trigger::FixedParent) {
+        // 只移动父几何。局部横坐标始终是 290，无第二次配置、ACK 或弹层提交。
+        let fixed = |s: &NestedCompositor, c: &TestClient, dx, count| {
+            eprintln!(
+                "fixed dx={dx} focus={:?} last={:?} hit={:?} events={:?} wire={:?}",
+                pointer.current_focus(),
+                s.last_under,
+                s.surface_under(point),
+                c.events.pointer_events,
+                c.events.popup_wire
+            );
+            assert_eq!(c.events.popup_wire, expected);
+            let clean = with_states(menu, |st| {
+                let data = st.data_map.get::<XdgPopupSurfaceData>().unwrap();
+                let r = data.lock().unwrap();
+                r.pending_configures().is_empty() && r.server_pending.is_none()
+            });
+            assert!(clean);
+            check(s, dx, s0, s0, 290, c, count);
+        };
+        fixed(&s, &c, 0, 2);
+        // 698 → 714 → 710 → 704。中间两次实际命中同一根，原点均为 (408,8)。
+        let mut prior = (0, 2);
+        for (dx, count) in [(16, 6), (12, 6), (6, 10)] {
+            for _ in 0..2 {
+                parent.set_window_geometry(dx, 0, 368, 584);
+                settle(&mut c, &mut d, &mut s);
+                fixed(&s, &c, prior.0, prior.1);
+                root.commit();
+                settle(&mut c, &mut d, &mut s);
+                fixed(&s, &c, dx, count);
+                prior = (dx, count);
+            }
+        }
+        return;
+    }
+
     // 新局部 x、token、提交之前的父偏移及事件数、提交之后的事件数。
     let steps: &[(i32, Option<u32>, i32, usize, usize)] = match trigger {
+        Trigger::FixedParent => unreachable!(),
+        Trigger::Press => &[(280, None, 16, 6, 10)],
         Trigger::Parent => &[(280, None, 16, 6, 10), (290, None, 0, 12, 14)],
         // 对照：只提交菜单，先移到 [598,694)，再回到 [704,800)。
         Trigger::Explicit => &[(190, Some(41), 0, 2, 6), (296, Some(42), 0, 6, 10)],
@@ -339,6 +393,128 @@ fn stationary(trigger: Trigger) {
             Wire::Configure(xdg.id(), next),
         ]);
         assert_eq!(c.events.popup_wire, expected);
+        if matches!(trigger, Trigger::Press) {
+            use wayland_client::WEnum::Value;
+            use wl_pointer::{
+                ButtonState as WireButton,
+                Event::{Button, Enter, Frame, Leave},
+            };
+            // 不调用原 check：它要求旧焦点已经纠正，会在真正按下前截断错误路径。
+            parent_at(&s, 1, 16);
+            let target: PointerTarget = (root_server.clone(), (408., 8.).into());
+            assert_eq!(
+                snapshot,
+                (
+                    Some(Serial::from(s0)),
+                    Some(Serial::from(s0)),
+                    Rectangle::new((290, 60).into(), (96, 40).into())
+                )
+            );
+            assert_eq!(
+                s.popup_under((715., 80.).into()),
+                Some((menu.clone(), (714., 68.).into()))
+            );
+            assert_eq!(s.popup_under(point), None);
+            assert_eq!(s.surface_under(point), Some(target.clone()));
+            assert_eq!(s.pointer_location, point);
+            assert_eq!(pointer.current_location(), point);
+            assert!(s.seat_buttons.is_empty() && s.click_start().is_none());
+            let role_state = || {
+                with_states(menu, |st| {
+                    let data = st.data_map.get::<XdgPopupSurfaceData>().unwrap();
+                    let r = data.lock().unwrap();
+                    (
+                        r.configure_serial,
+                        r.current_serial,
+                        r.current.geometry,
+                        r.pending_configures()
+                            .iter()
+                            .map(|p| p.serial)
+                            .collect::<Vec<_>>(),
+                    )
+                })
+            };
+            let initial = role_state();
+            assert_eq!(initial.3, vec![Serial::from(next)]);
+            let pre = (
+                pointer.current_focus(),
+                s.last_under.clone(),
+                c.events.pointer_events.len(),
+            );
+            s.handle_pointer_button(BTN_LEFT, ButtonState::Pressed, 102);
+            let grab = s.click_start().map(|g| (g.focus, g.location, g.button));
+            let down = (
+                pointer.current_focus(),
+                s.last_under.clone(),
+                s.seat_buttons.to_vec(),
+            );
+            settle(&mut c, &mut d, &mut s);
+            let split = c.events.pointer_events.len();
+            let press_serial = match &c.events.pointer_events[pre.2..] {
+                [
+                    ..,
+                    Button {
+                        serial,
+                        time: 102,
+                        button: BTN_LEFT,
+                        state: Value(WireButton::Pressed),
+                        ..
+                    },
+                    Frame,
+                ] => Some(*serial),
+                _ => None,
+            };
+            let bound = press_serial.is_some_and(|v| pointer.has_grab(v.into()));
+            let stable = role_state() == initial
+                && c.events.popup_wire == expected
+                && pointer.current_focus() == down.0
+                && s.last_under == down.1;
+            eprintln!(
+                "down pre={pre:?} down={down:?} grab={grab:?} bound={bound} events={:?} wire={:?}",
+                c.events.pointer_events, c.events.popup_wire
+            );
+            // 不用漏投或迟换焦中断配平。所有接收面断言使用放键之前的快照。
+            s.handle_pointer_button(BTN_LEFT, ButtonState::Released, 103);
+            settle(&mut c, &mut d, &mut s);
+            let events = &c.events.pointer_events;
+            eprintln!(
+                "up split={split} focus={:?} last={:?} held={:?} grabbed={} events={events:?} wire={:?}",
+                pointer.current_focus(),
+                s.last_under,
+                s.seat_buttons,
+                pointer.is_grabbed(),
+                c.events.popup_wire
+            );
+            assert!(
+                s.seat_buttons.is_empty() && !pointer.is_grabbed() && s.click_start().is_none()
+            );
+            assert_eq!(role_state(), initial);
+            assert!(stable && bound);
+            assert_eq!(c.events.pointer_presses, 1);
+            assert_eq!(grab, Some((Some(target.clone()), point, BTN_LEFT)));
+            assert_eq!(
+                down,
+                (
+                    Some(root_server.clone()),
+                    Some(target.clone()),
+                    vec![BTN_LEFT]
+                )
+            );
+            assert_eq!(split, pre.2 + 2, "按键处理期间出现额外换焦或其他事件");
+            assert_eq!(pre, (Some(root_server.clone()), Some(target.clone()), 6));
+            assert!(matches!(&events[2..6],
+                [Leave{surface:old,serial:a,..},Frame,Enter{surface:new,serial:b,surface_x:300.,surface_y:72.,..},Frame]
+                    if old==&surface && new==&root && a==b));
+            assert!(matches!(&events[split..],
+                [Button{serial,time:103,button:BTN_LEFT,state:Value(WireButton::Released),..},Frame]
+                    if Some(*serial)!=press_serial));
+            assert_eq!(c.events.popup_wire, expected);
+            assert_eq!(pointer.current_focus(), Some(root_server.clone()));
+            assert_eq!(s.last_under, Some(target));
+            assert_eq!(pointer.current_location(), point);
+            parent_at(&s, 1, 16);
+            return;
+        }
         check(&s, dx, prev, prev, old_x, &c, before);
         xdg.ack_configure(next);
         settle(&mut c, &mut d, &mut s);
