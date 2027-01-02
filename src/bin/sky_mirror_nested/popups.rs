@@ -15,7 +15,12 @@ use smithay::{
         utils::{send_frames_surface_tree, under_from_surface_tree},
     },
     input::pointer::{ClickGrab, Focus, GrabStartData},
-    wayland::{compositor::get_parent, shell::xdg::SurfaceCachedState},
+    wayland::{
+        compositor::{SurfaceData, get_parent},
+        shell::xdg::{
+            SurfaceCachedState, XDG_POPUP_ROLE, XdgPopupSurfaceData, XdgPopupSurfaceRoleAttributes,
+        },
+    },
 };
 
 type Origin = Point<i32, Logical>;
@@ -905,7 +910,6 @@ impl NestedCompositor {
         surface: &PopupSurface,
         placed: &[(u8, WindowId, Rect)],
     ) -> bool {
-        use smithay::wayland::shell::xdg::XdgPopupSurfaceData;
         let Some(w) = self.windows.get(&id) else {
             return false;
         };
@@ -1036,14 +1040,16 @@ impl NestedCompositor {
         mapped
     }
 
-    fn reconstrain_popup(&self, w: &ManagedWindow, popup: &PopupSurface, rect: Rect) -> bool {
+    // 重定位和静止命中共用直属登记及渲染视图检查，均在角色锁外完成。
+    fn direct_popup_origin<'a>(
+        &self,
+        w: &'a ManagedWindow,
+        popup: &PopupSurface,
+    ) -> Option<&'a DirectPopup> {
         use smithay::backend::renderer::utils::with_renderer_surface_state;
-        use smithay::wayland::shell::xdg::{XDG_POPUP_ROLE, XdgPopupSurfaceData};
 
         // 申请过 grab（包括被拒）即失去登记。角色和父面均按原对象核对。
-        let Some(origin) = w.direct_popups.get(&popup.xdg_popup().id()) else {
-            return false;
-        };
+        let origin = w.direct_popups.get(&popup.xdg_popup().id())?;
         let root = w.toplevel.wl_surface();
         if !popup.alive()
             || origin.owner != w.window_id
@@ -1054,21 +1060,36 @@ impl NestedCompositor {
             || !self.local_role(popup.wl_surface(), popup.xdg_popup(), &origin.client)
             || with_renderer_surface_state(popup.wl_surface(), |s| s.view().is_some()) != Some(true)
         {
-            return false;
+            return None;
         }
+        Some(origin)
+    }
 
-        // 两个入口都已从管理树取得活角色，直系父面在锁内核对，不再逐个遍历
-        // 全部弹窗。渲染视图与父原点必须在弹窗角色锁外读取。
+    fn current_popup_parent<'a>(
+        states: &SurfaceData,
+        role: &'a XdgPopupSurfaceRoleAttributes,
+    ) -> Option<&'a WlSurface> {
+        if states.role != Some(XDG_POPUP_ROLE)
+            || !role.initial_configure_sent
+            || role.current_serial.is_none()
+        {
+            return None;
+        }
+        role.parent.as_ref()
+    }
+
+    fn reconstrain_popup(&self, w: &ManagedWindow, popup: &PopupSurface, rect: Rect) -> bool {
+        let Some(origin) = self.direct_popup_origin(w, popup) else {
+            return false;
+        };
+        let root = w.toplevel.wl_surface();
+        // 父原点必须在弹窗角色锁外读取。
         let parent = window_origin(root, rect);
         let supports_reactive = popup.xdg_popup().version() >= 3;
         let mut mapped = false;
         let Some(draft) = with_states(popup.wl_surface(), |states| {
             let mut role = states.data_map.get::<XdgPopupSurfaceData>()?.lock().ok()?;
-            if states.role != Some(XDG_POPUP_ROLE)
-                || !same_object(role.parent.as_ref()?, root)
-                || !role.initial_configure_sent
-                || role.current_serial.is_none()
-            {
+            if !same_object(Self::current_popup_parent(states, &role)?, root) {
                 return None;
             }
             // 当前图已经随父原点移动，草稿与响应性只决定能否再发配置。
@@ -1314,7 +1335,8 @@ impl NestedCompositor {
         self.needs_redraw = true;
     }
 
-    // 提交方只能登记当前弹窗，异客根持焦时该连接不能有弹窗。未映射的角色也计入。
+    // 提交连接只允许当前弹窗。异客有角色就必须由唯一的持焦菜单通过检查，
+    // 即使未映射的角色也不能退回简单根判据。
     fn popup_roles_allow_dedup(&self, surface: &WlSurface, last: &WlSurface) -> bool {
         let id = surface.id();
         let focus = last.id();
@@ -1322,24 +1344,59 @@ impl NestedCompositor {
             return false;
         }
         let mut found = false;
+        let mut peer = None;
         for popup in self.xdg_shell_state.popup_surfaces() {
             let sid = popup.wl_surface().id();
             let role = popup.xdg_popup().id();
             if sid.is_null() || role.is_null() || !sid.same_client_as(&role) || !popup.alive() {
                 return false;
             }
-            if !sid.same_client_as(&id) {
-                if sid.same_client_as(&focus) {
+            if sid.same_client_as(&id) {
+                if found || !same_object(popup.wl_surface(), surface) {
                     return false;
                 }
-                continue;
+                found = true;
+            } else if sid.same_client_as(&focus) {
+                if peer.is_some() || !same_object(popup.wl_surface(), last) {
+                    return false;
+                }
+                peer = Some(popup);
             }
-            if found || !same_object(popup.wl_surface(), surface) {
-                return false;
-            }
-            found = true;
         }
         found
+            && match peer {
+                Some(popup) => self.is_simple_peer_popup(popup),
+                None => same_object(last, surface) || self.is_simple_peer_root(surface, last),
+            }
+    }
+
+    fn is_simple_peer_popup(&self, popup: &PopupSurface) -> bool {
+        let surface = popup.wl_surface();
+        if !smithay::wayland::compositor::get_children(surface).is_empty() {
+            return false;
+        }
+        // 遍历管理树会读取弹窗位置，必须先释放角色锁。持焦方只读，不触发重定位。
+        let Some(parent) = with_states(surface, |states| {
+            let role = states.data_map.get::<XdgPopupSurfaceData>()?.lock().ok()?;
+            Self::current_popup_parent(states, &role).cloned()
+        }) else {
+            return false;
+        };
+        let Some(&id) = self.surface_to_window.get(&parent.id()) else {
+            return false;
+        };
+        let Some((w, _)) = self.reactive_root(id, None) else {
+            return false;
+        };
+        if !same_object(w.toplevel.wl_surface(), &parent) || w.direct_popups.len() != 1 {
+            return false;
+        }
+        let Some(origin) = self.direct_popup_origin(w, popup) else {
+            return false;
+        };
+        // find_popup 也会命中尚未映射的角色，须在当前父窗的实际树中核对面和角色。
+        PopupManager::popups_for_surface(&parent)
+            .any(|(kind, _)| matches!(kind, PopupKind::Xdg(current) if origin.matches(&current)))
     }
 
     // 只放行另一连接的简单顶层根。弹窗可能跨槽覆盖它，仍须全局重判面和原点。
@@ -1383,7 +1440,6 @@ impl NestedCompositor {
             && self.seat_buttons.is_empty()
             && self.click_map.is_none()
             && self.popup_roles_allow_dedup(surface, last)
-            && (same_object(last, surface) || self.is_simple_peer_root(surface, last))
             && smithay::wayland::compositor::get_children(surface).is_empty()
             && self.seat.get_keyboard().is_some_and(|k| !k.is_grabbed())
             && self.seat.get_pointer().is_some_and(|pointer| {

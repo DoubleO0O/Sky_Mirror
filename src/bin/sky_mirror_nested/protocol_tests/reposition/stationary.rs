@@ -1554,6 +1554,21 @@ fn check_peer_root(with_third: bool) {
 
 #[test]
 fn restoring_popup_input_takes_stationary_focus_from_peer_root() {
+    restore_peer_input(PeerFocus::Root);
+}
+
+#[test]
+fn restoring_popup_input_takes_stationary_focus_from_peer_menu() {
+    restore_peer_input(PeerFocus::Menu);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PeerFocus {
+    Root,
+    Menu,
+}
+
+fn restore_peer_input(source: PeerFocus) {
     use smithay::wayland::{compositor::get_children, shell::xdg::SurfaceCachedState};
     use wl_pointer::Event::{Enter, Frame, Leave};
 
@@ -1600,6 +1615,42 @@ fn restoring_popup_input_takes_stationary_focus_from_peer_root() {
     let (parent, _left_image) = prepare(&mut a, &left, 0);
     let (root, _right_image) = prepare(&mut b, &right, 1);
 
+    // B 菜单和右根共用原点，必须同时区分服务端焦点及客户端收件面。
+    let peer = match source {
+        PeerFocus::Root => None,
+        PeerFocus::Menu => {
+            let (child, bx, bp) = create_peer_popup(&b, &right);
+            settle(&mut b, &mut d, &mut s);
+            let second = serial(&b);
+            let expected = [
+                Wire::Geometry(bp.id(), (0, 0, 32, 32)),
+                Wire::Configure(bx.id(), second),
+            ];
+            assert_eq!(b.events.popup_wire, expected);
+            let image = map_peer_popup(&b, &child, &bx, second);
+            settle(&mut b, &mut d, &mut s);
+            settle(&mut a, &mut d, &mut s);
+            let [only] = s.xdg_shell_state.popup_surfaces() else {
+                panic!("B 应先独立映射")
+            };
+            let server = only.wl_surface().clone();
+            assert_eq!(server.client().unwrap().id(), b.server_id);
+            assert_eq!(server.id().protocol_id(), child.id().protocol_id());
+            assert_eq!(only.xdg_popup().id().protocol_id(), bp.id().protocol_id());
+            assert_eq!(only.get_parent_surface().as_ref(), Some(&root));
+            let id = with_renderer_surface_state(&server, |r| r.buffer().unwrap().id()).unwrap();
+            assert_eq!(id.protocol_id(), image.id().protocol_id());
+            Some((
+                child,
+                server,
+                only.xdg_popup().id(),
+                image,
+                id,
+                second,
+                expected,
+            ))
+        }
+    };
     let anchor = (376, 12);
     let &(width, height) = a.events.sizes.last().unwrap();
     assert!(anchor.0 >= 0 && anchor.0 + 1 <= width && anchor.1 >= 0 && anchor.1 + 1 <= height);
@@ -1624,10 +1675,13 @@ fn restoring_popup_input_takes_stationary_focus_from_peer_root() {
     let tile = map_peer_popup(&a, &menu, &xdg, first);
     settle(&mut a, &mut d, &mut s);
     settle(&mut b, &mut d, &mut s);
-    let [only] = s.xdg_shell_state.popup_surfaces() else {
-        panic!("要求 A 唯一直属菜单")
-    };
-    let role = only.clone();
+    let roles = s.xdg_shell_state.popup_surfaces();
+    assert_eq!(roles.len(), if peer.is_some() { 2 } else { 1 });
+    let role = roles
+        .iter()
+        .find(|r| r.wl_surface().client().unwrap().id() == a.server_id)
+        .unwrap()
+        .clone();
     let surface = role.wl_surface();
     assert_eq!(surface.client().unwrap().id(), a.server_id);
     assert_eq!(surface.id().protocol_id(), menu.id().protocol_id());
@@ -1644,12 +1698,16 @@ fn restoring_popup_input_takes_stationary_focus_from_peer_root() {
     let setup = std::mem::take(&mut a.events.pointer_events);
     assert!(b.events.pointer_events.is_empty());
     let point = (412., 32.).into();
-    let from: PointerTarget = (root.clone(), (408., 8.).into());
+    let (receiver, prior) = match &peer {
+        None => (&right.0, &root),
+        Some((child, server, ..)) => (child, server),
+    };
+    let from: PointerTarget = (prior.clone(), (408., 8.).into());
     let to: PointerTarget = (surface.clone(), (384., 20.).into());
     let verify = |s: &NestedCompositor, a: &TestClient, b: &TestClient, count: usize| {
         let want = if count == 4 { &to } else { &from };
         eprintln!(
-            "PeerGuard expected={count} setup={setup:?} focus={:?} last={:?} hit={:?} A={:?} B={:?} wire={:?}/{:?} barriers={}/{}",
+            "PeerGuard source={source:?} expected={count} setup={setup:?} focus={:?} last={:?} hit={:?} A={:?} B={:?} wire={:?}/{:?} barriers={}/{}",
             pointer.current_focus(),
             s.last_under,
             s.surface_under(point),
@@ -1665,9 +1723,46 @@ fn restoring_popup_input_takes_stationary_focus_from_peer_root() {
             (count, count)
         );
         assert_eq!(a.events.popup_wire, wire);
-        assert!(
-            b.events.popup_wire.is_empty() && a.events.observe_frames && b.events.observe_frames
-        );
+        assert!(a.events.observe_frames && b.events.observe_frames);
+        let roles = s.xdg_shell_state.popup_surfaces();
+        assert!(roles.iter().any(|p| p.alive()
+            && p.wl_surface() == surface
+            && p.xdg_popup().id() == role.xdg_popup().id()));
+        match &peer {
+            None => {
+                assert_eq!(roles.len(), 1);
+                assert!(b.events.popup_wire.is_empty());
+                assert_eq!(s.popup_under(point), (count == 4).then_some(to.clone()));
+            }
+            Some((_, server, role_id, _image, id, second, expected)) => {
+                assert_eq!(roles.len(), 2);
+                assert!(roles.iter().any(|p| p.alive()
+                    && p.wl_surface() == server
+                    && &p.xdg_popup().id() == role_id
+                    && p.get_parent_surface().as_ref() == Some(&root)));
+                assert_eq!(&b.events.popup_wire, expected);
+                assert_eq!(
+                    s.core.compositor.focus.window,
+                    Some(s.surface_to_window[&parent.id()])
+                );
+                assert_eq!(s.popup_under(point).as_ref(), Some(want));
+                // A 的右边界为 416，此点应一直能命中 B，排除 B 消失导致的换焦。
+                assert_eq!(s.popup_under((420., 32.).into()).as_ref(), Some(&from));
+                with_renderer_surface_state(server, |r| {
+                    assert!(r.view().is_some());
+                    assert_eq!(r.surface_size(), Some((32, 32).into()));
+                    assert_eq!(&r.buffer().unwrap().id(), id);
+                })
+                .unwrap();
+                with_states(server, |st| {
+                    let data = st.data_map.get::<XdgPopupSurfaceData>().unwrap();
+                    let r = data.lock().unwrap();
+                    assert_eq!(r.current_serial, Some(Serial::from(*second)));
+                    assert_eq!(r.configure_serial, r.current_serial);
+                    assert!(r.pending_configures().is_empty() && r.server_pending.is_none());
+                });
+            }
+        }
         assert!(
             s.host_focused
                 && s.seat_buttons.is_empty()
@@ -1687,7 +1782,6 @@ fn restoring_popup_input_takes_stationary_focus_from_peer_root() {
         assert_eq!(pointer.current_focus().as_ref(), Some(&want.0));
         assert_eq!(s.last_under.as_ref(), Some(want));
         assert_eq!(s.surface_under(point).as_ref(), Some(want));
-        assert_eq!(s.popup_under(point), (count == 4).then_some(to.clone()));
         assert_eq!(s.popup_under((388., 32.).into()).as_ref(), Some(&to));
         with_renderer_surface_state(surface, |r| {
             assert_eq!(r.surface_size(), Some((32, 32).into()));
@@ -1722,7 +1816,7 @@ fn restoring_popup_input_takes_stationary_focus_from_peer_root() {
     assert!(
         matches!((&a.events.pointer_events[..],&b.events.pointer_events[..]),
         ([Leave{surface:old,serial:x,..},Frame],[Enter{surface:new,serial:y,surface_x:4.,surface_y:24.,..},Frame])
-        if old==&left.0 && new==&right.0 && x==y)
+        if old==&left.0 && new==receiver && x==y)
     );
 
     menu.set_input_region(None);
@@ -1736,6 +1830,6 @@ fn restoring_popup_input_takes_stationary_focus_from_peer_root() {
     assert!(
         matches!((&b.events.pointer_events[2..],&a.events.pointer_events[2..]),
         ([Leave{surface:old,serial:x,..},Frame],[Enter{surface:new,serial:y,surface_x:28.,surface_y:12.,..},Frame])
-        if old==&right.0 && new==&menu && x==y)
+        if old==receiver && new==&menu && x==y)
     );
 }
