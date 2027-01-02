@@ -906,3 +906,303 @@ fn stationary(trigger: Trigger) {
         old_x = new_x;
     }
 }
+
+#[test]
+fn idle_popup_ignores_another_clients_unmapped_role() {
+    popup_with_peer(PeerState::Unmapped);
+}
+
+#[test]
+fn mapped_peer_preserves_idle_motion_suppression_and_input_region_handoff() {
+    popup_with_peer(PeerState::Mapped);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PeerState {
+    Unmapped,
+    Mapped,
+}
+
+fn popup_with_peer(state: PeerState) {
+    use smithay::wayland::compositor::{get_children, get_parent};
+    use wl_pointer::Event::{Enter, Frame, Leave};
+
+    let (mut d, mut s, [mut a, mut b], [left, right]) = split_pointer_windows();
+    assert_ne!(a.server_id, b.server_id);
+    let create = |client: &TestClient, parent: &PointerWindow| {
+        assert_eq!(client.events.seat.as_ref().unwrap().version(), 5);
+        let q = client.queue.handle();
+        let shell = client.events.shell.as_ref().unwrap();
+        let surface = client
+            .events
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&q, ());
+        let xdg = shell.get_xdg_surface(&surface, &q, Manual);
+        let pos = shell.create_positioner(&q, ());
+        pos.set_size(32, 32);
+        pos.set_anchor_rect(0, 0, 1, 1);
+        pos.set_anchor(xdg_positioner::Anchor::TopLeft);
+        pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+        let popup = xdg.get_popup(Some(&parent.1), &pos, &q, Manual);
+        pos.destroy();
+        surface.commit();
+        (surface, xdg, popup)
+    };
+    // 两端各收首次配置，B 的挂图必须在 A 的采样基准之前完成。
+    let (peer, bx, bp) = create(&b, &right);
+    settle(&mut b, &mut d, &mut s);
+    let (menu, ax, ap) = create(&a, &left);
+    settle(&mut a, &mut d, &mut s);
+    let first = serial(&a);
+    let initial = |popup, xdg, serial| {
+        [
+            Wire::Geometry(popup, (0, 0, 32, 32)),
+            Wire::Configure(xdg, serial),
+        ]
+    };
+    let aw = initial(ap.id(), ax.id(), first);
+    let second = serial(&b);
+    let bw = initial(bp.id(), bx.id(), second);
+    assert_eq!(a.events.popup_wire, aw);
+    assert_eq!(b.events.popup_wire, bw);
+    let peer_tile = match state {
+        PeerState::Unmapped => None,
+        PeerState::Mapped => {
+            bx.ack_configure(second);
+            let tile = b.shm_buffer(32, 32);
+            peer.attach(Some(&tile), 0, 0);
+            peer.commit();
+            settle(&mut b, &mut d, &mut s);
+            settle(&mut a, &mut d, &mut s);
+            Some(tile)
+        }
+    };
+    ax.ack_configure(first);
+    let tile = a.shm_buffer(32, 32);
+    menu.attach(Some(&tile), 0, 0);
+    menu.commit();
+    settle(&mut a, &mut d, &mut s);
+    settle(&mut b, &mut d, &mut s);
+
+    let lookup = |c: &TestClient,
+                  parent: &PointerWindow,
+                  child: &wl_surface::WlSurface,
+                  popup: &xdg_popup::XdgPopup| {
+        let role = s
+            .xdg_shell_state
+            .popup_surfaces()
+            .iter()
+            .find(|r| r.wl_surface().client().unwrap().id() == c.server_id)
+            .unwrap();
+        let root = role.get_parent_surface().unwrap();
+        assert_eq!(root.client().unwrap().id(), c.server_id);
+        assert_eq!(root.id().protocol_id(), parent.0.id().protocol_id());
+        assert_eq!(
+            role.wl_surface().id().protocol_id(),
+            child.id().protocol_id()
+        );
+        assert_eq!(
+            role.xdg_popup().id().protocol_id(),
+            popup.id().protocol_id()
+        );
+        (role.clone(), root)
+    };
+    let (ar, left_root) = lookup(&a, &left, &menu, &ap);
+    let (br, right_root) = lookup(&b, &right, &peer, &bp);
+    let peer_image = || {
+        with_renderer_surface_state(br.wl_surface(), |r| {
+            r.view()?;
+            let image = r.buffer()?.id();
+            (r.surface_size() == Some((32, 32).into())).then_some(image)
+        })
+        .flatten()
+    };
+    let peer_buffer = peer_tile.as_ref().map(|tile| {
+        let image = peer_image().expect("B 应已映射");
+        assert_eq!(image.protocol_id(), tile.id().protocol_id());
+        image
+    });
+    let surface = ar.wl_surface();
+    let buffer = with_renderer_surface_state(surface, |r| r.buffer().unwrap().id()).unwrap();
+    assert_eq!(buffer.protocol_id(), tile.id().protocol_id());
+    let pointer = s.seat.get_pointer().unwrap();
+    assert_eq!(pointer.current_focus().as_ref(), Some(&left_root));
+    let setup = std::mem::take(&mut a.events.pointer_events);
+    assert!(b.events.pointer_events.is_empty());
+    let point = (18., 20.).into();
+    s.handle_pointer_motion(point, 101);
+    settle(&mut a, &mut d, &mut s);
+    settle(&mut b, &mut d, &mut s);
+    assert!(
+        matches!(&a.events.pointer_events[..],
+        [Leave{surface:old,serial:x,..},Frame,Enter{surface:new,serial:y,surface_x:10.,surface_y:12.,..},Frame]
+        if old==&left.0 && new==&menu && x==y),
+        "{:?}",
+        a.events.pointer_events
+    );
+    assert!(b.events.pointer_events.is_empty());
+
+    let menu_target: PointerTarget = (surface.clone(), (8., 8.).into());
+    let root_target: PointerTarget = (left_root.clone(), (8., 8.).into());
+    let peer_target: PointerTarget = (br.wl_surface().clone(), (408., 8.).into());
+    let mut snapshots = Vec::new();
+    let mut counts = Vec::new();
+    let mut stable = true;
+    #[derive(Debug, Clone, Copy)]
+    enum Step {
+        Control,
+        Empty,
+        Damage,
+        Pending,
+        Publish,
+    }
+    use Step::*;
+    let steps: &[Step] = match state {
+        PeerState::Unmapped => &[Control, Empty, Damage],
+        PeerState::Mapped => &[Control, Empty, Damage, Pending, Publish],
+    };
+    for &step in steps {
+        let before = a.events.pointer_events.len();
+        match step {
+            Control => {}
+            Empty | Publish => menu.commit(),
+            Damage => {
+                menu.damage(0, 0, 1, 1);
+                menu.commit();
+            }
+            Pending => {
+                let region = a
+                    .events
+                    .compositor
+                    .as_ref()
+                    .unwrap()
+                    .create_region(&a.queue.handle(), TestPixel);
+                region.add(0, 0, 8, 32);
+                menu.set_input_region(Some(&region));
+                region.destroy();
+            }
+        }
+        settle(&mut a, &mut d, &mut s);
+        settle(&mut b, &mut d, &mut s);
+        let roles = s.xdg_shell_state.popup_surfaces();
+        let registered = roles.len() == 2
+            && [(&ar, &left_root), (&br, &right_root)]
+                .into_iter()
+                .all(|(role, root)| {
+                    let child = role.wl_surface();
+                    role.alive()
+                        && role.is_initial_configure_sent()
+                        && role.get_parent_surface().as_ref() == Some(root)
+                        && get_parent(child).is_none()
+                        && get_children(child).is_empty()
+                        && roles.iter().any(|r| {
+                            r.wl_surface() == child && r.xdg_popup().id() == role.xdg_popup().id()
+                        })
+                        && s.surface_to_window
+                            .get(&root.id())
+                            .and_then(|id| s.windows.get(id))
+                            .is_some_and(|w| w.direct_popups.contains_key(&role.xdg_popup().id()))
+                });
+        let current = |child: &WlSurface| {
+            with_states(child, |st| {
+                let data = st.data_map.get::<XdgPopupSurfaceData>().unwrap();
+                let r = data.lock().unwrap();
+                (
+                    r.configure_serial,
+                    r.current_serial,
+                    r.pending_configures()
+                        .iter()
+                        .map(|p| p.serial)
+                        .collect::<Vec<_>>(),
+                )
+            })
+        };
+        let active = current(surface);
+        let pending = current(br.wl_surface());
+        let unmapped = with_renderer_surface_state(br.wl_surface(), |r| {
+            r.view().is_none() && r.buffer().is_none()
+        })
+        .unwrap_or(false);
+        let image = with_renderer_surface_state(surface, |r| {
+            r.view().and_then(|_| r.buffer().map(|b| b.id()))
+        })
+        .flatten();
+        let focus = pointer.current_focus();
+        let hit = s.surface_under(point);
+        let free = s.host_focused
+            && !pointer.is_grabbed()
+            && !s.seat.get_keyboard().unwrap().is_grabbed()
+            && s.seat_buttons.is_empty()
+            && s.popup_owner().is_none()
+            && s.click_start().is_none()
+            && !s.retarget_after_dispatch
+            && s.cut_gate.is_none()
+            && !s.dragging_divider
+            && s.divider_drag_button.is_none()
+            && s.pointer_drag.is_none()
+            && s.started_source.is_none()
+            && s.click_map.is_none();
+        let peer_hit = s.popup_under((418., 20.).into());
+        let peer_now = peer_image();
+        let peer_ok = match state {
+            PeerState::Unmapped => unmapped && pending == (None, None, vec![Serial::from(second)]),
+            PeerState::Mapped => {
+                !unmapped
+                    && peer_now.is_some()
+                    && peer_now == peer_buffer
+                    && pending
+                        == (
+                            Some(Serial::from(second)),
+                            Some(Serial::from(second)),
+                            vec![],
+                        )
+                    && peer_hit.as_ref() == Some(&peer_target)
+            }
+        };
+        // 两面原点相同。按本次增量核对交接，先前的多报不能冲掉换焦证据。
+        let published = matches!(step, Publish);
+        let target = if published {
+            &root_target
+        } else {
+            &menu_target
+        };
+        let handoff = !published
+            || matches!(a.events.pointer_events.get(before..),
+            Some([Leave{surface:old,serial:x,..},Frame,Enter{surface:new,serial:y,surface_x:10.,surface_y:12.,..},Frame])
+            if old==&menu && new==&left.0 && x==y);
+        let valid = registered
+            && free
+            && peer_ok
+            && handoff
+            && s.popup_under(point) == (!published).then_some(menu_target.clone())
+            && s.popup_under((12., 20.).into()).as_ref() == Some(&menu_target)
+            && active == (Some(Serial::from(first)), Some(Serial::from(first)), vec![])
+            && image.as_ref() == Some(&buffer)
+            && pointer.current_location() == point
+            && s.pointer_location == point
+            && hit.as_ref() == Some(target)
+            && s.last_under.as_ref() == Some(target)
+            && focus.as_ref() == Some(&target.0)
+            && a.events.observe_frames
+            && b.events.observe_frames
+            && a.events.popup_wire == aw
+            && b.events.popup_wire == bw;
+        stable &= valid;
+        counts.push((a.events.pointer_events.len(), b.events.pointer_events.len()));
+        snapshots.push(format!(
+            "{step:?} before={before} handoff={handoff} peer_hit={peer_hit:?} peer_now={peer_now:?} peer_ok={peer_ok} valid={valid} registered={registered} free={free} unmapped={unmapped} current={active:?}/{pending:?} image={image:?} focus={focus:?} hit={hit:?} last={:?} A barrier={} wire={:?} events={:?} B barrier={} wire={:?} events={:?}",
+            s.last_under,a.events.barrier,a.events.popup_wire,a.events.pointer_events,b.events.barrier,b.events.popup_wire,b.events.pointer_events
+        ));
+    }
+    let expected: &[(usize, usize)] = match state {
+        PeerState::Unmapped => &[(4, 0); 3],
+        PeerState::Mapped => &[(4, 0), (4, 0), (4, 0), (4, 0), (8, 0)],
+    };
+    assert!(
+        stable && counts.as_slice() == expected,
+        "PopupMulti counts={counts:?} state={state:?} peer_buffer={peer_buffer:?} A={surface:?} B={:?} buffer={buffer:?} setup={setup:?} stages={snapshots:#?}",
+        br.wl_surface()
+    );
+}
