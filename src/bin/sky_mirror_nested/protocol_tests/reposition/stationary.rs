@@ -917,10 +917,16 @@ fn mapped_peer_preserves_idle_motion_suppression_and_input_region_handoff() {
     popup_with_peer(PeerState::Mapped);
 }
 
+#[test]
+fn idle_popup_does_not_repeat_motion_on_another_clients_menu() {
+    popup_with_peer(PeerState::FocusedMenu);
+}
+
 #[derive(Clone, Copy, Debug)]
 enum PeerState {
     Unmapped,
     Mapped,
+    FocusedMenu,
 }
 
 fn create_peer_popup(
@@ -1002,7 +1008,7 @@ fn popup_with_peer(state: PeerState) {
     assert_eq!(b.events.popup_wire, bw);
     let peer_tile = match state {
         PeerState::Unmapped => None,
-        PeerState::Mapped => {
+        PeerState::Mapped | PeerState::FocusedMenu => {
             bx.ack_configure(second);
             let tile = b.shm_buffer(32, 32);
             peer.attach(Some(&tile), 0, 0);
@@ -1061,18 +1067,36 @@ fn popup_with_peer(state: PeerState) {
     assert_eq!(pointer.current_focus().as_ref(), Some(&left_root));
     let setup = std::mem::take(&mut a.events.pointer_events);
     assert!(b.events.pointer_events.is_empty());
-    let point = (18., 20.).into();
+    let peer_focused = matches!(state, PeerState::FocusedMenu);
+    let point = if peer_focused {
+        (418., 20.)
+    } else {
+        (18., 20.)
+    }
+    .into();
     s.handle_pointer_motion(point, 101);
     settle(&mut a, &mut d, &mut s);
     settle(&mut b, &mut d, &mut s);
-    assert!(
-        matches!(&a.events.pointer_events[..],
+    if peer_focused {
+        // 右根与菜单原点相同，必须按 B 连接上的实际菜单对象确认进入。
+        assert!(
+            matches!((&a.events.pointer_events[..],&b.events.pointer_events[..]),
+            ([Leave{surface:old,serial:x,..},Frame],[Enter{surface:new,serial:y,surface_x:10.,surface_y:12.,..},Frame])
+            if old==&left.0 && new==&peer && x==y),
+            "PopupPeerMenu setup={setup:?} A={:?} B={:?}",
+            a.events.pointer_events,
+            b.events.pointer_events
+        );
+    } else {
+        assert!(
+            matches!(&a.events.pointer_events[..],
         [Leave{surface:old,serial:x,..},Frame,Enter{surface:new,serial:y,surface_x:10.,surface_y:12.,..},Frame]
         if old==&left.0 && new==&menu && x==y),
-        "{:?}",
-        a.events.pointer_events
-    );
-    assert!(b.events.pointer_events.is_empty());
+            "{:?}",
+            a.events.pointer_events
+        );
+        assert!(b.events.pointer_events.is_empty());
+    }
 
     let menu_target: PointerTarget = (surface.clone(), (8., 8.).into());
     let root_target: PointerTarget = (left_root.clone(), (8., 8.).into());
@@ -1090,7 +1114,7 @@ fn popup_with_peer(state: PeerState) {
     }
     use Step::*;
     let steps: &[Step] = match state {
-        PeerState::Unmapped => &[Control, Empty, Damage],
+        PeerState::Unmapped | PeerState::FocusedMenu => &[Control, Empty, Damage],
         PeerState::Mapped => &[Control, Empty, Damage, Pending, Publish],
     };
     for &step in steps {
@@ -1178,7 +1202,7 @@ fn popup_with_peer(state: PeerState) {
         let peer_now = peer_image();
         let peer_ok = match state {
             PeerState::Unmapped => unmapped && pending == (None, None, vec![Serial::from(second)]),
-            PeerState::Mapped => {
+            PeerState::Mapped | PeerState::FocusedMenu => {
                 !unmapped
                     && peer_now.is_some()
                     && peer_now == peer_buffer
@@ -1193,7 +1217,9 @@ fn popup_with_peer(state: PeerState) {
         };
         // 两面原点相同。按本次增量核对交接，先前的多报不能冲掉换焦证据。
         let published = matches!(step, Publish);
-        let target = if published {
+        let target = if peer_focused {
+            &peer_target
+        } else if published {
             &root_target
         } else {
             &menu_target
@@ -1206,7 +1232,7 @@ fn popup_with_peer(state: PeerState) {
             && free
             && peer_ok
             && handoff
-            && s.popup_under(point) == (!published).then_some(menu_target.clone())
+            && s.popup_under(point).as_ref() == (!published).then_some(target)
             && s.popup_under((12., 20.).into()).as_ref() == Some(&menu_target)
             && active == (Some(Serial::from(first)), Some(Serial::from(first)), vec![])
             && image.as_ref() == Some(&buffer)
@@ -1228,6 +1254,7 @@ fn popup_with_peer(state: PeerState) {
     }
     let expected: &[(usize, usize)] = match state {
         PeerState::Unmapped => &[(4, 0); 3],
+        PeerState::FocusedMenu => &[(2, 2); 3],
         PeerState::Mapped => &[(4, 0), (4, 0), (4, 0), (4, 0), (8, 0)],
     };
     assert!(
