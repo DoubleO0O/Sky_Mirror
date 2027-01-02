@@ -429,6 +429,8 @@ mod linux_nested {
         _client_id: Option<WlClientId>,
         local_role_verified: bool,
         placement_stamp: Option<PlacementStamp>,
+        // 只比较同一次映射内相邻两次生效的偏移。命中仍读取当前表面树。
+        last_window_offset: Option<Point<i32, Logical>>,
         // 凭据随父根释放。普通窗口空表不分配，移除根时无需扫描全体弹窗。
         direct_popups: HashMap<ObjectId, popups::DirectPopup>,
     }
@@ -2578,7 +2580,7 @@ mod linux_nested {
 
             let was_unmapped = managed.explicitly_unmapped;
             let old_input = managed.content.custom_input();
-            let (configure_initial, configure_remap) = with_states(surface, |states| {
+            let (configure_initial, configure_remap, moved) = with_states(surface, |states| {
                 let mut attrs = states.cached_state.get::<SurfaceAttributes>();
                 let current = attrs.current();
                 let assignment = current.buffer.take();
@@ -2618,7 +2620,16 @@ mod linux_nested {
                 managed
                     .pending_callbacks
                     .append(&mut current.frame_callbacks);
-                (initial, remap)
+                drop(attrs);
+                // 解映清掉旧值，首挂和重挂只建基准。没有弹窗或正在抓取时也要跟进。
+                let offset = (managed.remap_armed && !managed.explicitly_unmapped)
+                    .then(|| popups::window_offset(states));
+                let moved = managed
+                    .last_window_offset
+                    .zip(offset)
+                    .is_some_and(|(old, new)| old != new);
+                managed.last_window_offset = offset;
+                (initial, remap, moved)
             });
 
             // Smithay re-enters surface state when resetting and sending configure.
@@ -2639,8 +2650,15 @@ mod linux_nested {
             }
             self.apply_content(surface, false);
             // 仅提交 window_geometry 也会移动弹窗原点。此处已释放父面的状态锁。
-            self.reconstrain_popups(win_id, None);
-            if changed_input && was_unmapped == now_unmapped {
+            let mapped_popup = self.reconstrain_popups(win_id, None);
+            // 只补普通悬停。无按键时不会撤销点击，延迟刷新仍由原出口领取。
+            let refresh_popup = moved
+                && mapped_popup
+                && self.seat_buttons.is_empty()
+                && self.pointer_drag.is_none()
+                && self.popup_owner().is_none()
+                && self.seat.get_pointer().is_some_and(|p| !p.is_grabbed());
+            if (changed_input && was_unmapped == now_unmapped) || refresh_popup {
                 self.content_changed(&[]);
             }
             if now_unmapped != was_unmapped {
@@ -2746,6 +2764,7 @@ mod linux_nested {
                     _client_id: client_id,
                     local_role_verified,
                     placement_stamp: None,
+                    last_window_offset: None,
                     direct_popups: HashMap::new(),
                 },
             );
