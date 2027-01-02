@@ -1314,11 +1314,32 @@ impl NestedCompositor {
         self.needs_redraw = true;
     }
 
-    // 仅对单个无子面的弹窗去重。按住、拖放或抓取时，命中缓存未必是实际投递目标。
-    fn can_dedup_popup_motion(&self, surface: &WlSurface) -> bool {
-        let [only] = self.xdg_shell_state.popup_surfaces() else {
+    // 同一连接的其他角色即使未映射也要计入。只有确定属于其他连接时才能略过。
+    fn is_only_popup_for_client(&self, surface: &WlSurface) -> bool {
+        let id = surface.id();
+        if id.is_null() {
             return false;
-        };
+        }
+        let mut found = false;
+        for popup in self.xdg_shell_state.popup_surfaces() {
+            let sid = popup.wl_surface().id();
+            let role = popup.xdg_popup().id();
+            if sid.is_null() || role.is_null() || !sid.same_client_as(&role) || !popup.alive() {
+                return false;
+            }
+            if !sid.same_client_as(&id) {
+                continue;
+            }
+            if found || !same_object(popup.wl_surface(), surface) {
+                return false;
+            }
+            found = true;
+        }
+        found
+    }
+
+    // 按住、拖放或抓取时，命中缓存未必是实际投递目标。
+    fn can_dedup_popup_motion(&self, surface: &WlSurface) -> bool {
         self.host_focused
             && self.cut_gate.is_none()
             && !self.retarget_after_dispatch
@@ -1333,7 +1354,7 @@ impl NestedCompositor {
                 .last_under
                 .as_ref()
                 .is_some_and(|(last, _)| same_object(last, surface))
-            && same_object(only.wl_surface(), surface)
+            && self.is_only_popup_for_client(surface)
             && smithay::wayland::compositor::get_children(surface).is_empty()
             && self.seat.get_keyboard().is_some_and(|k| !k.is_grabbed())
             && self.seat.get_pointer().is_some_and(|pointer| {

@@ -909,6 +909,21 @@ fn stationary(trigger: Trigger) {
 
 #[test]
 fn idle_popup_ignores_another_clients_unmapped_role() {
+    popup_with_peer(PeerState::Unmapped);
+}
+
+#[test]
+fn mapped_peer_preserves_idle_motion_suppression_and_input_region_handoff() {
+    popup_with_peer(PeerState::Mapped);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PeerState {
+    Unmapped,
+    Mapped,
+}
+
+fn popup_with_peer(state: PeerState) {
     use smithay::wayland::compositor::{get_children, get_parent};
     use wl_pointer::Event::{Enter, Frame, Leave};
 
@@ -935,7 +950,7 @@ fn idle_popup_ignores_another_clients_unmapped_role() {
         surface.commit();
         (surface, xdg, popup)
     };
-    // B 收到首次配置，保留角色，但不 ACK 也不挂图。
+    // 两端各收首次配置，B 的挂图必须在 A 的采样基准之前完成。
     let (peer, bx, bp) = create(&b, &right);
     settle(&mut b, &mut d, &mut s);
     let (menu, ax, ap) = create(&a, &left);
@@ -952,6 +967,18 @@ fn idle_popup_ignores_another_clients_unmapped_role() {
     let bw = initial(bp.id(), bx.id(), second);
     assert_eq!(a.events.popup_wire, aw);
     assert_eq!(b.events.popup_wire, bw);
+    let peer_tile = match state {
+        PeerState::Unmapped => None,
+        PeerState::Mapped => {
+            bx.ack_configure(second);
+            let tile = b.shm_buffer(32, 32);
+            peer.attach(Some(&tile), 0, 0);
+            peer.commit();
+            settle(&mut b, &mut d, &mut s);
+            settle(&mut a, &mut d, &mut s);
+            Some(tile)
+        }
+    };
     ax.ack_configure(first);
     let tile = a.shm_buffer(32, 32);
     menu.attach(Some(&tile), 0, 0);
@@ -984,6 +1011,19 @@ fn idle_popup_ignores_another_clients_unmapped_role() {
     };
     let (ar, left_root) = lookup(&a, &left, &menu, &ap);
     let (br, right_root) = lookup(&b, &right, &peer, &bp);
+    let peer_image = || {
+        with_renderer_surface_state(br.wl_surface(), |r| {
+            r.view()?;
+            let image = r.buffer()?.id();
+            (r.surface_size() == Some((32, 32).into())).then_some(image)
+        })
+        .flatten()
+    };
+    let peer_buffer = peer_tile.as_ref().map(|tile| {
+        let image = peer_image().expect("B 应已映射");
+        assert_eq!(image.protocol_id(), tile.id().protocol_id());
+        image
+    });
     let surface = ar.wl_surface();
     let buffer = with_renderer_surface_state(surface, |r| r.buffer().unwrap().id()).unwrap();
     assert_eq!(buffer.protocol_id(), tile.id().protocol_id());
@@ -1004,16 +1044,45 @@ fn idle_popup_ignores_another_clients_unmapped_role() {
     );
     assert!(b.events.pointer_events.is_empty());
 
-    let target: PointerTarget = (surface.clone(), (8., 8.).into());
+    let menu_target: PointerTarget = (surface.clone(), (8., 8.).into());
+    let root_target: PointerTarget = (left_root.clone(), (8., 8.).into());
+    let peer_target: PointerTarget = (br.wl_surface().clone(), (408., 8.).into());
     let mut snapshots = Vec::new();
     let mut counts = Vec::new();
     let mut stable = true;
-    for stage in ["control", "empty", "damage"] {
-        if stage == "damage" {
-            menu.damage(0, 0, 1, 1);
-        }
-        if stage != "control" {
-            menu.commit();
+    #[derive(Debug, Clone, Copy)]
+    enum Step {
+        Control,
+        Empty,
+        Damage,
+        Pending,
+        Publish,
+    }
+    use Step::*;
+    let steps: &[Step] = match state {
+        PeerState::Unmapped => &[Control, Empty, Damage],
+        PeerState::Mapped => &[Control, Empty, Damage, Pending, Publish],
+    };
+    for &step in steps {
+        let before = a.events.pointer_events.len();
+        match step {
+            Control => {}
+            Empty | Publish => menu.commit(),
+            Damage => {
+                menu.damage(0, 0, 1, 1);
+                menu.commit();
+            }
+            Pending => {
+                let region = a
+                    .events
+                    .compositor
+                    .as_ref()
+                    .unwrap()
+                    .create_region(&a.queue.handle(), TestPixel);
+                region.add(0, 0, 8, 32);
+                menu.set_input_region(Some(&region));
+                region.destroy();
+            }
         }
         settle(&mut a, &mut d, &mut s);
         settle(&mut b, &mut d, &mut s);
@@ -1075,17 +1144,47 @@ fn idle_popup_ignores_another_clients_unmapped_role() {
             && s.pointer_drag.is_none()
             && s.started_source.is_none()
             && s.click_map.is_none();
+        let peer_hit = s.popup_under((418., 20.).into());
+        let peer_now = peer_image();
+        let peer_ok = match state {
+            PeerState::Unmapped => unmapped && pending == (None, None, vec![Serial::from(second)]),
+            PeerState::Mapped => {
+                !unmapped
+                    && peer_now.is_some()
+                    && peer_now == peer_buffer
+                    && pending
+                        == (
+                            Some(Serial::from(second)),
+                            Some(Serial::from(second)),
+                            vec![],
+                        )
+                    && peer_hit.as_ref() == Some(&peer_target)
+            }
+        };
+        // 两面原点相同。按本次增量核对交接，先前的多报不能冲掉换焦证据。
+        let published = matches!(step, Publish);
+        let target = if published {
+            &root_target
+        } else {
+            &menu_target
+        };
+        let handoff = !published
+            || matches!(a.events.pointer_events.get(before..),
+            Some([Leave{surface:old,serial:x,..},Frame,Enter{surface:new,serial:y,surface_x:10.,surface_y:12.,..},Frame])
+            if old==&menu && new==&left.0 && x==y);
         let valid = registered
             && free
-            && unmapped
-            && pending == (None, None, vec![Serial::from(second)])
+            && peer_ok
+            && handoff
+            && s.popup_under(point) == (!published).then_some(menu_target.clone())
+            && s.popup_under((12., 20.).into()).as_ref() == Some(&menu_target)
             && active == (Some(Serial::from(first)), Some(Serial::from(first)), vec![])
             && image.as_ref() == Some(&buffer)
             && pointer.current_location() == point
             && s.pointer_location == point
-            && hit.as_ref() == Some(&target)
-            && s.last_under.as_ref() == Some(&target)
-            && focus.as_ref() == Some(surface)
+            && hit.as_ref() == Some(target)
+            && s.last_under.as_ref() == Some(target)
+            && focus.as_ref() == Some(&target.0)
             && a.events.observe_frames
             && b.events.observe_frames
             && a.events.popup_wire == aw
@@ -1093,13 +1192,17 @@ fn idle_popup_ignores_another_clients_unmapped_role() {
         stable &= valid;
         counts.push((a.events.pointer_events.len(), b.events.pointer_events.len()));
         snapshots.push(format!(
-            "{stage} valid={valid} registered={registered} free={free} unmapped={unmapped} current={active:?}/{pending:?} image={image:?} focus={focus:?} hit={hit:?} last={:?} A barrier={} wire={:?} events={:?} B barrier={} wire={:?} events={:?}",
+            "{step:?} before={before} handoff={handoff} peer_hit={peer_hit:?} peer_now={peer_now:?} peer_ok={peer_ok} valid={valid} registered={registered} free={free} unmapped={unmapped} current={active:?}/{pending:?} image={image:?} focus={focus:?} hit={hit:?} last={:?} A barrier={} wire={:?} events={:?} B barrier={} wire={:?} events={:?}",
             s.last_under,a.events.barrier,a.events.popup_wire,a.events.pointer_events,b.events.barrier,b.events.popup_wire,b.events.pointer_events
         ));
     }
+    let expected: &[(usize, usize)] = match state {
+        PeerState::Unmapped => &[(4, 0); 3],
+        PeerState::Mapped => &[(4, 0), (4, 0), (4, 0), (4, 0), (8, 0)],
+    };
     assert!(
-        stable && counts == [(4, 0); 3],
-        "PopupMulti counts={counts:?} A={surface:?} B={:?} buffer={buffer:?} setup={setup:?} stages={snapshots:#?}",
+        stable && counts.as_slice() == expected,
+        "PopupMulti counts={counts:?} state={state:?} peer_buffer={peer_buffer:?} A={surface:?} B={:?} buffer={buffer:?} setup={setup:?} stages={snapshots:#?}",
         br.wl_surface()
     );
 }
