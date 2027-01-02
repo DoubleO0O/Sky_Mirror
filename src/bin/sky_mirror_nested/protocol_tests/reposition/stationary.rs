@@ -27,6 +27,11 @@ fn last_release_retargets_after_parent_geometry_during_click() {
     stationary(Trigger::Held);
 }
 
+#[test]
+fn idle_popup_commits_do_not_repeat_stationary_motion() {
+    stationary(Trigger::Idle);
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Trigger {
     Parent,
@@ -34,6 +39,7 @@ enum Trigger {
     Press,
     FixedParent,
     Held,
+    Idle,
 }
 
 fn move_right(s: &mut NestedCompositor) {
@@ -128,7 +134,7 @@ fn stationary(trigger: Trigger) {
     pos.set_anchor(xdg_positioner::Anchor::BottomRight);
     pos.set_gravity(xdg_positioner::Gravity::BottomRight);
     pos.set_constraint_adjustment(xdg_positioner::ConstraintAdjustment::SlideX);
-    let reactive = !matches!(trigger, Trigger::FixedParent);
+    let reactive = !matches!(trigger, Trigger::FixedParent | Trigger::Idle);
     if reactive {
         pos.set_reactive();
     }
@@ -309,6 +315,58 @@ fn stationary(trigger: Trigger) {
     };
     check(&s, 0, s0, s0, 290, &c, 2);
     assert_eq!(c.events.popup_wire, expected);
+
+    if matches!(trigger, Trigger::Idle) {
+        use smithay::wayland::compositor::{get_children, get_parent};
+
+        // 保留累计事件，不能让第一轮多报截掉后两轮证据。
+        let target: PointerTarget = (menu.clone(), (698., 68.).into());
+        let mut counts = Vec::new();
+        let mut snapshots = Vec::new();
+        let mut stable = true;
+        for stage in ["control", "empty", "damage", "empty-again"] {
+            if stage == "damage" {
+                surface.damage(0, 0, 1, 1);
+            }
+            if stage != "control" {
+                surface.commit();
+            }
+            settle(&mut c, &mut d, &mut s);
+            let buffer =
+                with_renderer_surface_state(menu, |r| r.buffer().map(|b| b.id())).flatten();
+            let focus = pointer.current_focus();
+            let hit = s.surface_under(point);
+            let direct = role.get_parent_surface().as_ref() == Some(&root_server)
+                && get_parent(menu).is_none()
+                && get_children(menu).is_empty()
+                && s.xdg_shell_state.popup_surfaces().len() == 1;
+            let free = !pointer.is_grabbed()
+                && s.seat_buttons.is_empty()
+                && s.click_start().is_none()
+                && !s.retarget_after_dispatch;
+            let valid = c.events.observe_frames
+                && direct
+                && free
+                && buffer.as_ref() == Some(&tile_id)
+                && pointer.current_location() == point
+                && s.pointer_location == point
+                && focus.as_ref() == Some(menu)
+                && hit.as_ref() == Some(&target)
+                && s.last_under.as_ref() == Some(&target)
+                && c.events.popup_wire == expected;
+            stable &= valid;
+            counts.push(c.events.pointer_events.len());
+            snapshots.push(format!(
+                "{stage} barrier={} valid={valid} direct={direct} free={free} buffer={buffer:?} focus={focus:?} hit={hit:?} last={:?} wire={:?} pointer={:?}",
+                c.events.barrier, s.last_under, c.events.popup_wire, c.events.pointer_events
+            ));
+        }
+        assert!(
+            stable && counts == [2; 4],
+            "PopupIdle counts={counts:?} expected_buffer={tile_id:?} stages={snapshots:#?}"
+        );
+        return;
+    }
 
     if matches!(trigger, Trigger::Held) {
         use wayland_client::WEnum::Value;
@@ -518,6 +576,7 @@ fn stationary(trigger: Trigger) {
 
     // 新局部 x、token、提交之前的父偏移及事件数、提交之后的事件数。
     let steps: &[(i32, Option<u32>, i32, usize, usize)] = match trigger {
+        Trigger::Idle => unreachable!(),
         Trigger::Held => unreachable!(),
         Trigger::FixedParent => unreachable!(),
         Trigger::Press => &[(280, None, 16, 6, 10)],
