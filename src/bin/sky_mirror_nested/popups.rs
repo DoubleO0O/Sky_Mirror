@@ -1314,6 +1314,37 @@ impl NestedCompositor {
         self.needs_redraw = true;
     }
 
+    // 仅对单个无子面的弹窗去重。按住、拖放或抓取时，命中缓存未必是实际投递目标。
+    fn can_dedup_popup_motion(&self, surface: &WlSurface) -> bool {
+        let [only] = self.xdg_shell_state.popup_surfaces() else {
+            return false;
+        };
+        self.host_focused
+            && self.cut_gate.is_none()
+            && !self.retarget_after_dispatch
+            && !self.dragging_divider
+            && self.divider_drag_button.is_none()
+            && self.pointer_drag.is_none()
+            && self.started_source.is_none()
+            && self.popups.active.is_none()
+            && self.seat_buttons.is_empty()
+            && self.click_map.is_none()
+            && self
+                .last_under
+                .as_ref()
+                .is_some_and(|(last, _)| same_object(last, surface))
+            && same_object(only.wl_surface(), surface)
+            && smithay::wayland::compositor::get_children(surface).is_empty()
+            && self.seat.get_keyboard().is_some_and(|k| !k.is_grabbed())
+            && self.seat.get_pointer().is_some_and(|pointer| {
+                !pointer.is_grabbed()
+                    && pointer.current_location() == self.pointer_location
+                    && pointer
+                        .current_focus()
+                        .is_some_and(|focus| same_object(&focus, surface))
+            })
+    }
+
     /// 弹窗独占 Smithay 的 surface-tree buffer handler。顶层仍由 ManagedWindow
     /// 消费 pending buffer，不能在同一 surface 上同时让两条路径取走 buffer。
     pub(super) fn commit_popup(&mut self, surface: &WlSurface) {
@@ -1341,8 +1372,18 @@ impl NestedCompositor {
             }
             return;
         };
+        // popup_buffers 会取走本次赋值，重挂同图和解映也必须走原同步路径。
+        let no_assignment = surface == &parent
+            && with_states(surface, |st| {
+                st.cached_state
+                    .get::<SurfaceAttributes>()
+                    .current()
+                    .buffer
+                    .is_none()
+            });
         self.popup_buffers(surface);
         self.expire_menu_presses(None);
+        let mut mapped = false;
         if surface == &parent {
             if !popup.is_initial_configure_sent() {
                 if let Err(error) = popup.send_configure() {
@@ -1353,11 +1394,16 @@ impl NestedCompositor {
                 && let Some((w, rect)) = self.reactive_root(id, None)
             {
                 // 首次映射或显式切换到 reactive 要等提交生效，只补判本弹窗。
-                self.reconstrain_popup(w, &popup, rect);
+                mapped = self.reconstrain_popup(w, &popup, rect);
             }
         }
         self.needs_redraw = true;
-        self.sync_pointer_focus();
+        if mapped && no_assignment && self.can_dedup_popup_motion(surface) {
+            // 无新缓冲也可能改变窗口几何或输入区。按生效视图重算面和原点。
+            self.content_changed(&[]);
+        } else {
+            self.sync_pointer_focus();
+        }
     }
 
     /// Smithay 的树迭代器已累计嵌套偏移，并按子菜单在前的顺序返回。

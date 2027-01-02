@@ -27,6 +27,16 @@ fn last_release_retargets_after_parent_geometry_during_click() {
     stationary(Trigger::Held);
 }
 
+#[test]
+fn idle_popup_commits_do_not_repeat_stationary_motion() {
+    stationary(Trigger::Idle);
+}
+
+#[test]
+fn popup_geometry_and_input_region_retarget_stationary_pointer() {
+    stationary(Trigger::Guard);
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Trigger {
     Parent,
@@ -34,6 +44,8 @@ enum Trigger {
     Press,
     FixedParent,
     Held,
+    Idle,
+    Guard,
 }
 
 fn move_right(s: &mut NestedCompositor) {
@@ -128,7 +140,10 @@ fn stationary(trigger: Trigger) {
     pos.set_anchor(xdg_positioner::Anchor::BottomRight);
     pos.set_gravity(xdg_positioner::Gravity::BottomRight);
     pos.set_constraint_adjustment(xdg_positioner::ConstraintAdjustment::SlideX);
-    let reactive = !matches!(trigger, Trigger::FixedParent);
+    let reactive = !matches!(
+        trigger,
+        Trigger::FixedParent | Trigger::Idle | Trigger::Guard
+    );
     if reactive {
         pos.set_reactive();
     }
@@ -143,7 +158,12 @@ fn stationary(trigger: Trigger) {
     ];
     assert_eq!(c.events.popup_wire, expected);
     xdg.ack_configure(s0);
-    let tile = c.shm_buffer(96, 40);
+    let tile_width = if matches!(trigger, Trigger::Guard) {
+        102
+    } else {
+        96
+    };
+    let tile = c.shm_buffer(tile_width, 40);
     xdg.set_window_geometry(0, 0, 96, 40);
     surface.attach(Some(&tile), 0, 0);
     surface.commit();
@@ -190,7 +210,7 @@ fn stationary(trigger: Trigger) {
         assert_eq!(current_role.xdg_popup().id(), role.xdg_popup().id());
         with_renderer_surface_state(menu, |r| {
             assert_eq!(r.buffer().unwrap().id(), tile_id);
-            assert_eq!(r.surface_size(), Some((96, 40).into()));
+            assert_eq!(r.surface_size(), Some((tile_width, 40).into()));
         })
         .unwrap();
         with_states(menu, |st| {
@@ -309,6 +329,178 @@ fn stationary(trigger: Trigger) {
     };
     check(&s, 0, s0, s0, 290, &c, 2);
     assert_eq!(c.events.popup_wire, expected);
+
+    if matches!(trigger, Trigger::Guard) {
+        use smithay::wayland::compositor::{get_children, get_parent};
+        use wl_pointer::Event::{Enter, Frame, Leave, Motion};
+
+        // 角色位置始终为 (290,60)。改变的是菜单缓冲相对窗口几何的原点。
+        let verify = |s: &NestedCompositor,
+                      c: &TestClient,
+                      dx: i32,
+                      focus: &WlSurface,
+                      count: usize| {
+            parent_at(s, 1, 0);
+            let origin: PointerTarget = (menu.clone(), (f64::from(698 - dx), 68.).into());
+            let inside = focus == menu;
+            let want = if inside {
+                origin.clone()
+            } else {
+                (root_server.clone(), (408., 8.).into())
+            };
+            let events = c.events.pointer_events.as_slice();
+            eprintln!(
+                "Guard dx={dx} expected={count} wire={:?} events={events:?} hit={:?} last={:?} focus={:?}",
+                c.events.popup_wire,
+                s.surface_under(point),
+                s.last_under,
+                pointer.current_focus()
+            );
+            assert_eq!(events.len(), count);
+            assert_eq!(c.events.popup_wire, expected);
+            assert!(
+                c.events.observe_frames && !s.retarget_after_dispatch && s.seat_buttons.is_empty()
+            );
+            assert!(get_parent(menu).is_none() && get_children(menu).is_empty());
+            assert_eq!(s.xdg_shell_state.popup_surfaces().len(), 1);
+            assert_eq!(role.get_parent_surface().as_ref(), Some(&root_server));
+            assert_eq!(pointer.current_location(), point);
+            assert_eq!(s.pointer_location, point);
+            assert_eq!(s.surface_under(point), Some(want.clone()));
+            assert_eq!(s.last_under, Some(want.clone()));
+            assert_eq!(pointer.current_focus().as_ref(), Some(focus));
+            // 旁点在收缩后的 [0,13) 内，排除整面解映或设置空区域。
+            assert_eq!(s.popup_under((702., 80.).into()), Some(origin.clone()));
+            assert_eq!(s.popup_under(point), inside.then_some(origin));
+            with_renderer_surface_state(menu, |r| {
+                assert_eq!(r.buffer().unwrap().id(), tile_id);
+                assert_eq!(r.surface_size(), Some((102, 40).into()));
+            })
+            .unwrap();
+            with_states(menu, |st| {
+                let geometry = st
+                    .cached_state
+                    .get::<SurfaceCachedState>()
+                    .current()
+                    .geometry;
+                assert_eq!(
+                    geometry,
+                    Some(Rectangle::new((dx, 0).into(), (96, 40).into()))
+                );
+                let r = st
+                    .data_map
+                    .get::<XdgPopupSurfaceData>()
+                    .unwrap()
+                    .lock()
+                    .unwrap();
+                assert_eq!(
+                    r.current.geometry,
+                    Rectangle::new((290, 60).into(), (96, 40).into())
+                );
+                assert_eq!(r.current_serial, Some(Serial::from(s0)));
+                assert!(r.server_pending.is_none() && !r.current.positioner.reactive);
+            });
+        };
+
+        xdg.set_window_geometry(6, 0, 96, 40);
+        settle(&mut c, &mut d, &mut s);
+        verify(&s, &c, 0, menu, 2);
+        surface.commit();
+        settle(&mut c, &mut d, &mut s);
+        verify(&s, &c, 6, menu, 4);
+        assert!(matches!(
+            &c.events.pointer_events[2..],
+            [
+                Motion {
+                    surface_x: 16.,
+                    surface_y: 12.,
+                    ..
+                },
+                Frame
+            ]
+        ));
+
+        let region = c
+            .events
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_region(&q, TestPixel);
+        region.add(0, 0, 13, 40);
+        surface.set_input_region(Some(&region));
+        region.destroy();
+        settle(&mut c, &mut d, &mut s);
+        verify(&s, &c, 6, menu, 4);
+        surface.commit();
+        settle(&mut c, &mut d, &mut s);
+        verify(&s, &c, 6, &root_server, 8);
+        assert!(matches!(&c.events.pointer_events[4..],
+            [Leave{surface:old,serial:a,..},Frame,Enter{surface:new,serial:b,surface_x:300.,surface_y:72.,..},Frame]
+            if old==&surface && new==&root && a==b));
+
+        surface.set_input_region(None);
+        settle(&mut c, &mut d, &mut s);
+        verify(&s, &c, 6, &root_server, 8);
+        surface.commit();
+        settle(&mut c, &mut d, &mut s);
+        verify(&s, &c, 6, menu, 12);
+        assert!(matches!(&c.events.pointer_events[8..],
+            [Leave{surface:old,serial:a,..},Frame,Enter{surface:new,serial:b,surface_x:16.,surface_y:12.,..},Frame]
+            if old==&root && new==&surface && a==b));
+        return;
+    }
+
+    if matches!(trigger, Trigger::Idle) {
+        use smithay::wayland::compositor::{get_children, get_parent};
+
+        // 保留累计事件，不能让第一轮多报截掉后两轮证据。
+        let target: PointerTarget = (menu.clone(), (698., 68.).into());
+        let mut counts = Vec::new();
+        let mut snapshots = Vec::new();
+        let mut stable = true;
+        for stage in ["control", "empty", "damage", "empty-again"] {
+            if stage == "damage" {
+                surface.damage(0, 0, 1, 1);
+            }
+            if stage != "control" {
+                surface.commit();
+            }
+            settle(&mut c, &mut d, &mut s);
+            let buffer =
+                with_renderer_surface_state(menu, |r| r.buffer().map(|b| b.id())).flatten();
+            let focus = pointer.current_focus();
+            let hit = s.surface_under(point);
+            let direct = role.get_parent_surface().as_ref() == Some(&root_server)
+                && get_parent(menu).is_none()
+                && get_children(menu).is_empty()
+                && s.xdg_shell_state.popup_surfaces().len() == 1;
+            let free = !pointer.is_grabbed()
+                && s.seat_buttons.is_empty()
+                && s.click_start().is_none()
+                && !s.retarget_after_dispatch;
+            let valid = c.events.observe_frames
+                && direct
+                && free
+                && buffer.as_ref() == Some(&tile_id)
+                && pointer.current_location() == point
+                && s.pointer_location == point
+                && focus.as_ref() == Some(menu)
+                && hit.as_ref() == Some(&target)
+                && s.last_under.as_ref() == Some(&target)
+                && c.events.popup_wire == expected;
+            stable &= valid;
+            counts.push(c.events.pointer_events.len());
+            snapshots.push(format!(
+                "{stage} barrier={} valid={valid} direct={direct} free={free} buffer={buffer:?} focus={focus:?} hit={hit:?} last={:?} wire={:?} pointer={:?}",
+                c.events.barrier, s.last_under, c.events.popup_wire, c.events.pointer_events
+            ));
+        }
+        assert!(
+            stable && counts == [2; 4],
+            "PopupIdle counts={counts:?} expected_buffer={tile_id:?} stages={snapshots:#?}"
+        );
+        return;
+    }
 
     if matches!(trigger, Trigger::Held) {
         use wayland_client::WEnum::Value;
@@ -518,6 +710,8 @@ fn stationary(trigger: Trigger) {
 
     // 新局部 x、token、提交之前的父偏移及事件数、提交之后的事件数。
     let steps: &[(i32, Option<u32>, i32, usize, usize)] = match trigger {
+        Trigger::Guard => unreachable!(),
+        Trigger::Idle => unreachable!(),
         Trigger::Held => unreachable!(),
         Trigger::FixedParent => unreachable!(),
         Trigger::Press => &[(280, None, 16, 6, 10)],
