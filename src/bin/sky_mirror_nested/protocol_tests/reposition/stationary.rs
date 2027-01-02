@@ -906,3 +906,200 @@ fn stationary(trigger: Trigger) {
         old_x = new_x;
     }
 }
+
+#[test]
+fn idle_popup_ignores_another_clients_unmapped_role() {
+    use smithay::wayland::compositor::{get_children, get_parent};
+    use wl_pointer::Event::{Enter, Frame, Leave};
+
+    let (mut d, mut s, [mut a, mut b], [left, right]) = split_pointer_windows();
+    assert_ne!(a.server_id, b.server_id);
+    let create = |client: &TestClient, parent: &PointerWindow| {
+        assert_eq!(client.events.seat.as_ref().unwrap().version(), 5);
+        let q = client.queue.handle();
+        let shell = client.events.shell.as_ref().unwrap();
+        let surface = client
+            .events
+            .compositor
+            .as_ref()
+            .unwrap()
+            .create_surface(&q, ());
+        let xdg = shell.get_xdg_surface(&surface, &q, Manual);
+        let pos = shell.create_positioner(&q, ());
+        pos.set_size(32, 32);
+        pos.set_anchor_rect(0, 0, 1, 1);
+        pos.set_anchor(xdg_positioner::Anchor::TopLeft);
+        pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+        let popup = xdg.get_popup(Some(&parent.1), &pos, &q, Manual);
+        pos.destroy();
+        surface.commit();
+        (surface, xdg, popup)
+    };
+    // B 收到首次配置，保留角色，但不 ACK 也不挂图。
+    let (peer, bx, bp) = create(&b, &right);
+    settle(&mut b, &mut d, &mut s);
+    let (menu, ax, ap) = create(&a, &left);
+    settle(&mut a, &mut d, &mut s);
+    let first = serial(&a);
+    let initial = |popup, xdg, serial| {
+        [
+            Wire::Geometry(popup, (0, 0, 32, 32)),
+            Wire::Configure(xdg, serial),
+        ]
+    };
+    let aw = initial(ap.id(), ax.id(), first);
+    let second = serial(&b);
+    let bw = initial(bp.id(), bx.id(), second);
+    assert_eq!(a.events.popup_wire, aw);
+    assert_eq!(b.events.popup_wire, bw);
+    ax.ack_configure(first);
+    let tile = a.shm_buffer(32, 32);
+    menu.attach(Some(&tile), 0, 0);
+    menu.commit();
+    settle(&mut a, &mut d, &mut s);
+    settle(&mut b, &mut d, &mut s);
+
+    let lookup = |c: &TestClient,
+                  parent: &PointerWindow,
+                  child: &wl_surface::WlSurface,
+                  popup: &xdg_popup::XdgPopup| {
+        let role = s
+            .xdg_shell_state
+            .popup_surfaces()
+            .iter()
+            .find(|r| r.wl_surface().client().unwrap().id() == c.server_id)
+            .unwrap();
+        let root = role.get_parent_surface().unwrap();
+        assert_eq!(root.client().unwrap().id(), c.server_id);
+        assert_eq!(root.id().protocol_id(), parent.0.id().protocol_id());
+        assert_eq!(
+            role.wl_surface().id().protocol_id(),
+            child.id().protocol_id()
+        );
+        assert_eq!(
+            role.xdg_popup().id().protocol_id(),
+            popup.id().protocol_id()
+        );
+        (role.clone(), root)
+    };
+    let (ar, left_root) = lookup(&a, &left, &menu, &ap);
+    let (br, right_root) = lookup(&b, &right, &peer, &bp);
+    let surface = ar.wl_surface();
+    let buffer = with_renderer_surface_state(surface, |r| r.buffer().unwrap().id()).unwrap();
+    assert_eq!(buffer.protocol_id(), tile.id().protocol_id());
+    let pointer = s.seat.get_pointer().unwrap();
+    assert_eq!(pointer.current_focus().as_ref(), Some(&left_root));
+    let setup = std::mem::take(&mut a.events.pointer_events);
+    assert!(b.events.pointer_events.is_empty());
+    let point = (18., 20.).into();
+    s.handle_pointer_motion(point, 101);
+    settle(&mut a, &mut d, &mut s);
+    settle(&mut b, &mut d, &mut s);
+    assert!(
+        matches!(&a.events.pointer_events[..],
+        [Leave{surface:old,serial:x,..},Frame,Enter{surface:new,serial:y,surface_x:10.,surface_y:12.,..},Frame]
+        if old==&left.0 && new==&menu && x==y),
+        "{:?}",
+        a.events.pointer_events
+    );
+    assert!(b.events.pointer_events.is_empty());
+
+    let target: PointerTarget = (surface.clone(), (8., 8.).into());
+    let mut snapshots = Vec::new();
+    let mut counts = Vec::new();
+    let mut stable = true;
+    for stage in ["control", "empty", "damage"] {
+        if stage == "damage" {
+            menu.damage(0, 0, 1, 1);
+        }
+        if stage != "control" {
+            menu.commit();
+        }
+        settle(&mut a, &mut d, &mut s);
+        settle(&mut b, &mut d, &mut s);
+        let roles = s.xdg_shell_state.popup_surfaces();
+        let registered = roles.len() == 2
+            && [(&ar, &left_root), (&br, &right_root)]
+                .into_iter()
+                .all(|(role, root)| {
+                    let child = role.wl_surface();
+                    role.alive()
+                        && role.is_initial_configure_sent()
+                        && role.get_parent_surface().as_ref() == Some(root)
+                        && get_parent(child).is_none()
+                        && get_children(child).is_empty()
+                        && roles.iter().any(|r| {
+                            r.wl_surface() == child && r.xdg_popup().id() == role.xdg_popup().id()
+                        })
+                        && s.surface_to_window
+                            .get(&root.id())
+                            .and_then(|id| s.windows.get(id))
+                            .is_some_and(|w| w.direct_popups.contains_key(&role.xdg_popup().id()))
+                });
+        let current = |child: &WlSurface| {
+            with_states(child, |st| {
+                let data = st.data_map.get::<XdgPopupSurfaceData>().unwrap();
+                let r = data.lock().unwrap();
+                (
+                    r.configure_serial,
+                    r.current_serial,
+                    r.pending_configures()
+                        .iter()
+                        .map(|p| p.serial)
+                        .collect::<Vec<_>>(),
+                )
+            })
+        };
+        let active = current(surface);
+        let pending = current(br.wl_surface());
+        let unmapped = with_renderer_surface_state(br.wl_surface(), |r| {
+            r.view().is_none() && r.buffer().is_none()
+        })
+        .unwrap_or(false);
+        let image = with_renderer_surface_state(surface, |r| {
+            r.view().and_then(|_| r.buffer().map(|b| b.id()))
+        })
+        .flatten();
+        let focus = pointer.current_focus();
+        let hit = s.surface_under(point);
+        let free = s.host_focused
+            && !pointer.is_grabbed()
+            && !s.seat.get_keyboard().unwrap().is_grabbed()
+            && s.seat_buttons.is_empty()
+            && s.popup_owner().is_none()
+            && s.click_start().is_none()
+            && !s.retarget_after_dispatch
+            && s.cut_gate.is_none()
+            && !s.dragging_divider
+            && s.divider_drag_button.is_none()
+            && s.pointer_drag.is_none()
+            && s.started_source.is_none()
+            && s.click_map.is_none();
+        let valid = registered
+            && free
+            && unmapped
+            && pending == (None, None, vec![Serial::from(second)])
+            && active == (Some(Serial::from(first)), Some(Serial::from(first)), vec![])
+            && image.as_ref() == Some(&buffer)
+            && pointer.current_location() == point
+            && s.pointer_location == point
+            && hit.as_ref() == Some(&target)
+            && s.last_under.as_ref() == Some(&target)
+            && focus.as_ref() == Some(surface)
+            && a.events.observe_frames
+            && b.events.observe_frames
+            && a.events.popup_wire == aw
+            && b.events.popup_wire == bw;
+        stable &= valid;
+        counts.push((a.events.pointer_events.len(), b.events.pointer_events.len()));
+        snapshots.push(format!(
+            "{stage} valid={valid} registered={registered} free={free} unmapped={unmapped} current={active:?}/{pending:?} image={image:?} focus={focus:?} hit={hit:?} last={:?} A barrier={} wire={:?} events={:?} B barrier={} wire={:?} events={:?}",
+            s.last_under,a.events.barrier,a.events.popup_wire,a.events.pointer_events,b.events.barrier,b.events.popup_wire,b.events.pointer_events
+        ));
+    }
+    assert!(
+        stable && counts == [(4, 0); 3],
+        "PopupMulti counts={counts:?} A={surface:?} B={:?} buffer={buffer:?} setup={setup:?} stages={snapshots:#?}",
+        br.wl_surface()
+    );
+}
