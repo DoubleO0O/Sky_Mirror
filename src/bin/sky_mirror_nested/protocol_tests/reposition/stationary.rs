@@ -1,0 +1,362 @@
+//! 只在菜单映射后落点一次。后续仅由协议请求和常规派发末处理更新焦点。
+use super::*;
+use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_positioner as server_pos;
+
+#[test]
+fn parent_geometry_retargets_stationary_pointer_before_popup_ack() {
+    stationary(Trigger::Parent);
+}
+
+#[test]
+fn explicit_popup_commits_retarget_stationary_pointer() {
+    stationary(Trigger::Explicit);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Trigger {
+    Parent,
+    Explicit,
+}
+
+fn move_right(s: &mut NestedCompositor) {
+    use KeyState::{Pressed, Released};
+    s.handle_keyboard_edge(XKB_KEY_ALT_L.into(), Pressed, || 42);
+    s.handle_keyboard_edge(XKB_KEY_SHIFT_L.into(), Pressed, || 42);
+    s.handle_keyboard_edge(XKB_KEY_2.into(), Pressed, || 42);
+    assert!(s.consumed_shortcuts.contains(&XKB_KEY_2));
+    s.handle_keyboard_edge(XKB_KEY_2.into(), Released, || 42);
+    s.handle_keyboard_edge(XKB_KEY_SHIFT_L.into(), Released, || 42);
+    s.handle_keyboard_edge(XKB_KEY_ALT_L.into(), Released, || 42);
+    assert!(s.consumed_shortcuts.is_empty() && !s.modifiers.alt() && !s.modifiers.shift());
+    assert!(s.seat.get_keyboard().unwrap().pressed_keys().is_empty());
+}
+
+fn stationary(trigger: Trigger) {
+    use smithay::wayland::shell::xdg::SurfaceCachedState;
+    let (mut d, mut s) = server();
+    s.config.animation.enabled = false;
+    s.config.theme.slot_gap_px = 8;
+    alt(&mut s, XKB_KEY_S);
+    let mut c = TestClient::connect_with_frames(&mut d, &mut s, true);
+    let (root, parent, top) = c.frame_window(&mut d, &mut s);
+    let id = s.core.compositor.focus.window.unwrap();
+    assert_eq!(c.events.sizes.last(), Some(&(384, 584)));
+    let image = c.shm_buffer(384, 584);
+    parent.set_window_geometry(0, 0, 368, 584);
+    root.attach(Some(&image), 0, 0);
+    root.commit();
+    settle(&mut c, &mut d, &mut s);
+    let w = s.pointer_window(id).unwrap();
+    let sid = w.surface_id.clone();
+    let buffer = w.pending_buffer.as_ref().unwrap().id();
+    assert_eq!(w._client_id.as_ref(), Some(&c.server_id));
+    assert_eq!(sid.protocol_id(), root.id().protocol_id());
+    assert_eq!(buffer.protocol_id(), image.id().protocol_id());
+    let top_id = w.toplevel.xdg_toplevel().id();
+    assert_eq!(top_id.protocol_id(), top.id().protocol_id());
+    let parent_at = |s: &NestedCompositor, slot: u8, dx: i32| {
+        let w = s.pointer_window(id).unwrap();
+        assert_eq!(w.toplevel.xdg_toplevel().id(), top_id);
+        let mapped = w.toplevel.wl_surface();
+        assert_eq!(mapped.id(), sid);
+        with_states(mapped, |st| {
+            let actual = st
+                .cached_state
+                .get::<SurfaceCachedState>()
+                .current()
+                .geometry;
+            assert_eq!(
+                actual,
+                Some(Rectangle::new((dx, 0).into(), (368, 584).into()))
+            );
+        });
+        let core = &s.core.compositor;
+        let ws = core.current_workspace().unwrap();
+        assert_eq!(ws.layout, LayoutMode::Split);
+        assert_eq!((core.focus.slot, core.focus.window), (slot, Some(id)));
+        assert_eq!(ws.slot_window(slot), Some(id));
+        assert_eq!(ws.slot_window(1 - slot), None);
+        assert_eq!(s.windows.len(), 1);
+        let placed = s.current_placements();
+        assert_eq!(placed.len(), 1);
+        let (at, owner, rect) = placed[0];
+        assert_eq!((at, owner), (slot, id));
+        assert_eq!((rect.x, rect.y), (8 + 400 * i32::from(slot), 8));
+        assert_eq!((rect.width, rect.height), (384, 584));
+        assert_eq!(w.surface_id, sid);
+        assert_eq!(w.pending_buffer.as_ref().unwrap().id(), buffer);
+        assert_eq!(w.last_configured_size, Some((384, 584)));
+        assert!(w.remap_armed && w.last_buffer_error.is_none());
+        assert!(s.host_focused && s.popup_owner().is_none());
+        let keyboard = s.seat.get_keyboard().unwrap();
+        assert!(!keyboard.is_grabbed());
+        assert_eq!(keyboard.current_focus().unwrap().id(), sid);
+        assert!(!s.seat.get_pointer().unwrap().is_grabbed());
+    };
+    parent_at(&s, 0, 0);
+    move_right(&mut s);
+    settle(&mut c, &mut d, &mut s);
+    parent_at(&s, 1, 0);
+    // 父窗至此固定在右槽，不再发键或手工同步布局。
+    let q = c.queue.handle();
+    let surface = c.events.compositor.as_ref().unwrap().create_surface(&q, ());
+    let shell = c.events.shell.as_ref().unwrap();
+    let xdg = shell.get_xdg_surface(&surface, &q, Manual);
+    let pos = shell.create_positioner(&q, ());
+    assert_eq!(pos.version(), 3);
+    let anchor = 280;
+    pos.set_size(96, 40);
+    pos.set_anchor_rect(anchor, 50, 10, 10);
+    pos.set_anchor(xdg_positioner::Anchor::BottomRight);
+    pos.set_gravity(xdg_positioner::Gravity::BottomRight);
+    pos.set_constraint_adjustment(xdg_positioner::ConstraintAdjustment::SlideX);
+    pos.set_reactive();
+    let popup = xdg.get_popup(Some(&parent), &pos, &q, Manual);
+    assert_eq!(popup.version(), 3);
+    surface.commit();
+    settle(&mut c, &mut d, &mut s);
+    let s0 = serial(&c);
+    let mut expected = vec![
+        Wire::Geometry(popup.id(), (290, 60, 96, 40)),
+        Wire::Configure(xdg.id(), s0),
+    ];
+    assert_eq!(c.events.popup_wire, expected);
+    xdg.ack_configure(s0);
+    let tile = c.shm_buffer(96, 40);
+    xdg.set_window_geometry(0, 0, 96, 40);
+    surface.attach(Some(&tile), 0, 0);
+    surface.commit();
+    settle(&mut c, &mut d, &mut s);
+    let [role] = s.xdg_shell_state.popup_surfaces() else {
+        panic!("应当只有一个直属弹窗");
+    };
+    let role = (*role).clone();
+    let menu = role.wl_surface();
+    assert_eq!(menu.client().unwrap().id(), c.server_id);
+    assert_eq!(menu.id().protocol_id(), surface.id().protocol_id());
+    assert_eq!(
+        role.xdg_popup().id().protocol_id(),
+        popup.id().protocol_id()
+    );
+    let tile_id = with_renderer_surface_state(menu, |r| r.buffer().unwrap().id()).unwrap();
+    assert_eq!(tile_id.protocol_id(), tile.id().protocol_id());
+
+    let pointer = s.seat.get_pointer().unwrap();
+    let seat = c.events.seat.as_ref().unwrap();
+    assert_eq!(seat.version(), 5);
+    let client_pointer = seat.get_pointer(&q, ());
+    assert_eq!(client_pointer.version(), 5);
+    settle(&mut c, &mut d, &mut s);
+    assert!(pointer.current_focus().is_none() && c.events.pointer_events.is_empty());
+    let point = (708., 80.).into();
+    s.handle_pointer_motion(point, 101);
+    settle(&mut c, &mut d, &mut s);
+    let root_server = s.pointer_window(id).unwrap().toplevel.wl_surface().clone();
+    let check = |s: &NestedCompositor,
+                 dx: i32,
+                 ack: u32,
+                 current: u32,
+                 x: i32,
+                 c: &TestClient,
+                 count: usize| {
+        parent_at(s, 1, dx);
+        assert!(role.alive());
+        assert_eq!(role.get_parent_surface().unwrap().id(), sid);
+        assert_eq!(s.click_owner(menu), Some(id));
+        assert_eq!(s.xdg_shell_state.popup_surfaces().len(), 1);
+        let current_role = &s.xdg_shell_state.popup_surfaces()[0];
+        assert_eq!(current_role.wl_surface(), menu);
+        assert_eq!(current_role.xdg_popup().id(), role.xdg_popup().id());
+        with_renderer_surface_state(menu, |r| {
+            assert_eq!(r.buffer().unwrap().id(), tile_id);
+            assert_eq!(r.surface_size(), Some((96, 40).into()));
+        })
+        .unwrap();
+        with_states(menu, |st| {
+            let data = st.data_map.get::<XdgPopupSurfaceData>().unwrap();
+            let r = data.lock().unwrap();
+            assert_eq!(r.configure_serial, Some(Serial::from(ack)));
+            assert_eq!(r.current_serial, Some(Serial::from(current)));
+            assert!(r.current.positioner.reactive);
+            assert_eq!(
+                r.current.positioner.anchor_edges,
+                server_pos::Anchor::BottomRight
+            );
+            assert_eq!(
+                r.current.positioner.gravity,
+                server_pos::Gravity::BottomRight
+            );
+            assert_eq!(
+                r.current.positioner.constraint_adjustment,
+                server_pos::ConstraintAdjustment::SlideX
+            );
+            let rect = Rectangle::new((anchor, 50).into(), (10, 10).into());
+            assert_eq!(r.current.positioner.anchor_rect, rect);
+            let geometry = Rectangle::new((x, 60).into(), (96, 40).into());
+            assert_eq!(r.current.geometry, geometry);
+            assert!(r.server_pending.is_none());
+        });
+
+        let left = 408 + dx + x;
+        let hit = (left..left + 96).contains(&708);
+        let target: PointerTarget = (menu.clone(), (f64::from(left), 68.).into());
+        let want: PointerTarget = if hit {
+            target.clone()
+        } else {
+            (root_server.clone(), (408., 8.).into())
+        };
+        assert_eq!(s.pointer_location, point);
+        assert_eq!(pointer.current_location(), point);
+        assert!(!s.retarget_after_dispatch);
+        assert_eq!(
+            s.popup_under((f64::from(left) + 1., 80.).into()),
+            Some(target.clone())
+        );
+        assert_eq!(s.popup_under(point), hit.then_some(target));
+        assert_eq!(s.surface_under(point), Some(want.clone()));
+        eprintln!(
+            "{trigger:?} dx={dx} current={current} ack={ack} menu_x={left} hit={:?} last={:?} focus={:?} wire={:?} pointer={:?}",
+            s.surface_under(point),
+            s.last_under,
+            pointer.current_focus(),
+            c.events.popup_wire,
+            c.events.pointer_events
+        );
+        assert_eq!(pointer.current_focus(), Some(want.0.clone()));
+        assert_eq!(s.last_under, Some(want));
+        // v5 旧面 leave 自带 frame，换焦后新面 enter 再由 motion 调用方收帧。
+        use wl_pointer::Event::{Enter, Frame, Leave};
+        let events = c.events.pointer_events.as_slice();
+        assert_eq!(events.len(), count);
+        let [
+            Enter {
+                surface: first,
+                surface_x: ex,
+                surface_y: ey,
+                ..
+            },
+            Frame,
+        ] = &events[..2]
+        else {
+            panic!("初次落位事件错误")
+        };
+        assert_eq!((first, *ex, *ey), (&surface, 10., 12.));
+        for (i, group) in events[2..count.min(10)].chunks(4).enumerate() {
+            let [
+                Leave {
+                    surface: old,
+                    serial: a,
+                    ..
+                },
+                Frame,
+                Enter {
+                    surface: new,
+                    serial: b,
+                    surface_x: px,
+                    surface_y: py,
+                    ..
+                },
+                Frame,
+            ] = group
+            else {
+                panic!("换焦序列错误 {group:?}")
+            };
+            assert_eq!(a, b);
+            let transition = if i == 0 {
+                (&surface, &root, 300., 72.)
+            } else {
+                (&root, &surface, 4., 12.)
+            };
+            assert_eq!((old, new, *px, *py), transition);
+        }
+        if count > 10 {
+            for (pair, x) in events[10..].chunks(2).zip([20., 10.]) {
+                let [
+                    wl_pointer::Event::Motion {
+                        surface_x: px,
+                        surface_y: py,
+                        ..
+                    },
+                    Frame,
+                ] = pair
+                else {
+                    panic!("同面重定位事件错误 {pair:?}")
+                };
+                assert_eq!((*px, *py), (x, 12.));
+            }
+        }
+    };
+    check(&s, 0, s0, s0, 290, &c, 2);
+    assert_eq!(c.events.popup_wire, expected);
+
+    // 新局部 x、token、提交之前的父偏移及事件数、提交之后的事件数。
+    let steps: &[(i32, Option<u32>, i32, usize, usize)] = match trigger {
+        Trigger::Parent => &[(280, None, 16, 6, 10), (290, None, 0, 12, 14)],
+        // 对照：只提交菜单，先移到 [598,694)，再回到 [704,800)。
+        Trigger::Explicit => &[(190, Some(41), 0, 2, 6), (296, Some(42), 0, 6, 10)],
+    };
+    let mut ids = vec![s0];
+    let mut old_x = 290;
+    let mut old_dx = 0;
+    let mut old_count = 2;
+    for &(new_x, token, dx, before, after) in steps {
+        let prev = *ids.last().unwrap();
+        if let Some(t) = token {
+            pos.set_offset(new_x - 290, 0);
+            popup.reposition(&pos, t);
+            expected.push(Wire::Token(popup.id(), t));
+        } else {
+            parent.set_window_geometry(dx, 0, 368, 584);
+            settle(&mut c, &mut d, &mut s);
+            check(&s, old_dx, prev, prev, old_x, &c, old_count);
+            assert_eq!(c.events.popup_wire, expected);
+            root.commit();
+        }
+        settle(&mut c, &mut d, &mut s);
+        // 先留父已提交、弹层未 ACK 的原始现场，后续请求不能补救此前漏发。
+        let snapshot = with_states(menu, |st| {
+            let data = st.data_map.get::<XdgPopupSurfaceData>().unwrap();
+            let r = data.lock().unwrap();
+            (r.configure_serial, r.current_serial, r.current.geometry)
+        });
+        eprintln!(
+            "pre-ack {trigger:?} dx={dx} state={snapshot:?} wire={:?} events={:?} seat={:?} focus={:?} last={:?} popup_hit={:?} hit={:?} deferred={}",
+            c.events.popup_wire,
+            c.events.pointer_events,
+            pointer.current_location(),
+            pointer.current_focus(),
+            s.last_under,
+            s.popup_under(point),
+            s.surface_under(point),
+            s.retarget_after_dispatch
+        );
+        assert_eq!(c.events.popup_wire.len(), expected.len() + 2);
+        let next = serial(&c);
+        assert!(!ids.contains(&next));
+        ids.push(next);
+        expected.extend([
+            Wire::Geometry(popup.id(), (new_x, 60, 96, 40)),
+            Wire::Configure(xdg.id(), next),
+        ]);
+        assert_eq!(c.events.popup_wire, expected);
+        check(&s, dx, prev, prev, old_x, &c, before);
+        xdg.ack_configure(next);
+        settle(&mut c, &mut d, &mut s);
+        assert_eq!(c.events.popup_wire, expected);
+        check(&s, dx, next, prev, old_x, &c, before);
+        surface.commit();
+        settle(&mut c, &mut d, &mut s);
+        assert_eq!(c.events.popup_wire, expected);
+        check(&s, dx, next, next, new_x, &c, after);
+        if token.is_none() {
+            parent.set_window_geometry(dx, 0, 368, 584);
+            root.commit();
+            settle(&mut c, &mut d, &mut s);
+            check(&s, dx, next, next, new_x, &c, after);
+            assert_eq!(c.events.popup_wire, expected);
+        }
+        old_dx = dx;
+        old_count = after;
+        old_x = new_x;
+    }
+}

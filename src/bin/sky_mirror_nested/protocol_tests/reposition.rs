@@ -1,6 +1,7 @@
 //! 只跟踪本例的两个角色对象。父窗仍用原夹具自动 ACK。
 mod reactive;
 mod stack;
+mod stationary;
 use super::*;
 use smithay::{
     backend::renderer::utils::with_renderer_surface_state, wayland::shell::xdg::XdgPopupSurfaceData,

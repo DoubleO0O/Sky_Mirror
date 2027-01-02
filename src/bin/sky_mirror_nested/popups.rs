@@ -1021,28 +1021,31 @@ impl NestedCompositor {
     }
 
     /// 父窗移动或提交后，仅复查仍在该根的 Smithay 弹窗树中的直系角色。
-    pub(super) fn reconstrain_popups(&self, id: WindowId, inset: Option<Rect>) {
+    /// 返回是否存在有效的已映射弹窗，与是否需要发送配置无关。
+    pub(super) fn reconstrain_popups(&self, id: WindowId, inset: Option<Rect>) -> bool {
         let Some((w, rect)) = self.reactive_root(id, inset) else {
-            return;
+            return false;
         };
+        let mut mapped = false;
         for (kind, _) in PopupManager::popups_for_surface(w.toplevel.wl_surface()) {
             if let PopupKind::Xdg(popup) = kind {
-                self.reconstrain_popup(w, &popup, rect);
+                // 不短路，仍要逐个处理同根的其他角色。
+                mapped |= self.reconstrain_popup(w, &popup, rect);
             }
         }
+        mapped
     }
 
-    fn reconstrain_popup(&self, w: &ManagedWindow, popup: &PopupSurface, rect: Rect) {
+    fn reconstrain_popup(&self, w: &ManagedWindow, popup: &PopupSurface, rect: Rect) -> bool {
         use smithay::backend::renderer::utils::with_renderer_surface_state;
         use smithay::wayland::shell::xdg::{XDG_POPUP_ROLE, XdgPopupSurfaceData};
 
         // 申请过 grab（包括被拒）即失去登记。角色和父面均按原对象核对。
         let Some(origin) = w.direct_popups.get(&popup.xdg_popup().id()) else {
-            return;
+            return false;
         };
         let root = w.toplevel.wl_surface();
         if !popup.alive()
-            || popup.xdg_popup().version() < 3
             || origin.owner != w.window_id
             || w._client_id.as_ref() != Some(&origin.client)
             || !origin.matches(popup)
@@ -1051,18 +1054,26 @@ impl NestedCompositor {
             || !self.local_role(popup.wl_surface(), popup.xdg_popup(), &origin.client)
             || with_renderer_surface_state(popup.wl_surface(), |s| s.view().is_some()) != Some(true)
         {
-            return;
+            return false;
         }
 
         // 两个入口都已从管理树取得活角色，直系父面在锁内核对，不再逐个遍历
         // 全部弹窗。渲染视图与父原点必须在弹窗角色锁外读取。
         let parent = window_origin(root, rect);
+        let supports_reactive = popup.xdg_popup().version() >= 3;
+        let mut mapped = false;
         let Some(draft) = with_states(popup.wl_surface(), |states| {
             let mut role = states.data_map.get::<XdgPopupSurfaceData>()?.lock().ok()?;
             if states.role != Some(XDG_POPUP_ROLE)
                 || !same_object(role.parent.as_ref()?, root)
                 || !role.initial_configure_sent
                 || role.current_serial.is_none()
+            {
+                return None;
+            }
+            // 当前图已经随父原点移动，草稿与响应性只决定能否再发配置。
+            mapped = true;
+            if !supports_reactive
                 || !role.current.positioner.reactive
                 || role.server_pending.is_some()
             {
@@ -1082,13 +1093,13 @@ impl NestedCompositor {
             role.server_pending = Some(next);
             Some(next)
         }) else {
-            return;
+            return mapped;
         };
 
         // 单线程派发中从空槽新建，解锁后直接同步发送，中间不派发其他请求。
         // Smithay 仅在实发时取走草稿。未发时只撤同代角色上仍等于本次的草稿。
         match popup.send_pending_configure() {
-            Ok(Some(_)) => return,
+            Ok(Some(_)) => return true,
             Ok(None) => {}
             Err(error) => eprintln!("[Sky Mirror] 弹窗自动定位配置失败: {error}"),
         }
@@ -1109,6 +1120,7 @@ impl NestedCompositor {
                 }
             });
         }
+        true
     }
 
     pub(super) fn track_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
@@ -1477,13 +1489,20 @@ impl NestedCompositor {
     }
 }
 
+/// 复用调用方已持有的表面状态，不重复锁根面。
+pub(super) fn window_offset(states: &smithay::wayland::compositor::SurfaceData) -> Origin {
+    if !states.cached_state.has::<SurfaceCachedState>() {
+        return Point::default();
+    }
+    states
+        .cached_state
+        .get::<SurfaceCachedState>()
+        .current()
+        .geometry
+        .unwrap_or_default()
+        .loc
+}
+
 fn window_origin(root: &WlSurface, rect: Rect) -> Origin {
-    with_states(root, |states| {
-        let geometry = states
-            .cached_state
-            .get::<SurfaceCachedState>()
-            .current()
-            .geometry;
-        Point::from((rect.x, rect.y)) + geometry.unwrap_or_default().loc
-    })
+    Point::from((rect.x, rect.y)) + with_states(root, window_offset)
 }
