@@ -1314,10 +1314,11 @@ impl NestedCompositor {
         self.needs_redraw = true;
     }
 
-    // 同一连接的其他角色即使未映射也要计入。只有确定属于其他连接时才能略过。
-    fn is_only_popup_for_client(&self, surface: &WlSurface) -> bool {
+    // 提交方只能登记当前弹窗，异客根持焦时该连接不能有弹窗。未映射的角色也计入。
+    fn popup_roles_allow_dedup(&self, surface: &WlSurface, last: &WlSurface) -> bool {
         let id = surface.id();
-        if id.is_null() {
+        let focus = last.id();
+        if id.is_null() || focus.is_null() {
             return false;
         }
         let mut found = false;
@@ -1328,6 +1329,9 @@ impl NestedCompositor {
                 return false;
             }
             if !sid.same_client_as(&id) {
+                if sid.same_client_as(&focus) {
+                    return false;
+                }
                 continue;
             }
             if found || !same_object(popup.wl_surface(), surface) {
@@ -1338,8 +1342,36 @@ impl NestedCompositor {
         found
     }
 
+    // 只放行另一连接的简单顶层根。弹窗可能跨槽覆盖它，仍须全局重判面和原点。
+    fn is_simple_peer_root(&self, surface: &WlSurface, root: &WlSurface) -> bool {
+        let rid = root.id();
+        if self.subsurface_roles != 0 || rid.same_client_as(&surface.id()) {
+            return false;
+        }
+        let Some(&id) = self.surface_to_window.get(&rid) else {
+            return false;
+        };
+        let Some(w) = self.pointer_window(id) else {
+            return false;
+        };
+        w.window_id == id
+            && same_object(root, w.toplevel.wl_surface())
+            && self.toplevel_to_window.get(&w.toplevel.xdg_toplevel().id()) == Some(&id)
+            && self.core.registry.is_alive(id)
+            && w.initial.is_none()
+            && w.remap_armed
+            && w.last_buffer_error.is_none()
+            && (w.pending_buffer.as_ref().is_some_and(|b| b.is_alive()) || w.texture.is_some())
+            && w.direct_popups.is_empty()
+            && !w.content.custom_input()
+            && smithay::wayland::compositor::get_children(root).is_empty()
+    }
+
     // 按住、拖放或抓取时，命中缓存未必是实际投递目标。
     fn can_dedup_popup_motion(&self, surface: &WlSurface) -> bool {
+        let Some((last, _)) = self.last_under.as_ref() else {
+            return false;
+        };
         self.host_focused
             && self.cut_gate.is_none()
             && !self.retarget_after_dispatch
@@ -1350,11 +1382,8 @@ impl NestedCompositor {
             && self.popups.active.is_none()
             && self.seat_buttons.is_empty()
             && self.click_map.is_none()
-            && self
-                .last_under
-                .as_ref()
-                .is_some_and(|(last, _)| same_object(last, surface))
-            && self.is_only_popup_for_client(surface)
+            && self.popup_roles_allow_dedup(surface, last)
+            && (same_object(last, surface) || self.is_simple_peer_root(surface, last))
             && smithay::wayland::compositor::get_children(surface).is_empty()
             && self.seat.get_keyboard().is_some_and(|k| !k.is_grabbed())
             && self.seat.get_pointer().is_some_and(|pointer| {
@@ -1362,7 +1391,7 @@ impl NestedCompositor {
                     && pointer.current_location() == self.pointer_location
                     && pointer
                         .current_focus()
-                        .is_some_and(|focus| same_object(&focus, surface))
+                        .is_some_and(|focus| same_object(&focus, last))
             })
     }
 

@@ -931,6 +931,18 @@ fn create_peer_popup(
     xdg_surface::XdgSurface,
     xdg_popup::XdgPopup,
 ) {
+    create_peer_popup_at(client, parent, (0, 0))
+}
+
+fn create_peer_popup_at(
+    client: &TestClient,
+    parent: &PointerWindow,
+    anchor: (i32, i32),
+) -> (
+    wl_surface::WlSurface,
+    xdg_surface::XdgSurface,
+    xdg_popup::XdgPopup,
+) {
     assert_eq!(client.events.seat.as_ref().unwrap().version(), 5);
     let q = client.queue.handle();
     let shell = client.events.shell.as_ref().unwrap();
@@ -943,7 +955,7 @@ fn create_peer_popup(
     let xdg = shell.get_xdg_surface(&surface, &q, Manual);
     let pos = shell.create_positioner(&q, ());
     pos.set_size(32, 32);
-    pos.set_anchor_rect(0, 0, 1, 1);
+    pos.set_anchor_rect(anchor.0, anchor.1, 1, 1);
     pos.set_anchor(xdg_positioner::Anchor::TopLeft);
     pos.set_gravity(xdg_positioner::Gravity::BottomRight);
     let popup = xdg.get_popup(Some(&parent.1), &pos, &q, Manual);
@@ -1388,5 +1400,193 @@ fn idle_popup_does_not_repeat_motion_on_another_clients_root() {
     assert!(
         stable && counts == [(2, 2); 3],
         "PopupPeerFocus counts={counts:?} A={surface:?} B={root:?} buffer={buffer:?} setup={setup:?} stages={snapshots:#?}"
+    );
+}
+
+#[test]
+fn restoring_popup_input_takes_stationary_focus_from_peer_root() {
+    use smithay::wayland::{compositor::get_children, shell::xdg::SurfaceCachedState};
+    use wl_pointer::Event::{Enter, Frame, Leave};
+
+    let (mut d, mut s, [mut a, mut b], [left, right]) = split_pointer_windows();
+    assert_ne!(a.server_id, b.server_id);
+    assert_eq!(b.events.seat.as_ref().unwrap().version(), 5);
+    // 原夹具的根图只有一个像素。先按真实槽位尺寸挂图，锚点必须在父窗口内。
+    let mut prepare = |c: &mut TestClient, win: &PointerWindow, slot: u8| {
+        settle(c, &mut d, &mut s);
+        let (w, h) = *c.events.sizes.last().unwrap();
+        assert_eq!((w, h), (384, 584));
+        let image = c.shm_buffer(w, h);
+        win.1.set_window_geometry(0, 0, w, h);
+        win.0.attach(Some(&image), 0, 0);
+        win.0.damage(0, 0, w, h);
+        win.0.commit();
+        settle(c, &mut d, &mut s);
+        let placed = s.current_placements();
+        assert_eq!(placed.len(), 2);
+        let &(_, id, rect) = placed.iter().find(|p| p.0 == slot).unwrap();
+        assert_eq!(
+            (rect.x, rect.y, rect.width, rect.height),
+            (8 + 400 * i32::from(slot), 8, 384, 584)
+        );
+        let window = s.pointer_window(id).unwrap();
+        let root = window.toplevel.wl_surface();
+        assert_eq!(root.client().unwrap().id(), c.server_id);
+        assert_eq!(root.id().protocol_id(), win.0.id().protocol_id());
+        assert!(!window.content.custom_input() && get_children(root).is_empty());
+        assert_eq!(
+            window.pending_buffer.as_ref().unwrap().id().protocol_id(),
+            image.id().protocol_id()
+        );
+        with_states(root, |st| {
+            let geometry = st
+                .cached_state
+                .get::<SurfaceCachedState>()
+                .current()
+                .geometry;
+            assert_eq!(geometry, Some(Rectangle::new((0, 0).into(), (w, h).into())));
+        });
+        (root.clone(), image)
+    };
+    let (parent, _left_image) = prepare(&mut a, &left, 0);
+    let (root, _right_image) = prepare(&mut b, &right, 1);
+
+    let anchor = (376, 12);
+    let &(width, height) = a.events.sizes.last().unwrap();
+    assert!(anchor.0 >= 0 && anchor.0 + 1 <= width && anchor.1 >= 0 && anchor.1 + 1 <= height);
+    let (menu, xdg, popup) = create_peer_popup_at(&a, &left, anchor);
+    settle(&mut a, &mut d, &mut s);
+    let first = serial(&a);
+    let wire = [
+        Wire::Geometry(popup.id(), (376, 12, 32, 32)),
+        Wire::Configure(xdg.id(), first),
+    ];
+    assert_eq!(a.events.popup_wire, wire);
+    // 菜单覆盖 [384,416)，起初只接收 [384,400)，右根从 408 开始。
+    let region = a
+        .events
+        .compositor
+        .as_ref()
+        .unwrap()
+        .create_region(&a.queue.handle(), TestPixel);
+    region.add(0, 0, 16, 32);
+    menu.set_input_region(Some(&region));
+    region.destroy();
+    let tile = map_peer_popup(&a, &menu, &xdg, first);
+    settle(&mut a, &mut d, &mut s);
+    settle(&mut b, &mut d, &mut s);
+    let [only] = s.xdg_shell_state.popup_surfaces() else {
+        panic!("要求 A 唯一直属菜单")
+    };
+    let role = only.clone();
+    let surface = role.wl_surface();
+    assert_eq!(surface.client().unwrap().id(), a.server_id);
+    assert_eq!(surface.id().protocol_id(), menu.id().protocol_id());
+    assert_eq!(
+        role.xdg_popup().id().protocol_id(),
+        popup.id().protocol_id()
+    );
+    assert_eq!(role.get_parent_surface().as_ref(), Some(&parent));
+    let buffer = with_renderer_surface_state(surface, |r| r.buffer().unwrap().id()).unwrap();
+    assert_eq!(buffer.protocol_id(), tile.id().protocol_id());
+
+    let pointer = s.seat.get_pointer().unwrap();
+    assert_eq!(pointer.current_focus().as_ref(), Some(&parent));
+    let setup = std::mem::take(&mut a.events.pointer_events);
+    assert!(b.events.pointer_events.is_empty());
+    let point = (412., 32.).into();
+    let from: PointerTarget = (root.clone(), (408., 8.).into());
+    let to: PointerTarget = (surface.clone(), (384., 20.).into());
+    let verify = |s: &NestedCompositor, a: &TestClient, b: &TestClient, count: usize| {
+        let want = if count == 4 { &to } else { &from };
+        eprintln!(
+            "PeerGuard expected={count} setup={setup:?} focus={:?} last={:?} hit={:?} A={:?} B={:?} wire={:?}/{:?} barriers={}/{}",
+            pointer.current_focus(),
+            s.last_under,
+            s.surface_under(point),
+            a.events.pointer_events,
+            b.events.pointer_events,
+            a.events.popup_wire,
+            b.events.popup_wire,
+            a.events.barrier,
+            b.events.barrier
+        );
+        assert_eq!(
+            (a.events.pointer_events.len(), b.events.pointer_events.len()),
+            (count, count)
+        );
+        assert_eq!(a.events.popup_wire, wire);
+        assert!(
+            b.events.popup_wire.is_empty() && a.events.observe_frames && b.events.observe_frames
+        );
+        assert!(
+            s.host_focused
+                && s.seat_buttons.is_empty()
+                && !pointer.is_grabbed()
+                && !s.retarget_after_dispatch
+        );
+        assert!(s.popup_owner().is_none() && s.pointer_drag.is_none() && s.subsurface_roles == 0);
+        assert!(
+            s.cut_gate.is_none()
+                && !s.dragging_divider
+                && s.click_start().is_none()
+                && s.click_map.is_none()
+        );
+        assert!(!s.seat.get_keyboard().unwrap().is_grabbed());
+        assert_eq!(s.pointer_location, point);
+        assert_eq!(pointer.current_location(), point);
+        assert_eq!(pointer.current_focus().as_ref(), Some(&want.0));
+        assert_eq!(s.last_under.as_ref(), Some(want));
+        assert_eq!(s.surface_under(point).as_ref(), Some(want));
+        assert_eq!(s.popup_under(point), (count == 4).then_some(to.clone()));
+        assert_eq!(s.popup_under((388., 32.).into()).as_ref(), Some(&to));
+        with_renderer_surface_state(surface, |r| {
+            assert_eq!(r.surface_size(), Some((32, 32).into()));
+            assert_eq!(r.buffer().unwrap().id(), buffer);
+        })
+        .unwrap();
+        with_states(surface, |st| {
+            let mut attrs = st.cached_state.get::<SurfaceAttributes>();
+            match &attrs.current().input_region {
+                Some(input) => {
+                    assert_eq!(count, 2);
+                    assert!(input.contains((4, 12)) && !input.contains((28, 12)));
+                }
+                None => assert_eq!(count, 4),
+            }
+            drop(attrs);
+            let data = st.data_map.get::<XdgPopupSurfaceData>().unwrap();
+            let r = data.lock().unwrap();
+            assert_eq!(r.current_serial, Some(Serial::from(first)));
+            assert_eq!(
+                r.current.geometry,
+                Rectangle::new(anchor.into(), (32, 32).into())
+            );
+            assert!(r.pending_configures().is_empty() && r.server_pending.is_none());
+        });
+    };
+
+    s.handle_pointer_motion(point, 101);
+    settle(&mut a, &mut d, &mut s);
+    settle(&mut b, &mut d, &mut s);
+    verify(&s, &a, &b, 2);
+    assert!(
+        matches!((&a.events.pointer_events[..],&b.events.pointer_events[..]),
+        ([Leave{surface:old,serial:x,..},Frame],[Enter{surface:new,serial:y,surface_x:4.,surface_y:24.,..},Frame])
+        if old==&left.0 && new==&right.0 && x==y)
+    );
+
+    menu.set_input_region(None);
+    settle(&mut a, &mut d, &mut s);
+    settle(&mut b, &mut d, &mut s);
+    verify(&s, &a, &b, 2);
+    menu.commit();
+    settle(&mut a, &mut d, &mut s);
+    settle(&mut b, &mut d, &mut s);
+    verify(&s, &a, &b, 4);
+    assert!(
+        matches!((&b.events.pointer_events[2..],&a.events.pointer_events[2..]),
+        ([Leave{surface:old,serial:x,..},Frame],[Enter{surface:new,serial:y,surface_x:28.,surface_y:12.,..},Frame])
+        if old==&right.0 && new==&menu && x==y)
     );
 }
