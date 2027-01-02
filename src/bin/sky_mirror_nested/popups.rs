@@ -1345,7 +1345,7 @@ impl NestedCompositor {
     // 只放行另一连接的简单顶层根。弹窗可能跨槽覆盖它，仍须全局重判面和原点。
     fn is_simple_peer_root(&self, surface: &WlSurface, root: &WlSurface) -> bool {
         let rid = root.id();
-        if self.subsurface_roles != 0 || rid.same_client_as(&surface.id()) {
+        if rid.same_client_as(&surface.id()) {
             return false;
         }
         let Some(&id) = self.surface_to_window.get(&rid) else {
